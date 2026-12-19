@@ -1,0 +1,1760 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Vectis · 开发进度板</title>
+<style>
+:root{
+  --paper:#f8f9fc;--ink:#202538;--muted:#69728a;--dim:#828ba1;--line:#e1e5ee;
+  --purple:#6352da;--light:#eeebff;--track:#e0dff4;--green:#118666;--focus:#735dfa;
+  --font:"Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  font:14px/1.5 var(--font);color:var(--ink);background:var(--paper);
+  font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased
+}
+*{box-sizing:border-box}
+body,h1,h2,h3,p{margin:0}
+button,input,select,textarea{font:inherit;color:inherit}
+button{border:0;background:none;cursor:pointer;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;transition:background-color .14s,color .14s,border-color .14s}
+button:disabled{opacity:.5;cursor:default}
+a{color:var(--purple);text-underline-offset:3px}
+button:focus-visible,a:focus-visible,[tabindex]:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #968aff80;outline-offset:2px}
+button svg,span svg,.icon{width:17px;height:17px;flex:none;vertical-align:middle}
+[hidden]{display:none!important}
+.row,.line,nav,.tabs,.switch,.tools,.toolbar,.brand{display:flex;align-items:center}
+.row{gap:8px}.line,.toolbar{justify-content:space-between;gap:12px}
+.wrap{width:min(92%,1540px);margin-inline:auto}
+header{background:#fff;border-bottom:1px solid var(--line)}
+header .wrap{height:68px}
+.brand{gap:10px;font-size:23px;font-weight:710;letter-spacing:-.8px;line-height:1}
+.brand svg{width:34px;height:34px}
+.divider{height:22px;width:1px;background:var(--line);margin:0 23px}
+nav{height:100%;gap:30px}
+nav a{align-items:center;display:inline-flex;text-decoration:none;color:#67708a;gap:9px;font-size:14px;font-weight:550;height:100%}
+nav a:hover,.show-link:hover{color:var(--purple)}
+.hero-shot{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 44%;mask-image:linear-gradient(90deg,transparent 0%,black 52%)}
+.explore{position:absolute;right:20px;bottom:18px;text-decoration:none;color:white;background:#24213ad9;display:inline-flex;align-items:center;gap:8px;font-weight:550;border-radius:9px;padding:9px 14px;font-size:13px;box-shadow:0 2px 8px #20213c15;backdrop-filter:blur(8px)}
+.explore:hover{background:#322870}
+.show-link{font-size:13px;display:inline-flex;align-items:center;gap:5px;text-decoration:none;margin-top:12px;font-weight:550}
+.show-link:hover{text-decoration:underline}
+.show-link svg{width:15px}
+nav button{font-size:14px;height:100%;padding:0 5px;position:relative;color:#67708a;font-weight:550;gap:9px}
+nav button[aria-current]{color:var(--purple);font-weight:650}
+nav button[aria-current]:after{content:"";position:absolute;inset:auto 0 -1px;height:3px;border-radius:3px 3px 0 0;background:var(--purple)}
+nav button:hover,.quiet:hover{color:var(--purple)}
+.head-left{height:100%}
+.head-right{gap:16px;color:var(--muted)}
+.head-right .divider{margin:0 1px}
+.quiet{font-size:13px;color:var(--muted);border-radius:6px;padding:6px 2px}
+#storage svg{color:var(--green);width:16px}
+.square{height:30px;width:30px;color:var(--muted);border-radius:7px;flex-shrink:0}
+.square:hover,.square[aria-expanded=true]{color:var(--ink);background:#e8ebf3}
+.head-right .square{width:28px;height:32px}
+.head-right .square svg{width:19px;height:19px}
+main{padding:26px 0 42px}
+.hero{
+  position:relative;overflow:hidden;isolation:isolate;border-radius:18px;
+  background:linear-gradient(107deg,#f0efff 0%,#efeeff 41%,#e5e5ff 88%,#e7e8ff);
+  box-shadow:inset 0 0 0 1px #7164cf17
+}
+.hero-text{width:min(51%,670px);padding:24px 0 26px 32px}
+.heading{justify-content:flex-start;gap:13px}
+h1{font-size:28px;line-height:1.4;font-weight:700;letter-spacing:-.8px;color:#20213c}
+.version{border-radius:7px;font-size:13px;font-weight:650;background:#ddd9ff;color:#5644ca;padding:2px 9px;margin-top:3px;letter-spacing:.2px}
+.art{position:absolute;right:0;top:0;width:59%;height:100%;z-index:-1;pointer-events:none;mask-image:linear-gradient(90deg,transparent 0%,#000 28%)}
+.art svg{display:block;position:absolute;width:100%;height:100%;inset:0}
+.hero-stats{width:min(100%,530px);margin-top:20px}
+.hero-stats .line{align-items:baseline;margin-bottom:9px;color:#515572}
+.hero-stats b{font-size:16px;color:#262840;font-weight:670}
+.hero-stats strong{font-size:20px;line-height:1;font-weight:700;color:#5947cd;letter-spacing:-.4px}
+.track{display:flex;gap:3px;height:11px}
+.track i{flex:1;border-radius:2px;background:#d6d6ef}
+.track i.filled{background:var(--purple)}
+.current{display:flex;align-items:center;gap:7px;margin-top:17px;color:#585c7a;font-size:13px}
+.current svg{width:15px;height:15px;color:#7366c6}
+.current button{color:#423d77;font-weight:550}
+.current button:hover{text-decoration:underline;text-underline-offset:3px}
+.toolbar{margin:25px 0 18px}
+.tabs{gap:5px}
+.tabs button{height:35px;padding:0 14px;border-radius:8px;font-size:14px;font-weight:560;color:#687086}
+.tabs button:hover{background:#e9ebf4}
+.tabs button[aria-pressed=true]{background:#e8e5ff;color:#5445cb;font-weight:650}
+.tabs .divider{margin:0 7px;height:18px;background:#d9deeb}
+.tools{gap:12px}
+.search{height:37px;display:flex;align-items:center;gap:8px;padding:0 10px 0 12px;border-radius:9px;border:1px solid #dfe3ed;background:white;color:#858da3}
+.search input{border:0;outline:0;width:144px;padding:0;background:transparent;color:var(--ink);font-size:13px;min-width:0}
+.search:focus-within{border-color:#9a8cfa;box-shadow:0 0 0 3px #7260ee14}
+.search input::placeholder{color:#8c94a9}
+.search svg{height:16px;width:16px}
+kbd{display:inline-flex;width:19px;height:20px;align-items:center;justify-content:center;background:#fafbfe;border:1px solid #e6e9f0;border-radius:4px;color:#989fb0;font:12px var(--font)}
+.switch{background:#fff;border:1px solid #dfe3ed;height:37px;padding:3px;border-radius:9px;gap:1px}
+.switch button{border-radius:6px;height:29px;width:33px;color:var(--dim)}
+.switch button:hover,.tabs button:focus-visible{color:var(--purple)}
+.switch button[aria-pressed=true]{color:var(--purple);background:var(--light)}
+.btn{border-radius:9px;border:1px solid var(--line);background:white;min-height:37px;padding:0 15px;font-size:13px;font-weight:580;gap:7px}
+.btn:hover{background:#f4f5fb}
+.primary{border-color:#5c4ad3;color:white;background:var(--purple);box-shadow:0 2px 3px #5140b320}
+.primary:hover{background:#5542c8}
+.primary svg{width:17px;stroke-width:2.2}
+.lanes{display:grid;grid-template-columns:repeat(var(--count,4),minmax(0,1fr));gap:17px;align-items:start}
+.lanes.single .stack{grid-template-columns:repeat(3,minmax(0,1fr))}
+.lanes.compact .card{padding:15px 17px 16px}
+.lanes.compact .card h3{font-size:16px}
+.lanes.compact .card p{font-size:14px}
+.drag-zones{display:none;position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:6;gap:10px;border-radius:14px;padding:9px;background:white;box-shadow:0 5px 38px #19153630}
+.lanes:has(.dragging) .drag-zones{display:flex}
+.drag-zones .row{border:1px dashed #b0b7cf;padding:17px;border-radius:9px;background:var(--paper);white-space:nowrap}
+.drag-zones [data-over]{background:var(--light);border-color:var(--purple)}
+.lane{background:#eff1f7;padding:0 11px 11px;border-radius:14px;min-height:182px;transition:box-shadow .15s,background .15s}
+.lane[data-over]{background:#e9e6fc;box-shadow:inset 0 0 0 2px #978cef}
+.lane-bar{height:51px;margin:0 2px 0 5px}
+.lane h2{font-size:15px;font-weight:650}
+.lane h2 svg{width:17px;height:17px}
+.count{line-height:21px;min-width:21px;border-radius:7px;background:#e1e5ef;color:#626a7f;padding:0 6px;text-align:center;font-size:12px;font-weight:600}
+[data-state=todo]{--state:#858fa5}
+[data-state=doing]{--state:#417cf2}
+[data-state=review]{--state:#e59a23}
+[data-state=done]{--state:#13a47b}
+.status-icon{color:var(--state);display:inline-flex;align-items:center}
+.lane-bar button svg{width:18px}
+.stack{display:grid;gap:11px}
+.card{
+  background:white;border:1px solid #e1e5ee;border-radius:11px;box-shadow:0 2px 4px #1d275506,0 1px 1px #1d275505;
+  padding:13px 15px 15px;cursor:pointer;min-width:0;
+  transition:border-color .14s,box-shadow .14s
+}
+.card:hover{border-color:#c5bffa;box-shadow:0 3px 10px #433f8a0c}
+.card.dragging{opacity:.45}
+.card-meta{height:22px;color:#858da3;font-size:12px;font-weight:550;letter-spacing:.3px}
+.card-meta button{margin-right:-6px;height:26px;width:27px;color:#8991a7}
+.card-meta button:hover,.card-meta button[aria-expanded=true]{background:#f1f2f9}
+.card-meta svg{width:18px}
+.card h3{font-size:15px;line-height:1.55;font-weight:650;margin:8px 0 6px;overflow-wrap:anywhere}
+.card p{line-height:1.67;color:#646e85;font-size:13px;min-height:3.34em;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;text-wrap:balance}
+.card-foot{margin-top:16px;gap:6px;flex-wrap:wrap}
+.tag{display:inline-flex;padding:2px 8px;line-height:18px;font-size:12px;border-radius:6px;font-weight:550;letter-spacing:.1px;background:#f0f2f7;color:#606c84}
+.M2{background:#ddf7f2;color:#117664}
+.M3{background:#e4efff;color:#265da7}
+.M4{background:#ffeddc;color:#a55a18}
+.M5{background:#ede9ff;color:#6450d0}
+.tests{font-size:12px;color:#778198;gap:4px;margin-left:auto}
+.tests svg,.card .note-icon{width:14px;height:14px}
+.note-icon{color:var(--purple)}
+.more{padding:7px 0;margin-top:9px;color:var(--muted);font-size:13px;width:100%;border-radius:7px}
+.more:hover{color:var(--purple);background:#e3e5f2}
+.drop{width:100%;padding:30px 0;border:1px dashed #d2d7e4;border-radius:10px;color:#7b8499;font-size:13px}
+.drop:hover{color:var(--purple);border-color:#b3a8ef}
+.empty{text-align:center;background:white;border:1px solid var(--line);padding:52px 20px;border-radius:14px}
+.empty p{color:var(--muted);margin-bottom:15px}
+.list,.phases{border:1px solid var(--line);border-radius:14px;background:white;overflow:hidden}
+.table-row{display:grid;grid-template-columns:85px minmax(210px,1fr) 110px 100px 100px 110px 32px;align-items:center;gap:10px;padding:11px 18px}
+.table-row:not(:first-child){border-top:1px solid #eef0f6;cursor:pointer}
+.table-row:not(:first-child):hover{background:#f9f9ff}
+.table-head{background:#f1f3f9;color:var(--muted);font-size:13px}
+.task-id,.module{color:var(--muted);font-size:13px}
+.table-row .tag,.table-row .square{justify-self:start}
+.table-row .tests{margin-left:0}
+.table-row .status-icon svg{width:15px;height:15px}
+.task-title{font-weight:590;overflow-wrap:anywhere}
+.state-label{font-size:13px;gap:6px}
+.phase-title{margin:26px 0 15px;font-size:18px}
+.phase-row{display:grid;grid-template-columns:minmax(255px,1fr) minmax(180px,.85fr) 115px;align-items:center;gap:25px;padding:24px}
+.phase-row+.phase-row{border-top:1px solid var(--line)}
+.phase-row h3{font-size:16px;flex-wrap:wrap}
+.phase-row p,.footnote{font-size:13px;line-height:1.8;color:var(--muted);margin-top:8px}
+.phase-row .track{margin-top:8px;height:7px}
+.phase-row .btn{justify-self:end}
+.phase-stats{color:var(--muted);font-size:13px}
+.phase-stats b{font-size:14px;color:var(--ink)}
+.footnote{margin:17px 0}
+footer{margin-top:20px;flex-wrap:wrap;color:#7c859a;font-size:12px}
+footer .quiet{font-size:12px}
+.menu{position:fixed;background:white;padding:5px;border:1px solid var(--line);border-radius:12px;box-shadow:0 7px 30px #2421521a,0 2px 5px #24215208;min-width:172px;z-index:4;max-height:90dvh;overflow:auto}
+.menu button{padding:9px 11px;display:flex;justify-content:flex-start;width:100%;border-radius:7px;gap:10px;font-size:13px}
+.menu button:hover{background:#f2f2fb}
+.menu p{padding:6px 10px;color:var(--dim);font-size:12px}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px}
+.danger{color:#b54146}
+dialog{padding:0;border:none;max-height:92dvh;width:min(94%,590px);overflow:auto;border-radius:18px;color:var(--ink);box-shadow:0 12px 80px #1a19352e}
+dialog::backdrop{background:#16193250;backdrop-filter:blur(2px)}
+body:has(dialog[open]){overflow:hidden}
+.modal-body{padding:24px 26px}
+.modal-heading{margin-bottom:20px}
+.modal-heading h2{font-size:19px;line-height:1.5}
+.modal-heading .square{background:#f3f4f8}
+.modal-actions{padding:15px 26px;position:sticky;bottom:0;background:white;border-top:1px solid var(--line);display:flex;gap:10px;align-items:center;justify-content:flex-end;z-index:1}
+.modal-actions .quiet{margin-right:auto}
+.field{display:grid;gap:7px;margin-top:17px;min-width:0;font-size:13px;color:#4b536a;font-weight:560}
+.field input,.field select,.field textarea{display:block;width:100%;min-width:0;outline:none;background:#fff;padding:9px 11px;border-radius:8px;border:1px solid #d8ddeb;color:var(--ink);font-size:14px;font-weight:400}
+.field textarea{resize:vertical;min-height:82px;line-height:1.7}
+.field :focus{border-color:#978bfd;box-shadow:0 0 0 3px #7260ee14}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.modal-body .text{font-size:14px;line-height:1.8;color:#56617b;overflow-wrap:anywhere}
+.modal-body .text+.text,.modal-body h3+.text{margin-top:6px}
+.modal-body h3{font-size:14px;font-weight:600;margin-top:18px}
+.modal-body code{color:#504990;font-size:12px;overflow-wrap:anywhere}
+.evidence{padding:13px 16px;border-radius:10px;background:#f4f3fd;margin-top:17px}
+.evidence p{font-size:13px;line-height:1.75;color:#4b5072}
+.evidence small{display:block;color:#727995;font-size:12px;overflow-wrap:anywhere;margin-top:4px}
+details{margin-top:14px;font-size:13px;color:var(--muted)}
+summary{cursor:pointer;color:#4a5069;padding:4px 0;font-weight:550}
+details .text{white-space:pre-wrap;padding-top:6px;font-size:13px!important}
+.test-row{padding:6px 0;overflow-wrap:anywhere}
+.test-row span{flex:none;font-size:12px}
+.found{color:var(--green)}
+#toast{position:fixed;left:50%;transform:translateX(-50%);bottom:25px;padding:11px 17px;border-radius:10px;color:white;background:#26283e;box-shadow:0 4px 16px #22203c1f;max-width:92vw;z-index:5}
+#toast button{font-weight:600;color:#d6d0ff;margin-left:10px}
+@media(min-width:1550px){
+  .hero-text{padding:30px 0 30px 38px}.hero-stats{margin-top:25px}.card{padding:15px 17px 17px}.lane{padding:0 13px 13px}
+  .card h3{font-size:16px}.card p{font-size:14px}.card-foot{margin-top:19px}
+}
+@media(max-width:1180px){
+  .wrap{width:95%}.lanes{gap:12px}.lane{padding:0 8px 9px}.card{padding:12px}.table-row{grid-template-columns:70px minmax(180px,1fr) 85px 80px 85px 95px 28px}
+  .hero-text{padding-left:25px}.search input{width:112px}
+}
+@media(max-width:1020px){
+  .lanes,.lanes.single .stack{grid-template-columns:repeat(2,minmax(0,1fr));gap:17px}
+  .lanes.single{grid-template-columns:minmax(0,1fr)}
+  .lanes.three{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .lanes.compact .card{padding:12px}
+  .lanes.compact .card h3{font-size:15px}
+  .lanes.compact .card p{font-size:13px}
+  .card{padding:14px}.lane{padding:0 10px 10px}.hero-text{width:56%}
+  .toolbar{flex-wrap:wrap}.tabs button{padding:0 10px}.tools{gap:8px}.art{width:51%}
+  .table-row{grid-template-columns:64px 1fr 75px 90px 30px}.table-row .module,.table-row .tests,.test-head{display:none}
+  .phase-row{grid-template-columns:1fr 160px 96px;gap:14px;padding:20px}
+  .head-right{gap:10px}.head-left .divider{margin:0 10px}nav{gap:16px}
+}
+@media(max-width:790px){
+  nav a{font-size:13px;gap:5px}
+  .explore{right:14px;bottom:15px;font-size:12px;padding:7px 11px}
+  .lanes.three{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .lanes.three .lane:last-child{grid-column:1/-1}
+  .lanes.three .lane:last-child .stack{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wrap{width:94%}header .wrap{height:60px}.brand{font-size:20px;gap:6px}.brand svg{width:30px}
+  .head-right .divider,.head-right .save-label{display:none}
+  .head-left .divider{margin:0 6px}nav{gap:12px}nav button{font-size:13px;gap:5px}
+  .hero-text{width:65%;padding:22px}.art{width:45%;opacity:.82}
+  .toolbar{margin:17px 0 13px;gap:12px}.tabs{order:2;width:100%}.tabs button{height:33px}
+  .tools,.search,.search input{flex:1}.tools{min-width:100%}
+  .phase-row{grid-template-columns:1fr 105px}.phase-row .phase-stats{grid-row:2;grid-column:1/-1}
+  .current{font-size:12px}
+}
+@media(max-width:600px){
+  nav a svg,.explore{display:none}
+  nav a{padding:0 1px}
+  .wrap{width:calc(100% - 28px)}main{padding-top:14px}.head-left .divider,#storage,.help,nav button svg{display:none}
+  .head-left{gap:21px}.head-right{gap:6px}.brand{font-size:19px}.brand svg{width:27px;height:29px}
+  nav{gap:14px}nav button{padding:0 1px}
+  .hero{border-radius:13px}.hero-text{width:100%;padding:18px}
+  h1{font-size:22px}.version{font-size:12px}.heading{gap:9px}
+  .art{width:53%;height:98px;opacity:.88;right:-6%;top:0;mask-image:linear-gradient(90deg,transparent,#000 40%),linear-gradient(0deg,transparent 0%,#000 50%);mask-composite:intersect}
+  .hero-stats{margin-top:24px}.hero-stats .line{font-size:13px}.hero-stats b{font-size:14px}.hero-stats strong{font-size:17px}
+  .current{margin-top:13px;gap:5px;flex-wrap:wrap}.track{height:8px;gap:2px}
+  .tabs{gap:2px;justify-content:space-between}.tabs button{font-size:13px}.tabs .divider{margin:0 2px}
+  .tools{gap:7px}.tools .btn{padding:0 11px}.search{min-width:0;padding:0 9px;gap:6px}.search kbd{display:none}.switch button{width:29px}
+  .lanes,.lanes.single .stack,.lanes.three,.lanes.three .lane:last-child .stack{grid-template-columns:minmax(0,1fr);gap:13px}.lane{min-height:0}.lane-bar{height:45px}
+  .stack{gap:9px}.card p{min-height:0}.card h3{margin:6px 0}.card-foot{margin-top:12px}
+  .drop{padding:12px 0}
+  .table-row{grid-template-columns:1fr 80px 26px;gap:6px;padding:12px;font-size:13px}
+  .table-row .task-id,.table-row .tag,.phase-head{display:none}
+  .phase-row{padding:16px 14px;gap:10px;grid-template-columns:1fr 78px}
+  .phase-row .btn{padding:0 8px;font-size:12px;gap:2px}.phase-row .btn svg{display:none}
+  .phase-row h3{font-size:14px}
+  .modal-body{padding:18px}.modal-actions{padding:14px 18px}.modal-heading h2{font-size:17px}
+  footer{gap:4px}#toast{width:max-content;font-size:13px}
+}
+@media(max-width:360px){
+  .head-left nav{gap:6px}.head-left nav button,.head-left nav a{font-size:12px}
+  .wrap{width:calc(100% - 18px)}.head-left{gap:13px}nav{gap:9px}.hero-text{padding:15px}
+  .current svg,.current .caption{display:none}.brand{font-size:17px}.art{opacity:.57}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap line">
+    <div class="row head-left">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <path d="M1 5h9.5l8 14.7L14 28z" fill="#6855ec"/>
+          <path d="M12.5 5H21l2.6 5.1-4.2 7.5z" fill="#a79afa"/>
+          <path d="M25.7 5H35L20.3 31h-5.4l-2.1-3.9z" fill="#4f39c6"/>
+        </svg>Vectis
+      </div>
+      <span class="divider"></span>
+      <nav aria-label="页面">
+        <button data-page="board" aria-current="page"><span data-icon="board"></span>任务看板</button>
+        <a href="showcase.html"><span data-icon="image"></span>成果展示</a>
+        <button data-page="phases"><span data-icon="flag"></span>里程碑</button>
+      </nav>
+    </div>
+    <div class="row head-right">
+      <button class="quiet" id="storage" data-action="info"></button>
+      <span class="divider"></span>
+      <button class="square help" data-action="info" title="数据与使用说明" aria-label="数据与使用说明"><span data-icon="help"></span></button>
+      <button class="square" id="manage" title="数据管理" aria-label="数据管理" aria-haspopup="true" aria-expanded="false" data-action="manage"><span data-icon="more"></span></button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="hero" aria-labelledby="heading">
+    <div class="art" aria-hidden="true" id="city"></div>
+    <a class="explore" href="showcase.html"><span data-icon="image"></span>查看实机成果 <span data-icon="right"></span></a>
+    <div class="hero-text">
+      <div class="row heading"><h1 id="heading">开发进度板</h1><span class="version">V0.1</span></div>
+      <div class="hero-stats" id="summary"></div>
+      <div class="current" id="current"></div>
+    </div>
+  </section>
+  <div class="toolbar" id="toolbar">
+    <div class="tabs" id="phases" role="group" aria-label="按里程碑筛选"></div>
+    <div class="tools">
+      <label class="search">
+        <span data-icon="search"></span>
+        <input id="query" type="search" aria-label="搜索任务" placeholder="搜索任务" autocomplete="off" maxlength="160">
+        <kbd>/</kbd>
+      </label>
+      <div class="switch" role="group" aria-label="任务视图">
+        <button data-view="board" aria-label="看板视图" title="看板视图"><span data-icon="board"></span></button>
+        <button data-view="list" aria-label="列表视图" title="列表视图"><span data-icon="list"></span></button>
+      </div>
+      <button class="btn primary" data-action="create"><span data-icon="plus"></span>新建任务</button>
+    </div>
+  </div>
+  <div id="content"></div>
+  <footer class="line">
+    <span id="stamp"></span>
+    <button class="quiet" data-action="info"><span data-icon="info"></span>进度统计说明</button>
+  </footer>
+</main>
+<div id="menu" class="menu" hidden></div>
+<dialog id="dialog" aria-labelledby="modal-title"></dialog>
+<input type="file" accept=".json,application/json" id="upload" hidden>
+<div id="toast" role="status" hidden></div>
+<script id="project-data" type="application/json">
+{
+  "updated": "2026-12-19 20:37",
+  "tasks": [
+    {
+      "id": 1,
+      "phase": "M2",
+      "title": "全场景重叠检测",
+      "tests": [
+        "m2_pairs_prune"
+      ],
+      "details": "依据 Vectis 架构计划 §3.5、§6 推进 M2 空间 BVH，直接写 Rust 代码并加自动测试。\n本次只改 crates/vectis-spatial/src/ 内的 .rs 文件，可以新增同 crate 的集成测试。入口是 src/lib.rs 的 ExactBoxSpatialIndex。\n保留现有 public API、稳定的持久 ID 去重和顺序、精确盒体语义、完整性与缺块报告。不要改协议、快照、缺块算法、其他 crate、现有测试或依赖。不要返工 M1 旧问题。禁止硬编码样例。\n用确定性的 f64 BVH 做候选筛选，每个索引只构建一次，共用树结构。最坏同中心、重复 ID、负坐标、空场景也应安全。对候选仍用 vectis_math 的精确方法。测试中用独立暴力枚举做结果对照，包括字段和顺序。用真实遍历计数证明稀疏场景剪枝，不依赖计时阈值。测试统计不得影响生产性能。外部会自动 rustfmt、构建、测试和独立审查。\n实现第 1 项。在 from_snapshot 对去重实体建立静态 BVH，替换 execute_query 中 OverlapAll 的全量双重枚举，含带 region 与无 region。region 必须分别过滤两个实例，贴面不算重叠，每个实体对只报告一次，按原来 ID 对升序排列。不改其他查询的执行路径。\n添加名为 m2_pairs_prune 的 #[test]，8×8 块上放置 4096 个稀疏盒体，实测进入逐对精检的次数小于暴力比较的 5%，并验证实际查询结果含真实重叠。再覆盖乱序、相同中心、部分加载、区域过滤与贴面。",
+      "found": [
+        "m2_pairs_prune"
+      ],
+      "passed": [
+        "m2_pairs_prune"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 2,
+      "phase": "M2",
+      "title": "区域与实体查询",
+      "tests": [
+        "m2_region_prune"
+      ],
+      "details": "依据 Vectis 架构计划 §3.5、§6 推进 M2 空间 BVH，直接写 Rust 代码并加自动测试。\n本次只改 crates/vectis-spatial/src/ 内的 .rs 文件，可以新增同 crate 的集成测试。入口是 src/lib.rs 的 ExactBoxSpatialIndex。\n保留现有 public API、稳定的持久 ID 去重和顺序、精确盒体语义、完整性与缺块报告。不要改协议、快照、缺块算法、其他 crate、现有测试或依赖。不要返工 M1 旧问题。禁止硬编码样例。\n用确定性的 f64 BVH 做候选筛选，每个索引只构建一次，共用树结构。最坏同中心、重复 ID、负坐标、空场景也应安全。对候选仍用 vectis_math 的精确方法。测试中用独立暴力枚举做结果对照，包括字段和顺序。用真实遍历计数证明稀疏场景剪枝，不依赖计时阈值。测试统计不得影响生产性能。外部会自动 rustfmt、构建、测试和独立审查。\n实现第 2 项。复用上一项的 BVH 加速 Region 和 OverlapEntity 两种查询。后者跳过自身，保留目标不存在时的错误与部分驻留行为，结果顺序和相交量不变。保留已通过的 OverlapAll。\n添加名为 m2_region_prune 的 #[test] 在 8×8 块稀疏布局证明局部查询两条路径均实际剪枝，再对照暴力枚举覆盖无命中、边界、缺块和无效目标。",
+      "found": [
+        "m2_region_prune"
+      ],
+      "passed": [
+        "m2_region_prune"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 3,
+      "phase": "M2",
+      "title": "射线查询",
+      "tests": [
+        "m2_ray_prune"
+      ],
+      "details": "依据 Vectis 架构计划 §3.5、§6 推进 M2 空间 BVH，直接写 Rust 代码并加自动测试。\n本次只改 crates/vectis-spatial/src/ 内的 .rs 文件，可以新增同 crate 的集成测试。入口是 src/lib.rs 的 ExactBoxSpatialIndex。\n保留现有 public API、稳定的持久 ID 去重和顺序、精确盒体语义、完整性与缺块报告。不要改协议、快照、缺块算法、其他 crate、现有测试或依赖。不要返工 M1 旧问题。禁止硬编码样例。\n用确定性的 f64 BVH 做候选筛选，每个索引只构建一次，共用树结构。最坏同中心、重复 ID、负坐标、空场景也应安全。对候选仍用 vectis_math 的精确方法。测试中用独立暴力枚举做结果对照，包括字段和顺序。用真实遍历计数证明稀疏场景剪枝，不依赖计时阈值。测试统计不得影响生产性能。外部会自动 rustfmt、构建、测试和独立审查。\n实现第 3 项。复用现有 BVH 实现 Raycast 的保守遍历，保持原来归一化、max_distance、零方向校验与求交。不能漏掉起点在盒内、平行轴、负方向、边界、等距和终点命中。保留按距离再按稳定 ID 升序排列，原有缺块计算保持不变。\n添加名为 m2_ray_prune 的 #[test] 在 8×8 区块稀疏布局证明射线实际剪枝。用线性查询对照不同方向、量级、终点、同距等场景，全部此前功能和测试继续通过。",
+      "found": [
+        "m2_ray_prune"
+      ],
+      "passed": [
+        "m2_ray_prune"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 4,
+      "phase": "M2",
+      "title": "共享网格驻留与计费",
+      "tests": [
+        "m2_resources_shared_mesh",
+        "m2_resources_rollback"
+      ],
+      "details": "先在 vectis-world 的独立模块基于 WorldManifest、BakedChunk 和 SharedMeshAsset 实现可复用的 CPU 驻留表，直接读取现有 shared/meshes/\u003chash>.vmesh，不依赖 glTF、GPU、旧快照修复或新增第三方库。按世界版本和区块登记所需资源，每种内容哈希只保留一份数据。一个区块内重复引用只计一次，重复加载同一块不增加持有者。按实际载入的顶点、索引字节计费，公开只读统计与按块释放接口。缺文件、哈希或计数不符时整批回滚。用真实 baker 在临时项目烘焙相邻两块共享盒体，断言只读一次、卸载第一块仍可读取、最后一块释放后归零。再破坏第二个输入验证失败不影响已有数据，记录复用与计费口径。",
+      "found": [
+        "m2_resources_shared_mesh",
+        "m2_resources_rollback"
+      ],
+      "passed": [
+        "m2_resources_shared_mesh",
+        "m2_resources_rollback"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 5,
+      "phase": "M2",
+      "title": "读取 glTF 静态几何",
+      "tests": [
+        "m2_gltf_transforms",
+        "m2_gltf_bad_input"
+      ],
+      "details": "在 vectis-baker 增加可单独调用的 glTF 2.0 静态导入接口。优先支持本地 .gltf 和外部 .bin，读取默认场景节点层级、矩阵或 TRS、三角形 primitive、POSITION、NORMAL、TEXCOORD_0、索引与材质引用，按说明处理缺省属性。检查 accessor、偏移、步长、分量类型、长度和索引范围，明确拒绝暂不支持的几何及扩展。应用变换并正确换算法线，反射变换保持表面方向。返回可烘焙数据、局部边界与依赖，现有 builtin:box 继续可用。用测试写出非立方体和带平移、缩放的父子节点，独立核对顶点、三角形数及边界。截断 buffer、坏索引和非法引用必须返回带来源的错误。仓库只存可复现的小型源材料或生成代码。",
+      "found": [
+        "m2_gltf_transforms",
+        "m2_gltf_bad_input"
+      ],
+      "passed": [
+        "m2_gltf_transforms",
+        "m2_gltf_bad_input"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 6,
+      "phase": "M2",
+      "title": "分离材质、纹理与网格",
+      "tests": [
+        "m2_materials_texture_swap",
+        "m2_materials_dedup"
+      ],
+      "details": "承接静态 glTF 导入器，支持不透明 metallic-roughness 材质、baseColorFactor、baseColorTexture、UV、外部 PNG 的解码与采样信息，记录 sRGB 和线性数据区别。建立独立内容寻址的几何、材质、纹理产物及版本化引用表，几何身份只随几何输入和导入设置变化，不能包含贴图文件名、材质值或实体 ID。区分磁盘字节和解码后字节。保留已有 SharedMeshAsset 的读取路径和旧世界加载能力，明确不支持的数据并报错。用两份引用相同顶点但贴图不同的 glTF，验收几何仅一份、贴图可独立读取、同图重复引用不重复分配。只修改 PNG 后验证纹理身份变化、几何字节及身份保持不变，损坏 PNG 不产生可发布资产。",
+      "found": [
+        "m2_materials_texture_swap",
+        "m2_materials_dedup"
+      ],
+      "passed": [
+        "m2_materials_texture_swap",
+        "m2_materials_dedup"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 7,
+      "phase": "M2",
+      "title": "增量烘焙真实 glTF 世界",
+      "tests": [
+        "m2_bake_dependencies",
+        "m2_bake_atomic_publish",
+        "m2_bake_incremental"
+      ],
+      "details": "将导入和材质产物接入 validate_world、build_world 及现有 build 命令。按世界根解析 glTF 相对路径和其本地依赖，保留 builtin:box，未知资源不得悄悄替换成盒体。定义从资产局部边界到 KDL position、half_extents 的一致变换，从有效几何计算世界 AABB、主块与相交块，分块仅引用共享资源，来源索引可定位资产字段。版本清单覆盖外部 buffer、图像、导入配置和格式版本，报告真实写入和复用。先验证全部产物，再原子切换 latest_revision，不可先删除旧指针。测试只换 PNG 或太阳角度均不重写几何，变更顶点更新相关引用，跨块移动、删除和撤销与全量烘焙一致。模拟中途 I/O 失败后仍可读上一版。",
+      "found": [
+        "m2_bake_dependencies",
+        "m2_bake_atomic_publish",
+        "m2_bake_incremental"
+      ],
+      "passed": [
+        "m2_bake_dependencies",
+        "m2_bake_atomic_publish",
+        "m2_bake_incremental"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 8,
+      "phase": "M2",
+      "title": "按依赖编译和复用 DXIL",
+      "tests": [
+        "m2_shaders_include_graph",
+        "m2_shaders_cache_failure"
+      ],
+      "details": "修正 build_world 中只依据 compile_shaders 参数填写 shaders_recompiled 的行为，复用已有 dxc 发现和编译接口。为着色器入口、目标、宏、编译选项、工具版本与递归 include 内容建立依赖记录，明确所选世界版本使用的 DXIL。接入 CLI 和 MCP 的构建请求，保持原有默认值，纯图层改动跳过未变的 Rust、几何及着色器。更新共享 include 只重编受影响的入口，缓存内容损坏时重新生成或明确报错。失败不得覆盖上次有效版本。在临时目录用小型 HLSL 和真实 DXC 验证首次编译、二次复用和嵌套依赖失效，核对 DXIL 头及哈希。用缺失 include 和编译错误覆盖诊断路径，保留 M0、M1 原始着色器。",
+      "found": [
+        "m2_shaders_include_graph",
+        "m2_shaders_cache_failure"
+      ],
+      "passed": [
+        "m2_shaders_include_graph",
+        "m2_shaders_cache_failure"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 9,
+      "phase": "M2",
+      "title": "生成可复现的 8×8 城市样例",
+      "tests": [
+        "m2_city_reproducible",
+        "m2_city_bake_fixture"
+      ],
+      "details": "实现 vectis city generate --out D --instances N，至少支持 256、1024、10000，生成 D/world.vworld、layers/base_city.vlayer、layers/props_override.vlayer 和真实 .gltf、外部 .bin、PNG。D/report.json 含 instances、chunks、texture（可修改的一张外部 PNG 相对路径）。样例生成器独立于引擎内核，按固定种子铺设 64 个 256 米区块，坐标 0 至 7，N 为唯一持久实体数。用自制建筑、屋顶和街景三角网格，提供至少两种不同几何、近远两档 LOD、共享材质和每块独占的纹理，保留生成说明与可回放的高低空轨迹源。在 z=128 预留无其他遮挡物的街区，city_A、city_B 为可验证实心长方体 glTF，中心 X 分别 252、261.5，水平半宽 1，地面同高，屋顶低于 100。太阳初值 35、55，覆盖层初始空。验证相同参数输出相同、所有资产真实可烘焙、跨块引用无重复，禁止预置验收结果或覆盖用户已有文件。",
+      "found": [
+        "m2_city_reproducible",
+        "m2_city_bake_fixture"
+      ],
+      "passed": [
+        "m2_city_reproducible",
+        "m2_city_bake_fixture"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 10,
+      "phase": "M2",
+      "title": "异步读取与请求代次",
+      "tests": [
+        "m2_async_generation",
+        "m2_async_shared_io",
+        "m2_async_shutdown"
+      ],
+      "details": "以现有驻留表为基础建立 StreamingIo 和后台读取实现，可使用 vectis-streaming 新 crate。将版本号、区块、请求代次和优先级贯穿有界队列，实际读取 .vchunk 和其引用的几何、材质与纹理。划分请求、读取、解码、待上传、就绪和错误状态，主线程在显式提交之前不可看见新实体。合并同一资源的并发请求，保留每个等待者。取消后重新请求同一块时，旧代次或旧版本的晚到结果不得污染新状态。实际记录读盘字节和完成顺序，支持可控地扰动完成顺序。用临时烘焙项目与同步屏障覆盖乱序、取消、丢失文件、并发共享和工作线程关闭，断言错误可以重试，队列容量回收，测试无需固定睡眠。",
+      "found": [
+        "m2_async_generation",
+        "m2_async_shared_io",
+        "m2_async_shutdown"
+      ],
+      "passed": [
+        "m2_async_generation",
+        "m2_async_shared_io",
+        "m2_async_shutdown"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 11,
+      "phase": "M2",
+      "title": "按视距和资源预算调度区块",
+      "tests": [
+        "m2_budget_round_trip",
+        "m2_budget_pinned",
+        "m2_budget_over_budget"
+      ],
+      "details": "在异步读取层实现确定性的预取、工作集选择、拒载、驱逐和延迟回收接口。相机按 floor 映射区块，工作集按距离、优先级和稳定坐标排序，超预算优先驱逐不再需要的资源。显式统计驻留区块数、CPU、显存、上传中和待回收字节，对共享资源只计一份，在途和待回收项仍占相应预算。提供平台无关的上传确认与完成信号接口，M2 无图形模式只验 CPU，实际显存留给 M3 实测。对于跨块实体，保留使用中的主实例和资源引用，按持久 ID 去重。用小容量往返轨迹验证共享资源不中断、起点被驱逐后重新读盘、重复循环占用有界，单块超预算或永远不能满足时返回明确错误。",
+      "found": [
+        "m2_budget_round_trip",
+        "m2_budget_pinned",
+        "m2_budget_over_budget"
+      ],
+      "passed": [
+        "m2_budget_round_trip",
+        "m2_budget_pinned",
+        "m2_budget_over_budget"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 12,
+      "phase": "M2",
+      "title": "记录并重放跨区提交顺序",
+      "tests": [
+        "m2_replay_out_of_order",
+        "m2_replay_bench_log",
+        "m2_replay_timeout"
+      ],
+      "details": "把现有仅推进随机数的主循环扩展为可由轨迹驱动的 60 Hz 模拟。保留旧静态 run 模式，新增配置承载相机轨迹、固定种子、预算和模式，记录每步输入、请求、读盘、就绪、可见、驱逐以及失败事件。bench 在步边界提交就绪区块，replay 按计划或已录日志在指定 tick 提交并按区块排序，必要时等待，超时明确失败。同一步的提交应保持一致，计算哈希时使用实际驻留集合、有效实体、全局配置与随机状态，排除耗时和运行时标识。用真实异步后端在不同完成顺序下逐步对比，另以 bench 提交日志重放并核对每步哈希。拒绝版本不符、缺步或互相矛盾的日志，提供首个差异的定位信息。",
+      "found": [
+        "m2_replay_out_of_order",
+        "m2_replay_bench_log",
+        "m2_replay_timeout"
+      ],
+      "passed": [
+        "m2_replay_out_of_order",
+        "m2_replay_bench_log",
+        "m2_replay_timeout"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 13,
+      "phase": "M2",
+      "title": "核验千步城市流式加载",
+      "tests": [
+        "m2_stream_thousand_ticks",
+        "m2_stream_reload"
+      ],
+      "details": "实现 vectis city stream --world W --out D --build-dir B --ticks 1000，增量复用 B。D/report.json 含 revision、chunks、instances、mesh_hashes 与 texture_hashes（去重 SHA256 数组）、mesh_writes、cpu_budget、cpu_peak、cpu_final、start=[x,z]、read_orders（两次实际读完的区块坐标序列）。D/hashes.jsonl 每行 tick（1 起）和 first、second、bench、replay 四个逻辑哈希。D/events.jsonl 每行 tick、chunk=[x,z]、op（read、commit、evict 等）、asset（纹理哈希）、bytes。同轨迹执行两轮不同完成顺序的 replay，再做受限 bench 及按其日志回放，分别逐步比较哈希。起点独有纹理应释放后重读，共享资产持续可用。只改 PNG 后应更新纹理并复用几何。失败不得留下成功报告。",
+      "found": [
+        "m2_stream_thousand_ticks",
+        "m2_stream_reload"
+      ],
+      "passed": [
+        "m2_stream_thousand_ticks",
+        "m2_stream_reload"
+      ],
+      "status": "done",
+      "evidence": "M2 通过。两次烘焙各完成 1000 步，扰动读盘与提交日志回放一致，起点回载和纹理独立更新已核对。",
+      "path": "artifacts/v01/M2/evidence/verified.json"
+    },
+    {
+      "id": 14,
+      "phase": "M3",
+      "title": "相机相对变换与 CPU 可见集",
+      "tests": [
+        "m3_camera_precision",
+        "m3_camera_planes",
+        "m3_camera_lod"
+      ],
+      "details": "在 vectis-math 及渲染模块补齐自由相机的透视投影、正交兼容路径和 Reversed-Z 深度约定。静态实例使用区块局部 f32 变换，每次视图只更新以 f64 算出的相机相对区块原点。实现保守的 CPU 视锥测试和按投影尺寸选择 LOD 的参考路径，明确近平面相交、屏幕边缘、阈值相等和单级资源的行为。读取 M2 城市样例中实际可绘制的近远网格及每档三角形范围，禁止只修改 LOD 标签。用同一模型在原点和远离原点的坐标做像素位置对照，再用独立角点计算覆盖六个平面、镜后对象、负坐标、跨块建筑和非法投影。提供稳定的持久 ID 与所选 LOD 列表供后续 GPU 比对。",
+      "found": [
+        "m3_camera_precision",
+        "m3_camera_planes",
+        "m3_camera_lod"
+      ],
+      "passed": [
+        "m3_camera_precision",
+        "m3_camera_planes",
+        "m3_camera_lod"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 15,
+      "phase": "M3",
+      "title": "建立可验证的渲染通道依赖",
+      "tests": [
+        "m3_graph_dependencies",
+        "m3_graph_barriers",
+        "m3_graph_readback"
+      ],
+      "details": "在 vectis-render 或等价独立模块引入最小 RenderGraph。按通道声明读取、写入、导入与导出资源，生成稳定的执行顺序、必要的 DX12 状态转换和 UAV 依赖，拒绝未初始化读取、冲突写入和循环依赖。先接入一条真实离屏绘制与回读路径，按需创建 RGB、整数 ID 和深度附件，不请求的诊断通道不做回读。保留旧 M1 盒体与 M0 验收，图中的资源和 pass 名称实际写入 DX12 调试标记。用纯 CPU 测试验证同输入的执行顺序一致、屏障与资源生命周期正确。在 WARP 运行小画面，比对前景 ID、背景 0、近处遮挡和非对齐宽度的回读，失败包含具体通道名称。",
+      "found": [
+        "m3_graph_dependencies",
+        "m3_graph_barriers",
+        "m3_graph_readback"
+      ],
+      "passed": [
+        "m3_graph_dependencies",
+        "m3_graph_barriers",
+        "m3_graph_readback"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 16,
+      "phase": "M3",
+      "title": "上传真实网格和共享材质",
+      "tests": [
+        "m3_scene_layout",
+        "m3_scene_shared_upload",
+        "m3_scene_silhouette"
+      ],
+      "details": "在 DX12 设备上建立可增量更新的 GPU Scene，使用 M2 发布的共享几何、纹理及材质与区块局部实例表。注册网格顶点和索引范围、所有 LOD、实例包围体、材质和纹理索引，明确 Rust 与 HLSL 的字段偏移、步长及对齐。复用已验证的 SM 6.6 与 Binding Tier 3 探测，正确绑定资源堆和采样器堆，缺能力时给出结构化诊断。先用 CPU 参考可见集绘制真实不透明 glTF，复用图形通道同时输出 RGB 和整数 ID。用非盒体、不同 UV 的贴图和共享网格多实例覆盖实际纹理采样及空白轮廓。核对同资源只上传一次，相机移动只更新相机或区块数据，实体短编号与持久 ID 分离。",
+      "found": [
+        "m3_scene_layout",
+        "m3_scene_shared_upload",
+        "m3_scene_silhouette"
+      ],
+      "passed": [
+        "m3_scene_layout",
+        "m3_scene_shared_upload",
+        "m3_scene_silhouette"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 17,
+      "phase": "M3",
+      "title": "GPU 视锥剔除与 LOD 选择",
+      "tests": [
+        "m3_cull_gpu_parity",
+        "m3_cull_tail_reset"
+      ],
+      "details": "用真实 HLSL Compute 扫描 GPU Scene 的已提交实例，按当前视图进行视锥剔除和 LOD 选择，输出紧凑的可见实例索引与绘制参数源数据。清零计数器、处理非线程组整数倍的尾部、空场景和输出容量不足，确保对应 UAV 同步正确，避免前一帧数据泄漏。默认渲染不得在 CPU 先求完可见集再写回 GPU。保留显式参考模式，诊断时异步回读 GPU 实际结果并将实例号映射到持久 ID，排序后逐项比对 CPU 的 ID 和 LOD。用固定场景验证六面边界、远近切换、同一场景不同相机、重复运行与全剔除。让明显位于视锥外的实体真实减少提交数，缺设备时不得用 CPU 对照数据填充 GPU 结果。",
+      "found": [
+        "m3_cull_gpu_parity",
+        "m3_cull_tail_reset"
+      ],
+      "passed": [
+        "m3_cull_gpu_parity",
+        "m3_cull_tail_reset"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 18,
+      "phase": "M3",
+      "title": "执行 GPU 生成的间接绘制",
+      "tests": [
+        "m3_indirect_draw_parity",
+        "m3_indirect_empty_frame"
+      ],
+      "details": "用上一项的 Compute 结果直接构造 DX12 间接命令和计数缓冲，建立匹配的根签名及命令签名，通过 ExecuteIndirect 执行不同索引起点、基准顶点、LOD 和材质的绘制。资源在 UAV 与 INDIRECT_ARGUMENT 等状态间正确切换。将此路径接入真实城市渲染，保留可切换的 CPU 参考绘制，但禁止默认路径等待可见数回读或按实例逐个提交命令。让实例短编号随实际绘制保留正确映射，多视图互不污染。用真实 WARP 对比参考图、无损 ID、可见个数及三角形数，覆盖无可见物、同网格多实例、不同 LOD 和连续切换镜头。保存可检查的实际间接命令数量，不能把总实例数当成可见数。",
+      "found": [
+        "m3_indirect_draw_parity",
+        "m3_indirect_empty_frame"
+      ],
+      "passed": [
+        "m3_indirect_draw_parity",
+        "m3_indirect_empty_frame"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 19,
+      "phase": "M3",
+      "title": "按 GPU Fence 延迟回收",
+      "tests": [
+        "m3_retire_queues",
+        "m3_retire_delayed_release",
+        "m3_retire_reload"
+      ],
+      "details": "把 M2 生命周期与 DX12 真实提交相连。对每个资源、实例槽和描述符记录最后使用它的队列与 Fence 值，将逻辑卸载与物理回收拆开，所有引用释放且全部有关队列到达对应值后才允许复用。在等待中重新加载同一资源时保留正确代次，待回收字节仍占预算，上传临时缓冲也必须等复制完成。用可控测试队列验证多队列不同完成顺序，再在真实设备上用可释放的同步点暂缓提交完成，反复卸载与加载同块。记录提交值、等待期间的已完成值、实际完成值和回收字节，确认描述符未提前复用，完成后内存趋稳。失败路径有超时和清理，不故意触发设备超时或重置。",
+      "found": [
+        "m3_retire_queues",
+        "m3_retire_delayed_release",
+        "m3_retire_reload"
+      ],
+      "passed": [
+        "m3_retire_queues",
+        "m3_retire_delayed_release",
+        "m3_retire_reload"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 20,
+      "phase": "M3",
+      "title": "采集基色、法线与线性深度",
+      "tests": [
+        "m3_buffers_linear_depth",
+        "m3_buffers_material_channels"
+      ],
+      "details": "补齐 DiagnosticChannel 中已有的 Albedo、Normal 和 Depth，统一 RenderGraph、CLI、Worker 及 MCP 会话请求的通道定义。基色为光照前材质颜色，法线为世界空间单位向量，深度从同一帧 Reversed-Z 按正确相机参数还原为米。提供数值回读及 PNG 可视化，说明坐标系、颜色空间、编码、背景和无效值。确保原始左上角像素在 RGB、ID 与各诊断图位置一致，支持只选一个通道和同一快照多机位。用法线朝向不同的斜面、两个已知距离及重叠表面验证，改变太阳方向不应改写基色或法线。覆盖不同宽高比、行对齐以及空背景，未请求的附件不生成文件。",
+      "found": [
+        "m3_buffers_linear_depth",
+        "m3_buffers_material_channels"
+      ],
+      "passed": [
+        "m3_buffers_linear_depth",
+        "m3_buffers_material_channels"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 21,
+      "phase": "M3",
+      "title": "绘制包围盒和过度绘制热图",
+      "tests": [
+        "m3_overlays_bounds",
+        "m3_overlays_heatmap",
+        "m3_overlays_lod_colors"
+      ],
+      "details": "实现 wireframe_bounds 和 overdraw_lod 两个诊断通道。从当前逻辑驻留区块、实例 AABB 和已建立的 f64 BVH 提取只读调试边，投影到同视图并裁剪，区分区块、实体和树节点，可限制树深度。用实际片元计数产生过度绘制热图，另可选择按 Compute 实际选中的 LOD 分色，图例和计数规则写入元数据。只在请求时运行额外 pass，不改变正常 RGB、ID、深度或逻辑哈希。用局部重叠和独立模型比较热点、单层区与背景，已知屏幕边界必须出现线框。同场景在两种距离上确认 LOD 分布变化，验证多个视图与不同帧之间计数器不会残留。",
+      "found": [
+        "m3_overlays_bounds",
+        "m3_overlays_heatmap",
+        "m3_overlays_lod_colors"
+      ],
+      "passed": [
+        "m3_overlays_bounds",
+        "m3_overlays_heatmap",
+        "m3_overlays_lod_colors"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 22,
+      "phase": "M3",
+      "title": "离屏多视角和硬件自检",
+      "tests": [
+        "m3_verify_multi_view",
+        "m3_verify_invalid_mapping"
+      ],
+      "details": "提供 vectis city verify-gpu --world W --out D --adapter warp。D/report.json 含实际 adapter（AdapterInfo）、debug_messages（未处理的警告或错误数组）、snapshot_id、fence（submitted、held、completed、reclaimed_bytes）和 views。每视图含 view_id、width、height、cpu 和 gpu（各为 [持久ID,LOD整数] 对的数组）、channels（七个通道名到 D 内相对文件路径，entity_id 为紧排小端 u32，其余给 PNG）、short_id_to_entity 及 pick（x、y、entity_id）。两机位必须能拾取同一栋建筑。用新烘焙样例与两种不同机位。实测 held \u003c submitted \u003c= completed，随后回收正数字节。启用 Debug Layer，收集可用 DRED 线索，不隐藏警告。缺能力、漏采、拾取错误或可见集不一致须失败。测试真实输出内容及故意破坏映射时的拒绝路径。",
+      "found": [
+        "m3_verify_multi_view",
+        "m3_verify_invalid_mapping"
+      ],
+      "passed": [
+        "m3_verify_multi_view",
+        "m3_verify_invalid_mapping"
+      ],
+      "status": "done",
+      "evidence": "M3 通过。WARP 的 2 个机位已核对七个通道、GPU 与 CPU 可见集、像素拾取和 Fence 回收。",
+      "path": "artifacts/v01/M3/evidence/verified.json"
+    },
+    {
+      "id": 23,
+      "phase": "M4",
+      "title": "日光、材质与色调映射",
+      "tests": [
+        "m4_pbr_sun",
+        "m4_pbr_roughness"
+      ],
+      "details": "在现有 GPU 驱动路径加入基础 PBR、太阳方向光和色调映射，正确处理 glTF 基色纹理、金属度和粗糙度。用线性空间计算光照，按声明的传递函数输出画面。读取世界清单中实际太阳角度，换角度只需变更配置并重用静态几何。保留诊断通道的物理含义，提供质量设置和参考画面选择。建立固定相机和几种可分辨的材质样片，核对太阳转动后受光侧变化、不同粗糙度的高光差异及亮暗区域有限值，同时检查基色、ID、空间查询和已驻留网格不变。以图像数值区间和方向性断言替代单设备依赖的逐字节截图，明确曝光、输出颜色空间和比较容差。",
+      "found": [
+        "m4_pbr_sun",
+        "m4_pbr_roughness"
+      ],
+      "passed": [
+        "m4_pbr_sun",
+        "m4_pbr_roughness"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 24,
+      "phase": "M4",
+      "title": "接通原生漫游与轨迹回放",
+      "tests": [
+        "m4_viewport_camera_track",
+        "m4_viewport_resize"
+      ],
+      "details": "通过 winit 创建原生 DX12 窗口和可调整尺寸的交换链，提供 vectis city view --world W 入口。沿用无头模式的相机、区块调度、GPU Scene、PBR 绘制和提交链，在实际窗口中支持鼠标转向、键盘漫游以及轨迹录制、回放、暂停与退出。按固定步进记录输入和相机，渲染帧独立编号。窗口失焦或最小化不累计异常时间，调整尺寸时等候在途资源再重建。默认命令和测试不得自动打开窗口。提供可显式启动的短时真实视口检查入口和操作说明。普通测试用事件驱动验证不同帧率回放相机一致、输入焦点恢复与尺寸变化处理，单独标明仍需人工查看的窗口表现。",
+      "found": [
+        "m4_viewport_camera_track",
+        "m4_viewport_resize"
+      ],
+      "passed": [
+        "m4_viewport_camera_track",
+        "m4_viewport_resize"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 25,
+      "phase": "M4",
+      "title": "采集每帧 CPU 与 GPU 时间",
+      "tests": [
+        "m4_metrics_quantiles",
+        "m4_metrics_timestamp_ring"
+      ],
+      "details": "为共享帧循环加入 CPU 单调计时与 DX12 时间戳查询，按设备队列频率换算各真实 pass 和 GPU 总耗时。多帧环形回读，按帧号对齐 CPU 与 GPU 数据，采样中不逐帧强制等待 GPU，不把 CPU 等待当成 GPU 耗时。区分准备、预热、采样与诊断。frames.jsonl 每采样帧含 frame、tick、cpu_ms、gpu_ms、frame_ms、wait_ms、missing（缺块数）、cpu_bytes、gpu_bytes、chunks、visible、triangles、camera（相机块 [x,z]）、passes（通道名到毫秒）。stats 的 cpu_ms、gpu_ms、frame_ms 各为 {p50,p95,p99,max}，使用最近秩，另存 slow_frames（整帧 >16.67ms）、missing_frames、max_wait_ms、cpu_peak、gpu_peak。用手算的短序列验证分位数、阈值、乱序回收与缺失样本。另在真实 DX12 小场景验证时间戳覆盖已执行通道，空采样或计时失败应明确报错。",
+      "found": [
+        "m4_metrics_quantiles",
+        "m4_metrics_timestamp_ring"
+      ],
+      "passed": [
+        "m4_metrics_quantiles",
+        "m4_metrics_timestamp_ring"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 26,
+      "phase": "M4",
+      "title": "提供调试 HUD 和诊断切换",
+      "tests": [
+        "m4_hud_telemetry",
+        "m4_hud_input"
+      ],
+      "details": "在视口接入轻量 egui HUD，显示帧率和帧时、GPU pass 耗时、驻留区块数、CPU 与显存字节、上传及待回收字节和剔除前后实例数。数据由实际采样器提供，延迟或缺失时显示未就绪。提供键盘切换七个通道、暂停回放和隐藏 HUD 的操作说明。将输入焦点与漫游控制解耦，HUD 仅绘制在窗口合成层，导出的诊断图和像素拾取不包含 UI。公开一个能显示最近真实统计的离屏数据模型，测试从记录的不同帧切换、采样延迟、无可见物、热键映射及焦点冲突。给出可手动运行的窗口检查步骤，基准采样默认关闭 HUD。",
+      "found": [
+        "m4_hud_telemetry",
+        "m4_hud_input"
+      ],
+      "passed": [
+        "m4_hud_telemetry",
+        "m4_hud_input"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 27,
+      "phase": "M4",
+      "title": "万级实例高空全景基准",
+      "tests": [
+        "m4_high_overview",
+        "m4_high_quality"
+      ],
+      "details": "使用 city generate 的真实 10000 个 glTF 建筑及街景实例，建立可由基准命令调用的高空全景场景。固定实际网格数、唯一纹理字节、质量、曝光和轨迹，允许 64 块全量驻留。以能覆盖全城的视图验证万级实例提交及真实可见数，至少一帧完整俯瞰，记录绘制三角形、GPU 间接命令和每帧时序。另跑固定视角诊断与仅视锥路径对照，确认非空画面、远近 LOD 和抽样 ID 一致。根据实测评估 Hi-Z、级联阴影和物理天空，已实现的功能各给独立开关，未实现要明确标注。若启用 Hi-Z，旧深度剔除候选需由本帧深度复测补绘，测试高楼横移、切镜和瞬移无漏画。小规模测试验证采样真实计数和诊断隔离。",
+      "found": [
+        "m4_high_overview",
+        "m4_high_quality"
+      ],
+      "passed": [
+        "m4_high_overview",
+        "m4_high_quality"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 28,
+      "phase": "M4",
+      "title": "低空受限预算往返压测",
+      "tests": [
+        "m4_low_evict_reload",
+        "m4_low_pressure"
+      ],
+      "details": "让真实渲染循环运行低空轨迹。初始近景工作集为 3×3 块，边缘裁剪，最多驻留 16 块，另设可执行的 CPU 和显存字节上限。相机从 (0,0) 到 (7,7) 再返回，沿对角线完成两次完整往返。轨迹和速度应保证实际预取、超预算驱逐和重新加载。区块独有纹理不可被永远保留，追踪其内容哈希、实际读盘字节、GPU 上传、最后一次 Fence 完成后的资源释放与再次上传，检查相邻区块引用的共享几何持续可用。逐帧记录缺块、等待、预算和相机块，结束后排空在途工作，报告峰值和回收后占用。验证低容量真实往返和不能满足预算时的失败路径，禁止仅记录逻辑卸载而不释放物理资源。",
+      "found": [
+        "m4_low_evict_reload",
+        "m4_low_pressure"
+      ],
+      "passed": [
+        "m4_low_evict_reload",
+        "m4_low_pressure"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 29,
+      "phase": "M4",
+      "title": "统一高低空和冷暖帧时报告",
+      "tests": [
+        "m4_bench_report",
+        "m4_bench_cache_modes"
+      ],
+      "details": "实现 vectis city bench --world W --out D --adapter-luid L --scenario high|low --width X --height Y --cache cold|warm。D/report.json 含 adapter（AdapterInfo）、revision、build、quality、scenario、width、height、cache、warmup_frames、instances、meshes、texture_bytes、gpu_validation、sync_capture、cpu_budget、gpu_budget、cpu_final、gpu_final、start=[x,z]、stats。输出 M4 计时模块的 frames.jsonl。低空另存与 M2 同格式的 events.jsonl，增加真实 upload 和纹理 release。至少 120 个实测帧。cold 空进程缓存，warm 同进程预热，禁同步抓图和 GPU 验证。首帧另计，不清系统缓存。报告 P99 与 8.33ms 差距，列明 1080p、1440p 八种组合，缺样失败。",
+      "found": [
+        "m4_bench_report",
+        "m4_bench_cache_modes"
+      ],
+      "passed": [
+        "m4_bench_report",
+        "m4_bench_cache_modes"
+      ],
+      "status": "done",
+      "evidence": "M4 完成 RTX 5080 八组真实压测。预热整帧 P99 为 0.58 至 4.99 ms，4/4 组达到 8.33 ms 挑战目标。",
+      "path": "artifacts/v01/M4/evidence/verified.json"
+    },
+    {
+      "id": 30,
+      "phase": "M5",
+      "title": "修复历史画面与诊断回归",
+      "tests": [
+        "m5_diagnostics_png",
+        "m5_diagnostics_flags",
+        "m5_diagnostics_utf8",
+        "m5_diagnostics_kdl_span"
+      ],
+      "details": "进入集成前集中处理基线的 M0 画面验证、KDL 定位和 UTF-8 日志问题，已有修复只加复核。保持原始三角形着色器不变，根据实际分辨率选取非对称的内部和背景像素，Y 翻转、颜色错误必须返回 VERIFICATION_FAILED。先完成真实像素与调试验证，再原子发布 PNG，任何失败保留上次正确文件。所有入口明确拒绝同时启用 GBV 和禁用 Debug Layer。监管进程取最多 2048 字节日志尾部时从合法 UTF-8 边界开始。KDL 语法错误按解析器实际跨度换算字节位置和 Unicode 行列。新增测试覆盖奇数宽高、发布失败、中文多字节截断和 CRLF。沿用外部变异及已有测试，不得调整其夹具和判断标准。",
+      "found": [
+        "m5_diagnostics_png",
+        "m5_diagnostics_flags",
+        "m5_diagnostics_utf8",
+        "m5_diagnostics_kdl_span"
+      ],
+      "passed": [
+        "m5_diagnostics_png",
+        "m5_diagnostics_flags",
+        "m5_diagnostics_utf8",
+        "m5_diagnostics_kdl_span"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    },
+    {
+      "id": 31,
+      "phase": "M5",
+      "title": "补齐跨块快照和射线边界",
+      "tests": [
+        "m5_completeness_boundary",
+        "m5_completeness_remote_ref",
+        "m5_completeness_serde",
+        "m5_completeness_offline"
+      ],
+      "details": "清理 M1 剩余的独立回归。射线先用数值稳定的办法归一化，求交与完整性检查共用方向，闭区间含起点和终点。跨块物体主块未加载时按实际查询范围补载，或返回 complete=false 及缺失主块。仅驻留远端无关块时，查询次块也要列出缺失主块，不能把所有查询都判为不完整。新快照持久化所需依赖，内联、公开接口、直接反序列化、独立 JSON 往返及构建缓存移走后结果一致。保留旧 SnapshotManifest 字面量与旧 JSON 兼容，旧快照全驻留无需回查，部分驻留确实无法恢复时显式报错。用同一射线不同量级、边界精确命中、远端和无关查询验证，独立回归与原 BVH 三项须同时继续通过。",
+      "found": [
+        "m5_completeness_boundary",
+        "m5_completeness_remote_ref",
+        "m5_completeness_serde",
+        "m5_completeness_offline"
+      ],
+      "passed": [
+        "m5_completeness_boundary",
+        "m5_completeness_remote_ref",
+        "m5_completeness_serde",
+        "m5_completeness_offline"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    },
+    {
+      "id": 32,
+      "phase": "M5",
+      "title": "冻结快照来源与重放依据",
+      "tests": [
+        "m5_freeze_provenance",
+        "m5_freeze_immutable",
+        "m5_freeze_expired"
+      ],
+      "details": "发布阶段一并保存视图、整数 ID 映射、有效字段与来源、查询数据、构建和世界版本、固定种子、输入轨迹及提交日志。只在指定 tick 结束、全部请求产物完成后原子发布，禁止覆写已发布的同名快照。Worker 退出并移走 build_dir 后，保留期内仍能读取画面、查询和定位字段。当前源码变动后报告 source_stale，禁止用新源码或最新清单替换历史值。过期快照返回 SNAPSHOT_EXPIRED。在真实 Worker 中采集两个不同版本，移走缓存后对照同像素的两个来源。另在发布前终止进程，验证半成品不可查、旧结果仍完整，错误的 snapshot_id、view_id 组合或越界像素均明确失败。",
+      "found": [
+        "m5_freeze_provenance",
+        "m5_freeze_immutable",
+        "m5_freeze_expired"
+      ],
+      "passed": [
+        "m5_freeze_provenance",
+        "m5_freeze_immutable",
+        "m5_freeze_expired"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    },
+    {
+      "id": 33,
+      "phase": "M5",
+      "title": "为历史快照追加机位",
+      "tests": [
+        "m5_capture_same_tick",
+        "m5_capture_released",
+        "m5_capture_atomic_batch"
+      ],
+      "details": "新增 vectis_camera_capture 及相应 CLI 子命令。输入 snapshot_id、一个或多个机位、尺寸和通道，只使用该快照对应的已保留渲染状态，允许多次追加，保持原快照与已有视图不可变。可保留具备重建该状态能力的不可变资产包，显式管理引用、保留期及释放。追加成功后返回关联视图 ID、产物路径和相机参数，并能用 vectis_pick 解析新增视图。状态已释放时返回 RENDER_STATE_EXPIRED，提供按原版轨迹重放并创建新快照的入口。测试移动当前世界后继续采集原快照，确保不会改用最新版本。验证不同视图拾取同一实体、批量采集失败原子性、过期重放版本校验及原图保持不变。",
+      "found": [
+        "m5_capture_same_tick",
+        "m5_capture_released",
+        "m5_capture_atomic_batch"
+      ],
+      "passed": [
+        "m5_capture_same_tick",
+        "m5_capture_released",
+        "m5_capture_atomic_batch"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    },
+    {
+      "id": 34,
+      "phase": "M5",
+      "title": "补齐七项工具与批量查询",
+      "tests": [
+        "m5_contract_tools",
+        "m5_contract_batch",
+        "m5_contract_diff",
+        "m5_contract_precision"
+      ],
+      "details": "按真实参数和默认值统一 CLI 与 stdio MCP 的校验、构建、会话、采集、拾取、空间查询和实体检查共七个工具。让 tools/list 的输入 Schema、错误码和实际实现一致，保持已有请求可用。扩展会话轨迹和采集步，支持同一快照多条件批量查询、按区块或字段筛选以及跨版本字段差异，新增有容差与支撑范围说明的浮空查询。保留精确盒体判定，对复杂网格将仅 AABB 相交标为候选，缺块禁止宣称无碰撞。用真实 JSON-RPC 连接检查所有工具可发现并执行，核验返回顺序、错误位置和 CLI 等价输出。覆盖未知参数、非法范围、过期和部分驻留，禁止把诊断日志写入协议标准输出。",
+      "found": [
+        "m5_contract_tools",
+        "m5_contract_batch",
+        "m5_contract_diff",
+        "m5_contract_precision"
+      ],
+      "passed": [
+        "m5_contract_tools",
+        "m5_contract_batch",
+        "m5_contract_diff",
+        "m5_contract_precision"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    },
+    {
+      "id": 35,
+      "phase": "M5",
+      "title": "取消、超时与同连接恢复",
+      "tests": [
+        "m5_recovery_restart",
+        "m5_recovery_cancel",
+        "m5_recovery_timeout"
+      ],
+      "details": "让 MCP 在长时间构建、回放和采集期间仍能处理取消与健康检查。保留受监管 Worker 隔离，将请求 ID 与运行 ID 对应，分别处理超时、显式取消、异常退出和设备移除，返回结构化错误和可获得的 DRED 信息。仅清理本次未发布的暂存区和子进程，保证一个请求只发送一个最终响应，不能误杀相邻请求。使用现有发布前测试钩子和实际 MCP 子进程，先终止 Worker 验证 WORKER_EXITED，再在同一连接以新 run_id 成功重跑并核对逻辑哈希。另测超时、取消与提交同时发生时的清理行为，确认无假成功和残留进程。继续运行原 M1 的定位、跨区移动、全量对照、撤销和缺块用例。",
+      "found": [
+        "m5_recovery_restart",
+        "m5_recovery_cancel",
+        "m5_recovery_timeout"
+      ],
+      "passed": [
+        "m5_recovery_restart",
+        "m5_recovery_cancel",
+        "m5_recovery_timeout"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    },
+    {
+      "id": 36,
+      "phase": "M5",
+      "title": "执行城市编辑、定位与复验",
+      "tests": [
+        "m5_city_mcp_live",
+        "m5_city_evidence"
+      ],
+      "details": "用 vectis-mcp 的 stdio tools/call 运行 10000 实例项目，正交俯视 (256,100,128)，宽高 32 米，512² 像素，tick 300。保存 build 报告、snapshot_id、view_id、RGB、entity_id、wireframe_bounds、pick、区域重叠和太阳角。在 crates/vectis-mcp/tests/m5_city.rs 添加独立测试 m5_city_mcp_live，VECTIS_CITY_WORLD 指定世界文件，VECTIS_CITY_EVIDENCE 指定独占输出目录。在副本用 Q 拾取 city_A，经 props_override 将 X 从 252 改为 260，太阳角改为 65、42。新旧块均更新，P 命中同一 ID，X 来自覆盖层，Z 来自基础层。与 city_B 沿 X 重叠 0.5 米。撤销问题字段，保留太阳改动，同机位与全量重烤对照。无环境变量时用小样例。提供 Agent 指引，关联 M4 报告，缺真实会话不得宣称全面通过。",
+      "found": [
+        "m5_city_mcp_live",
+        "m5_city_evidence"
+      ],
+      "passed": [
+        "m5_city_mcp_live",
+        "m5_city_evidence"
+      ],
+      "status": "done",
+      "evidence": "M5 通过。万实例城市经真实 MCP 完成定位、编辑、重叠修正和全量重烤复验，外部 Agent 完成三次决策。",
+      "path": "artifacts/v01/M5/evidence/verified.json"
+    }
+  ]
+}
+</script>
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+const project = JSON.parse($('project-data').textContent);
+const states = {todo:'待开发', doing:'进行中', review:'待验证', done:'已完成'};
+const phases = {
+  M2: ['资产导入、流式加载与空间 BVH', '在 8×8 区块城市中完成千步回放，核对资源回收与逻辑一致性。'],
+  M3: ['GPU 驱动绘制与多视角诊断', '对照 CPU 与 GPU 可见集，检查七个诊断通道、像素拾取与资源回收。'],
+  M4: ['万级城市与高低空压测', '对照 1080p 和 1440p 的冷启动与预热帧时，挑战整帧 P99 ≤ 8.33 ms。'],
+  M5: ['MCP 工具与端到端回归', '在万实例城市回放 300 步，定位并修正建筑重叠，复验太阳角度与全量烘焙结果。']
+};
+for (const t of project.tasks) phases[t.phase] ??= [t.phase, ''];
+// 卡片摘要仅用于快速浏览。完整目标由开发清单同步。
+const summaries = {
+  1: ['空间查询', '用 BVH 筛选候选实体对，排除仅贴面的盒体并按 ID 去重。'],
+  2: ['空间查询', '复用空间索引查找区域内的实体和指定对象的重叠邻居。'],
+  3: ['空间查询', '加速射线求交，保留端点命中并按距离和实体 ID 排序。'],
+  4: ['资产', '让相邻区块共用一份网格，按实际字节计费，在最后卸载时释放。'],
+  5: ['资产', '读取节点层级与三角网格，应用变换并校验索引和局部边界。'],
+  6: ['资产', '按内容分别缓存几何、材质和贴图，换图时复用原有网格。'],
+  7: ['资产', '追踪外部资产依赖，只重建受影响的区块并原子发布新版本。'],
+  8: ['资产', '追踪着色器入口与嵌套引用，依赖变化时只重编受影响的入口。'],
+  9: ['城市样例', '用固定种子铺设 64 个区块，生成近远两档网格和回放轨迹。'],
+  10: ['流式加载', '合并并发读取请求，取消后丢弃旧版本或旧代次的迟到结果。'],
+  11: ['流式加载', '按相机距离预取区块，超出预算时优先释放不再使用的资源。'],
+  12: ['流式加载', '以 60 Hz 记录区块提交时机，按日志回放并逐步核对逻辑哈希。'],
+  13: ['流式加载', '对照两种读取顺序和实测回放，验证起点纹理卸载后能重新载入。'],
+  14: ['渲染', '在大坐标下保持投影精度，按视锥和屏幕尺寸选取可见网格。'],
+  15: ['渲染', '按资源读写关系排列绘制顺序，检查屏障并拒绝循环依赖。'],
+  16: ['渲染', '让多个实例共用显存中的网格和纹理，核对模型轮廓与像素编号。'],
+  17: ['渲染', '用计算着色器筛选可见实例，逐项对照 CPU 选出的细节层级。'],
+  18: ['渲染', '将可见集直接转成绘制命令，省去 CPU 逐个提交实例的开销。'],
+  19: ['渲染', '等所有相关队列完成后再复用资源，等待期间仍计入显存预算。'],
+  20: ['诊断', '从同一帧还原以米为单位的深度，让各通道与拾取像素对齐。'],
+  21: ['诊断', '叠加区块与实体边界，按实际片元次数或细节层级着色。'],
+  22: ['诊断', '核对两个机位的七个通道，确认都能拾取同一栋建筑并回收资源。'],
+  23: ['渲染', '在线性空间计算光照，核对太阳角度与材质粗糙度对画面的影响。'],
+  24: ['视口', '在原生窗口用键鼠漫游，录制相机轨迹并验证跨帧率回放一致。'],
+  25: ['性能', '按帧号对齐 CPU 和 GPU 样本，统计耗时分位数、慢帧与缺块。'],
+  26: ['视口', '在窗口查看帧时和资源占用，用快捷键切换七种诊断画面。'],
+  27: ['性能', '从高空俯瞰万实例城市，核对可见数、三角形数和绘制耗时。'],
+  28: ['性能', '在最多驻留 16 块的限制下往返两轮，跟踪纹理释放与重新上传。'],
+  29: ['性能', '对照两种分辨率下的八组实测帧时，检查 P99 与 8.33 ms 的差距。'],
+  30: ['回归', '复查渲染像素与图片发布，核对中文日志截断和 KDL 报错位置。'],
+  31: ['回归', '验证射线端点命中与缺块报告，确保快照离线查询结果一致。'],
+  32: ['快照', '保存画面、字段来源和提交日志，移走构建缓存后仍能追溯旧版本。'],
+  33: ['快照', '用原有渲染状态从新机位取景，保留原图并支持新增视图拾取。'],
+  34: ['MCP', '让 CLI 与 MCP 共用七项工具，支持批量查询和跨版本字段对比。'],
+  35: ['MCP', '隔离超时、取消和进程退出，清理未发布数据后在原连接重试。'],
+  36: ['MCP', '在万实例城市中定位建筑重叠，撤销位移并复验太阳角度仍保留。']
+};
+const icons = {
+  image:'<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.7"/><path d="m21 15-5-5-10 10"/>',
+  board:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16M15 4v16"/>',
+  flag:'<path d="M5 21V4c5-5 9 4 15 0v11c-6 4-10-5-15 0"/>',
+  save:'<path d="m6 11 5 5L21 5"/><path d="M21 12a9 9 0 1 1-6-8.5"/>',
+  help:'<circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 1 1 4.4 2.6C12.5 12.4 12 13 12 14m0 3h.01"/>',
+  info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.15"/>',
+  more:'<path stroke-width="3.6" d="M4.5 12h.01M12 12h.01M19.5 12h.01"/>',
+  search:'<circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/>',
+  list:'<path d="M8 5h13M8 12h13M8 19h13M3 5h.1M3 12h.1M3 19h.1"/>',
+  plus:'<path d="M12 4v16M4 12h16"/>',
+  todo:'<circle cx="12" cy="12" r="9" stroke-dasharray="3 3.28" stroke-width="2.4"/>',
+  doing:'<circle cx="12" cy="12" r="9" stroke-width="2.1"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/>',
+  review:'<circle cx="12" cy="12" r="9" stroke-width="2.2"/><path d="M12 7v5l3 2" stroke-width="2.2"/>',
+  done:'<circle cx="12" cy="12" r="10" fill="currentColor" stroke="none"/><path d="m7.6 12 3 3 5.8-6" stroke="white" stroke-width="2.1"/>',
+  flask:'<path d="M9 3h6M10 3v6L4.5 18.2A1.8 1.8 0 0 0 6 21h12a1.8 1.8 0 0 0 1.5-2.8L14 9V3M8 14h8"/>',
+  down:'<path d="m6 9 6 6 6-6"/>',
+  up:'<path d="m6 15 6-6 6 6"/>',
+  right:'<path d="m9 6 6 6-6 6"/>',
+  cross:'<path d="m6 6 12 12M6 18 18 6"/>',
+  note:'<path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10l-6 6H6a2 2 0 0 1-2-2zM14 21v-6h6M8 8h8M8 12h5"/>',
+  export:'<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
+  import:'<path d="M12 15V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
+  reset:'<path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7"/>'
+};
+const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
+const esc = value => String(value ?? '').replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));
+
+// 等距城市。每个地块共享两条投影轴，屋顶和立面随高度平移。
+function drawCity(){
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 790 224" preserveAspectRatio="xMidYMin slice" fill="none" stroke-linejoin="round">
+    <defs>
+      <linearGradient id="glass" x2="0%" y2="100%"><stop stop-color="#c7beff"/><stop offset="1" stop-color="#f2efff"/></linearGradient>
+      <linearGradient id="shade" x2="0%" y2="100%"><stop stop-color="#8877ed"/><stop offset="1" stop-color="#c3bdff"/></linearGradient>
+      <linearGradient id="light" x2="0%" y2="100%"><stop stop-color="#e0dcff"/><stop offset="1" stop-color="#f6f5ff"/></linearGradient>
+      <pattern id="grid" patternUnits="userSpaceOnUse" width="112" height="48"><path d="M0 0 112 48M112 0 0 48" stroke="#9d91f4" stroke-width=".75"/></pattern>
+      <linearGradient id="fade" x2="0%" y2="100%"><stop stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="white"/></linearGradient>
+      <mask id="floor"><path fill="url(#fade)" d="M0 0h790v224H0z"/></mask>
+    </defs>
+    <rect width="790" height="224" fill="url(#grid)" opacity=".68" mask="url(#floor)"/>`;
+  const line = (path,color,width=1,attrs='') => {svg+=`<path d="${path}" stroke="${color}" stroke-width="${width}" ${attrs}/>`};
+  const tile = (x,y,w) => `M${x} ${y}l${-w} ${-w*3/7} ${w} ${-w*3/7} ${w} ${w*3/7}z`;
+  const box = (x,y,w,h,palette=0,style=0)=>{
+    const dy=w*3/7;
+    const [l,r,t,stroke]=[
+      ['url(#light)','#c7c1fb','#faf9ff','#9c90f2'],
+      ['url(#glass)','url(#shade)','#e2dfff','#8270e6'],
+      ['#b3a6ff','#7e6ce7','#e3deff','#715bdd'],
+      ['#eeecff','#dad7ff','#f7f6ff','#aea4f8']
+    ][palette];
+    svg+=`<g transform="translate(${x} ${y})" stroke="${stroke}" stroke-width=".95">
+      <path d="M0 0v-${h}l-${w} -${dy}v${h}z" fill="${l}"/>
+      <path d="M0 0v-${h}l${w} -${dy}v${h}z" fill="${r}"/>
+      <path d="${tile(0,-h,w)}" fill="${t}"/>`;
+    if(style){
+      for(const side of [-1,1]){
+        svg+=`<g transform="matrix(${side} -.42857 0 1 0 0)" opacity="${side===-1?.55:.76}">`;
+        let paths='';
+        if(style!==2) for(let i=5;i<h-2;i+=style===3?8:5) paths+=`M1 -${i}h${w-2}`;
+        if(style!==3) for(let i=4;i<w-1;i+=style===2?4:7) paths+=`M${i} -2v-${h-4}`;
+        line(paths,side===-1?stroke:'#f1efff',style===3?2.5:style===2?1.5:.72);
+        svg+='</g>';
+      }
+      if(w>17) line(tile(0,-h-3,w-7),stroke,.68);
+    }
+    svg+='</g>';
+  };
+  for(const [x,y] of [[240,111],[307,63],[632,60],[721,96],[495,40],[137,136],[580,31],[774,29]]){
+    line(`M${x} ${y}v148`,'#9e90ee',.8,'stroke-dasharray="3 4"');
+    line(`M${x-3.5} ${y}h7m-3.5 -3.5v7`,'#9282ef',1.4);
+  }
+  line('M70 220 455 55 840 220M182 244 567 79 830 192M24 178 227 91 565 236M450 230 810 76','#a99df3',1.1);
+  line('M245 224 524 104 795 220M498 219 755 109 816 135','#fff',6);
+  line('M245 224 524 104 795 220M498 219 755 109 816 135','#b4aafa',1,'stroke-dasharray="6 5"');
+  svg+='<g opacity=".46">';
+  for(const [x,y,w,h] of [[320,150,14,48],[344,139,16,67],[372,130,13,41],[398,124,19,33],[453,108,16,40],[548,106,14,39],[569,126,17,34],[603,128,13,54],[655,138,16,80],[686,147,19,52],[735,159,17,24],[779,168,24,84],[265,155,15,27]]){
+    box(x,y,w,h,3,1);
+  }
+  svg+='</g>';
+  const lots=[
+    [415,138,22,57,0,3],[567,139,20,53,0,1],[519,151,24,72,1,3],
+    [469,164,33,112,1,1],[469,52,23,11,1,2],[469,41,12,6,2,0],
+    [366,165,24,73,0,2],[366,92,13,6,1,0],[315,176,20,37,0,1],
+    [609,176,29,80,1,2],[609,96,17,7,0,0],[661,179,20,41,0,1],
+    [711,186,25,61,0,3],[407,182,17,38,2,2],[542,187,25,54,2,1],
+    [203,194,15,22,3,0],[266,196,20,23,0,0],[348,197,20,26,1,3],
+    [486,207,25,50,0,2],[762,208,22,36,1,1],[575,210,21,22,0,3],
+    [397,215,24,40,0,1],[290,217,22,16,3,0],[219,224,26,13,0,0],
+    [644,231,36,47,0,1],[644,184,22,7,0,0],[704,233,18,30,1,2],
+    [525,237,21,22,1,0],[445,244,29,27,3,0],[348,249,22,24,2,0],
+    [745,256,26,27,0,3],[591,265,32,38,2,2]
+  ];
+  for(const b of lots) box(...b);
+  line('M469 30V10m-5 22V20','#8272e6',1.3);
+  for(const [x,y,w] of [[270,81,11],[555,42,9],[735,59,16],[160,175,8],[202,120,5]]){
+    line(`M${x} ${y}v25`,'#9e90ee',.9,'stroke-dasharray="2 3"');
+    box(x,y,w,w,1);
+  }
+  $('city').innerHTML=svg+'</svg>';
+}
+const preview=new Image();
+preview.className='hero-shot';
+preview.alt='';
+preview.onload=()=>$('city').replaceChildren(preview);
+preview.onerror=drawCity;
+preview.src='../../artifacts/v01/inspection/rgb.png';
+
+// 仓库数据只读，用户操作只保存差异。
+const storageKey='vectis.board.v01.'+location.pathname;
+const base = new Map(project.tasks.map(t=>[t.id,t]));
+const blank = () => ({version:1, changes:{}, custom:[]});
+const isText = (s,limit) => typeof s==='string' && s.length<=limit;
+const validStatus = s=>typeof s==='string' && Object.hasOwn(states,s);
+function readBackup(raw){
+  const obj=JSON.parse(raw);
+  if(obj?.version!==1 || !Array.isArray(obj.custom) || !obj.changes || typeof obj.changes!=='object' || Array.isArray(obj.changes)) throw Error();
+  const result=blank(), seen=new Set();
+  for(const [key,entry] of Object.entries(obj.changes)){
+    if(!base.has(+key) || String(+key)!==key || !isText(entry.note,4000) || (entry.status!==undefined && !validStatus(entry.status))) throw Error();
+    result.changes[key]={note:entry.note,status:entry.status};
+  }
+  for(const {id,title,phase,status,note,description} of obj.custom){
+    if(!Number.isSafeInteger(id)||id<=0||seen.has(id)||!isText(title,100)||!title.trim()||
+       !isText(phase,12)||!Object.hasOwn(phases,phase)||!validStatus(status)||!isText(note,4000)||!isText(description,1000)) throw Error();
+    seen.add(id);
+    result.custom.push({id,title,phase,status,note,description});
+  }
+  return result;
+}
+let data=blank(), storageOK=true;
+try{
+  const raw=localStorage.getItem(storageKey);
+  if(raw) data=readBackup(raw);
+}catch{storageOK=false}
+let page=location.hash==='#phases'?'phases':'board', view='board', phase='', expanded=false, showEmpty=false, activeMenu=null, toastTimer, undo=null;
+function allTasks(){
+  return project.tasks.map(t=>{
+    const change=data.changes[t.id]||{};
+    const [module,description]=summaries[t.id]||['开发',t.details];
+    return {...t,key:String(t.id),module,description,status:change.status||t.status,note:change.note||''};
+  }).concat(data.custom.map(t=>({...t,key:'L'+t.id,module:'自建',tests:[],found:[],local:true})));
+}
+const findTask=key=>allTasks().find(t=>t.key===key);
+function announce(message,previous=null){
+  clearTimeout(toastTimer);
+  undo=previous;
+  $('toast').innerHTML=esc(message)+(undo?'<button data-action="undo">撤销</button>':'');
+  $('toast').hidden=false;
+  toastTimer=setTimeout(()=>{$('toast').hidden=true;undo=null},5000);
+}
+function commit(next,message,allowUndo=true){
+  const previous=data;
+  data=next;
+  try{
+    localStorage.setItem(storageKey,JSON.stringify(data));
+    storageOK=true;
+  }catch{storageOK=false}
+  render();
+  announce(storageOK?message:'保存失败，当前改动仅在此页有效，请导出备份',allowUndo?previous:null);
+}
+function updateTask(next,t,status,note){
+  if(t.local){
+    Object.assign(next.custom.find(c=>c.id===t.id),{status,note});
+  }else{
+    const changed=status!==base.get(t.id).status;
+    if(!changed && !note) delete next.changes[t.id];
+    else next.changes[t.id]=changed?{status,note}:{note};
+  }
+}
+function move(key,status){
+  const t=findTask(key);
+  if(!t||!validStatus(status)||status===t.status) return;
+  const next=structuredClone(data);
+  updateTask(next,t,status,t.note);
+  commit(next,`${number(t)} 已移至「${states[status]}」`);
+}
+const number=t=>t.local?'L-'+t.id:'VEC-'+String(t.id).padStart(2,'0');
+const countDone=tasks=>tasks.filter(t=>t.status==='done').length;
+const percent=(n,total)=>total?Number((n*100/total).toFixed(1)):0;
+function progress(n,total){
+  const parts=Math.min(total,56);
+  const done=total?Math.round(n*parts/total):0;
+  return `<div class="track" role="progressbar" aria-label="完成比例" aria-valuenow="${percent(n,total)}">${'<i class="filled"></i>'.repeat(done)}${'<i></i>'.repeat(parts-done)}</div>`;
+}
+function currentPhase(tasks){
+  return Object.keys(phases).find(name=>tasks.some(t=>t.phase===name&&t.status!=='done'));
+}
+function renderSummary(tasks){
+  const n=countDone(tasks), total=tasks.length, current=currentPhase(tasks);
+  $('summary').innerHTML=`<div class="line"><span>已完成 <b>${n}</b> / ${total} 项任务</span><strong>${percent(n,total)}%</strong></div>${progress(n,total)}`;
+  $('current').innerHTML=current
+    ? icon('flag')+`<span class="caption">当前里程碑</span><button data-filter="${current}">${current} · ${esc(phases[current][0])} ${icon('right')}</button>`
+    : icon('done')+'任务已全部完成，可查看里程碑验收依据';
+  $('storage').innerHTML=icon(storageOK?'save':'info')+`<span class="save-label">${storageOK?'已保存到本地':'本地存储不可用'}</span>`;
+  $('storage').title=storageOK?'修改保存在此浏览器，可导出备份':'请导出备份，关闭网页后改动可能丢失';
+  $('stamp').textContent=`仓库快照  ${project.updated}　·　按开发清单统计${storageOK?'':'　·　本地保存不可用'}`;
+}
+function matches(t){
+  if(phase && t.phase!==phase) return false;
+  const q=$('query').value.trim().toLowerCase();
+  if(!q) return true;
+  const haystack=[number(t),'#'+t.id,t.title,t.phase,t.module,t.description,t.note,states[t.status],...t.tests].join(' ').toLowerCase();
+  return q.split(/\s+/).every(word=>haystack.includes(word));
+}
+const tag=t=>`<span class="tag ${t.phase}">${t.phase}</span>`;
+const stateIcon=s=>`<span class="status-icon" data-state="${s}">${icon(s)}</span>`;
+const menuButton=t=>`<button class="square" data-action="task-menu" aria-label="${number(t)} 操作" title="任务操作" aria-haspopup="true" aria-expanded="false">${icon('more')}</button>`;
+const tested=t=>Array.isArray(t.passed);
+const testCount=t=>t.local?'':`<span class="row tests" title="${tested(t)?'通过的目标测试':'找到的测试定义'} ${(t.passed||t.found).length} / ${t.tests.length}">${icon('flask')} ${(t.passed||t.found).length}/${t.tests.length}</span>`;
+const noteIcon=t=>t.note?`<span class="note-icon" title="有备注">${icon('note')}</span>`:'';
+const itemProps=t=>`tabindex="0" data-key="${t.key}" aria-label="${number(t)} ${esc(t.title)}，${states[t.status]}，查看详情"`;
+function card(t){
+  return `<article class="card" draggable="true" ${itemProps(t)}>
+    <div class="line card-meta"><span>${number(t)}</span>${menuButton(t)}</div>
+    <h3>${esc(t.title)}</h3>
+    ${t.description||t.note?`<p>${esc(t.description||t.note)}</p>`:''}
+    <div class="row card-foot">${tag(t)}<span class="tag">${t.module}</span>${noteIcon(t)}${testCount(t)}</div>
+  </article>`;
+}
+function lane(status,visible,single){
+  const items=visible.filter(t=>t.status===status);
+  if(status==='done') items.reverse().sort((a,b)=>
+    Number(b.local||!!data.changes[b.id]?.status)-Number(a.local||!!data.changes[a.id]?.status));
+  const more=status==='done' && !single && items.length>3;
+  const limit=more&&!expanded?3:items.length;
+  return `<section class="lane" data-lane="${status}" aria-label="${states[status]}">
+    <div class="line lane-bar">
+      <h2 class="row">${stateIcon(status)}${states[status]}<span class="count">${items.length}</span></h2>
+      <button class="square" title="新建${states[status]}任务" aria-label="新建${states[status]}任务" data-action="create" data-status="${status}">${icon('plus')}</button>
+    </div>
+    <div class="stack">${items.length?items.slice(0,limit).map(card).join(''):`<button class="drop" data-action="create" data-status="${status}">${icon('plus')} 添加任务</button>`}</div>
+    ${more?`<button class="more" data-action="expand" aria-expanded="${expanded}">${expanded?'收起已完成任务':`展开其余 ${items.length-3} 项`} ${icon(expanded?'up':'down')}</button>`:''}
+  </section>`;
+}
+function list(items){
+  return `<div class="list">
+    <div class="table-row table-head"><span class="task-id">编号</span><span>任务名称</span><span class="phase-head">里程碑</span><span class="module">模块</span><span class="test-head">目标测试</span><span>状态</span></div>
+    ${items.map(t=>`<article class="table-row" ${itemProps(t)}>
+      <span class="task-id">${number(t)}</span>
+      <span class="task-title">${esc(t.title)} ${noteIcon(t)}</span>${tag(t)}<span class="module">${t.module}</span>
+      ${testCount(t)||'<span class="tests">—</span>'}<span class="row state-label">${stateIcon(t.status)}${states[t.status]}</span>${menuButton(t)}
+    </article>`).join('')}</div>`;
+}
+function resultLink(phase){
+  const [id,label]=phase==='M5'?['edit','查看编辑复验']:phase==='M4'?['bench','查看性能实测']:['scene','查看城市渲染'];
+  return `<a class="show-link" href="showcase.html#${id}">${icon('image')}${label}${icon('right')}</a>`;
+}
+function phaseRows(tasks){
+  return `<h2 class="phase-title">里程碑进度</h2><div class="phases">${Object.entries(phases).map(([name,[title,goal]])=>{
+    const group=tasks.filter(t=>t.phase===name);
+    const n=countDone(group), total=group.length;
+    const report=project.tasks.find(t=>t.phase===name&&t.path.endsWith('/verified.json'));
+    return `<section class="phase-row">
+      <div><h3 class="row"><span class="tag ${name}">${name}</span>${esc(title)}</h3><p>${esc(goal)}</p>${report?`<p>${esc(report.evidence)}</p>`:''}${resultLink(name)}</div>
+      <div class="phase-stats"><div class="line"><span>已完成 ${n} / ${total}</span><b>${percent(n,total)}%</b></div>${progress(n,total)}</div>
+      <button class="btn" data-filter="${name}">查看任务${icon('right')}</button>
+    </section>`;
+  }).join('')}</div>
+  <p class="footnote">M0 最小运行工程和 M1 跨区编辑已在项目 README 中记录。本版从 M2 开始统计。<a href="../V0.1验收.md">查看验收报告</a></p>`;
+}
+function kanban(items){
+  const order=Object.keys(states);
+  const visible=order.filter(s=>showEmpty||items.some(t=>t.status===s));
+  const missing=order.filter(s=>!visible.includes(s));
+  const n=visible.length;
+  const layout=['','single','compact','compact three',''][n];
+  const drops=missing.map(s=>`<div class="row" data-lane="${s}">${stateIcon(s)} 移至${states[s]}</div>`).join('');
+  return `<div class="lanes ${layout}" style="--count:${n}">${visible.map(s=>lane(s,items,n===1)).join('')}
+    ${drops?`<div class="drag-zones">${drops}</div>`:''}</div>`;
+}
+function renderContent(tasks=allTasks()){
+  if(page==='phases'){
+    $('content').innerHTML=phaseRows(tasks);
+    return;
+  }
+  const visible=tasks.filter(matches);
+  $('content').innerHTML=!visible.length
+    ? '<div class="empty"><p>没有匹配的任务</p><button class="btn" data-filter="">清除筛选</button></div>'
+    : view==='list'?list(visible):kanban(visible);
+}
+function render(){
+  closeMenu();
+  const tasks=allTasks();
+  renderSummary(tasks);
+  document.querySelectorAll('[data-page]').forEach(b=>{
+    if(b.dataset.page===page) b.setAttribute('aria-current','page');
+    else b.removeAttribute('aria-current');
+  });
+  $('toolbar').hidden=page!=='board';
+  $('phases').innerHTML=['',...Object.keys(phases)].map(name=>
+    `<button aria-pressed="${phase===name}" data-filter="${name}" title="${name?esc(phases[name][0]):'显示全部里程碑'}">${name||'全部任务'}</button>${name?'':'<span class="divider"></span>'}`
+  ).join('');
+  document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',view===b.dataset.view));
+  renderContent(tasks);
+}
+
+const menu=$('menu'), dialog=$('dialog');
+function closeMenu(){
+  menu.hidden=true;
+  activeMenu?.setAttribute('aria-expanded','false');
+  activeMenu=null;
+}
+function showMenu(button,t){
+  if(button===activeMenu) return closeMenu();
+  closeMenu();
+  activeMenu=button;
+  button.setAttribute('aria-expanded','true');
+  menu.innerHTML=t?
+    `<button data-action="details" data-target="${t.key}">${icon('note')}查看与编辑</button><hr>
+    <p>移动到</p>${Object.entries(states).filter(([s])=>t.status!==s).map(([s,label])=>
+      `<button data-action="move" data-target="${t.key}" data-status="${s}">${stateIcon(s)}${label}</button>`).join('')}`:
+    `<button data-action="info">${icon('info')}数据与使用说明</button>
+     ${page==='board'&&view==='board'?`<button data-action="empty">${icon('board')}${showEmpty?'隐藏空列':'显示空列'}</button>`:''}
+     <button data-action="export">${icon('export')}导出本地备份</button>
+     <button data-action="import">${icon('import')}导入本地备份</button>
+     <hr><button data-action="reset" class="danger">${icon('reset')}恢复仓库快照</button>`;
+  menu.hidden=false;
+  positionMenu();
+  menu.querySelector('button').focus({preventScroll:true});
+}
+function positionMenu(){
+  if(!activeMenu) return;
+  const r=activeMenu.getBoundingClientRect();
+  if(r.bottom<0 || r.top>innerHeight) return closeMenu();
+  menu.style.left=Math.max(8,r.right-menu.offsetWidth)+'px';
+  menu.style.top=(r.bottom+menu.offsetHeight+12<=innerHeight?r.bottom+5:Math.max(8,r.top-menu.offsetHeight-5))+'px';
+}
+function modal(title,body,actions,onSubmit){
+  if(dialog.open) dialog.close();
+  dialog.innerHTML=`<form>
+    <div class="modal-body">
+      <div class="line modal-heading"><h2 id="modal-title">${esc(title)}</h2>
+        <button type="button" data-action="close" class="square" aria-label="关闭">${icon('cross')}</button>
+      </div>
+      ${body}
+    </div>
+    <div class="modal-actions">${actions}</div>
+  </form>`;
+  dialog.querySelector('form').onsubmit=event=>{
+    event.preventDefault();
+    if(onSubmit) onSubmit(new FormData(event.target));
+    else dialog.close();
+  };
+  dialog.showModal();
+  dialog.scrollTop=0;
+}
+const cancel='<button type="button" class="btn" data-action="close">取消</button>';
+const submit=(text,destructive=false)=>`<button type="submit" class="btn ${destructive?'danger':'primary'}">${text}</button>`;
+function confirmChange(title,message,action,callback){
+  modal(title,`<p class="text">${esc(message)}</p>`,cancel+submit(action,true),()=>{
+    dialog.close();
+    callback();
+  });
+}
+function options(entries,value){
+  return Object.entries(entries).map(([key,text])=>`<option value="${key}" ${value===key?'selected':''}>${esc(text)}</option>`).join('');
+}
+function showTask(t,initial='todo'){
+  const editing=!!t, custom=!t||t.local;
+  const startPhase=t?.phase||phase||currentPhase(allTasks())||Object.keys(phases).at(-1);
+  const heading=custom?(editing?'编辑任务':'新建任务'):t.title;
+  const about=custom?`<label class="field">任务名称
+      <input name="title" autofocus required maxlength="100" pattern=".*\\S.*" placeholder="要完成什么？" value="${esc(t?.title)}">
+    </label>`:
+    `<div class="row card-meta">${number(t)} ${tag(t)}<span class="tag">${t.module}</span></div>
+    <p class="text" style="margin-top:12px">${esc(t.description)}</p>${resultLink(t.phase)}`;
+  const controls=`<div class="fields">
+    <label class="field">状态<select name="status" id="task-state">${options(states,t?.status||initial)}</select></label>
+    <label class="field">里程碑<select name="phase" ${custom?'':'disabled'}>${options(Object.fromEntries(Object.entries(phases).map(([k,v])=>[k,k+' · '+v[0]])),startPhase)}</select></label>
+  </div>`;
+  const details=custom?`<label class="field">任务描述<textarea name="description" maxlength="1000" placeholder="补充目标或验收条件">${esc(t?.description)}</textarea></label>`:
+    `<div class="evidence">
+       <p><b>仓库记录 · ${states[base.get(t.id).status]}</b></p><p>${esc(t.evidence)}</p>
+       <small>${esc(t.path)}</small>
+     </div>
+     <details open><summary>目标测试 · ${tested(t)?'通过':'找到'} ${(t.passed||t.found).length} / ${t.tests.length}</summary>
+       ${t.tests.map(name=>`<div class="line test-row"><code>${esc(name)}</code>${t.passed?.includes(name)?'<span class="found">已通过</span>':t.found.includes(name)?'<span class="found">已定义</span>':'<span>未找到</span>'}</div>`).join('')}
+       <small>通过记录来自工作区实跑日志，未匹配结果时只列出源码定义。</small>
+     </details>
+     <details><summary>查看清单原文</summary><p class="text">${esc(t.details)}</p></details>`;
+  const note=`<label class="field">本地备注<textarea name="note" maxlength="4000" rows="3" placeholder="记录进展、阻塞原因或下一步">${esc(t?.note)}</textarea></label>`;
+  const extra=t?.local?`<button class="quiet danger" type="button" data-action="delete" data-target="${t.key}">删除任务</button>`:
+    editing&&base.get(t.id).status!==t.status?`<button class="quiet" type="button" data-action="restore-state" data-target="${t.key}">沿用仓库状态</button>`:'';
+  modal(heading,about+controls+details+note,extra+cancel+submit(editing?'保存修改':'创建任务'),form=>{
+    const status=form.get('status'), note=form.get('note').trim(), next=structuredClone(data);
+    let key=t?.key;
+    if(custom){
+      const local={
+        id:t?.id??(Math.max(0,...next.custom.map(c=>c.id))+1),
+        title:form.get('title').trim(),status,phase:form.get('phase'),note,
+        description:form.get('description').trim()
+      };
+      if(!local.title) return;
+      if(editing) Object.assign(next.custom.find(c=>c.id===t.id),local);
+      else next.custom.push(local);
+      key='L'+local.id;
+      if(phase && phase!==local.phase) phase=local.phase;
+    }else updateTask(next,t,status,note);
+    dialog.close();
+    if(!editing) $('query').value='';
+    commit(next,editing?'已保存任务修改':'已创建任务');
+    if(!editing) document.querySelector(`[data-key="${key}"]`)?.scrollIntoView({block:'nearest'});
+  });
+}
+function showInfo(){
+  const total=project.tasks.length,n=countDone(project.tasks);
+  const custom=data.custom.length,changed=Object.values(data.changes).filter(t=>t.status).length;
+  modal('数据与使用说明',`
+    <p class="text">仓库快照更新于 ${esc(project.updated)}。V0.1 清单共有 ${total} 项，完成 ${n} 项。看板按任务数等权计算。</p>
+    <h3>进度从哪里来？</h3>
+    <p class="text">任务来自《开发清单》。刷新时会核对工作区测试、源码摘要和独立里程碑报告。缺少本地实测文件时可浏览内置的验收快照。点开任务可核对原文和状态依据。</p>
+    <p class="text">试管数字优先显示通过数与目标数。只有定义时可悬停或点开卡片查看依据。</p>
+    <h3>如何更新任务？</h3>
+    <p class="text">拖动卡片或点击卡片菜单可以更改状态。空列默认隐藏，可从右上角菜单显示。按 / 搜索编号、标题、标签、摘要、备注或测试名。点击任务可以记录备注。</p>
+    <p class="text">当前有 ${custom} 项自建任务，${changed} 项手动调整状态，均计入看板。修改仅保存在本机此浏览器，清理浏览数据或移动网页前请从右上角导出备份。备份只包含本地改动。</p>
+    <h3>如何刷新仓库快照？</h3>
+    <p class="text">在 Windows 中双击同目录下的「刷新并打开看板.cmd」，可同时更新进度和成果。也可在仓库根目录分别运行 <code>python docs/roadmap/sync_board.py</code> 和 <code>python docs/roadmap/showcase.py</code> 后刷新网页。需要 Python 3.9 或更新版本，刷新不会执行引擎测试。本地状态优先，可在任务详情中选择沿用仓库状态。</p>
+  `,submit('知道了'));
+}
+function exportChanges(){
+  const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  const link=document.createElement('a');
+  link.href=url;
+  link.download='vectis-board-'+new Date().toISOString().slice(0,10)+'.json';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+$('upload').addEventListener('change',async e=>{
+  const file=e.target.files[0];
+  e.target.value='';
+  if(!file) return;
+  try{
+    const next=readBackup(await file.text());
+    confirmChange('导入本地备份',`此备份含 ${next.custom.length} 项自建任务和 ${Object.keys(next.changes).length} 项修改。导入将替换当前浏览器里这块看板的本地改动。`,'替换并导入',()=>{
+      clearFilter();
+      commit(next,'已导入备份');
+    });
+  }catch{announce('未能导入，请选择本看板导出的有效 JSON 备份')}
+});
+function clearFilter(name=''){
+  page='board';
+  phase=name;
+  $('query').value='';
+  expanded=false;
+}
+
+document.addEventListener('click',event=>{
+  const button=event.target.closest('button'), item=event.target.closest('[data-key]');
+  const d=button?.dataset||{};
+  if(d.action!=='task-menu' && d.action!=='manage') closeMenu();
+  if(!button){
+    if(item) showTask(findTask(item.dataset.key));
+    return;
+  }
+  if(d.page){page=d.page;render();return}
+  if(d.view){view=d.view;render();return}
+  if(d.filter!==undefined){
+    if(!d.filter||page==='phases'||button.closest('#current')) clearFilter(d.filter);
+    else {phase=d.filter;expanded=false}
+    render();
+    return;
+  }
+  switch(d.action){
+    case 'create': showTask(null,d.status);break;
+    case 'empty': showEmpty=!showEmpty;renderContent();break;
+    case 'task-menu': showMenu(button,findTask(item.dataset.key));break;
+    case 'manage': showMenu(button);break;
+    case 'details': showTask(findTask(d.target));break;
+    case 'move': move(d.target,d.status);break;
+    case 'close': dialog.close();break;
+    case 'info': showInfo();break;
+    case 'export': exportChanges();break;
+    case 'import': $('upload').click();break;
+    case 'restore-state': $('task-state').value=base.get(+d.target).status;break;
+    case 'expand':
+      expanded=!expanded;renderContent();
+      if(!expanded) document.querySelector('.more')?.scrollIntoView({block:'nearest'});
+      break;
+    case 'undo':
+      if(undo) commit(undo,'已撤销修改',false);
+      break;
+    case 'delete': {
+      const t=findTask(d.target);
+      if(!t?.local) break;
+      confirmChange('删除自建任务',`确定删除「${t.title}」和相关备注吗？`,'删除',()=>{
+        const next=structuredClone(data);
+        next.custom=next.custom.filter(c=>c.id!==t.id);
+        commit(next,'已删除任务');
+      });
+      break;
+    }
+    case 'reset':
+      confirmChange('恢复仓库快照','将移除此浏览器内的自建任务、状态修改和备注，恢复本页内置的仓库记录。建议先导出本地备份。','恢复快照',()=>{
+        clearFilter();
+        commit(blank(),'已恢复仓库快照');
+      });
+      break;
+  }
+});
+$('query').addEventListener('input',()=>{expanded=false;renderContent()});
+document.addEventListener('keydown',e=>{
+  if(dialog.open || e.isComposing) return;
+  if(e.key==='Escape' && activeMenu){
+    activeMenu.focus({preventScroll:true});
+    closeMenu();
+  }else if(e.key==='/' && e.target!==$('query')&&!e.ctrlKey&&!e.altKey&&!e.metaKey){
+    e.preventDefault();
+    if(page!=='board'){page='board';render()}
+    closeMenu();$('query').focus();$('query').select();
+  }else if((e.key==='Enter'||e.key===' ') && e.target.matches('[data-key]')){
+    e.preventDefault();showTask(findTask(e.target.dataset.key));
+  }
+});
+document.addEventListener('focusin',e=>{
+  if(activeMenu && !menu.contains(e.target) && !activeMenu.contains(e.target)) closeMenu();
+});
+window.addEventListener('resize',positionMenu);
+window.addEventListener('scroll',positionMenu);
+let dragged=null;
+function resetDrag(){
+  dragged?.classList.remove('dragging');
+  dragged=null;
+  document.querySelector('[data-over]')?.removeAttribute('data-over');
+}
+$('content').addEventListener('dragstart',e=>{
+  dragged=e.target.closest('.card');
+  if(!dragged) return;
+  closeMenu();
+  e.dataTransfer.setData('text/plain',dragged.dataset.key);
+  e.dataTransfer.effectAllowed='move';
+  dragged.classList.add('dragging');
+});
+$('content').addEventListener('dragover',e=>{
+  if(!dragged) return;
+  const lane=e.target.closest('[data-lane]');
+  const prev=document.querySelector('[data-over]');
+  if(prev!==lane) prev?.removeAttribute('data-over');
+  if(!lane) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect='move';
+  lane.setAttribute('data-over','');
+});
+$('content').addEventListener('drop',e=>{
+  const lane=e.target.closest('[data-lane]');
+  if(!lane || !dragged) return;
+  e.preventDefault();
+  const key=dragged.dataset.key;
+  resetDrag();
+  move(key,lane.dataset.lane);
+});
+document.addEventListener('dragend',resetDrag);
+window.addEventListener('storage',event=>{
+  if(event.key!==storageKey) return;
+  try{
+    data=event.newValue?readBackup(event.newValue):blank();
+    dialog.close();
+    render();announce('已同步其他页面的修改');
+  }catch{announce('其他页面的数据无法读取，请检查备份')}
+});
+render();
+</script>
+</body>
+</html>
