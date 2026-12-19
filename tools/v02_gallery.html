@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vectis 0.2 · 城市实机对照</title>
+<style>
+*{box-sizing:border-box}
+body{--paper:#f2f5f5;--accent:#c7ed68;--dim:#a8b2ba;margin:0;background:#111619;color:var(--paper);font:15px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(96vw,1620px,max(1050px,155vh));margin:auto;padding:0 0 22px}
+header,nav,footer,.rail,.choices,.readout{display:flex;align-items:center}
+header{min-height:66px;gap:14px}
+svg{color:var(--accent);width:29px}
+h1{font:700 26px "Segoe UI";letter-spacing:-1px;margin:0}
+small,.readout,header span{font:14px Consolas,monospace;color:var(--dim)}
+header span{border-left:1px solid #435056;padding-left:17px}
+header small{margin-left:auto}
+.rail{gap:20px}
+figure{position:relative;flex:1;aspect-ratio:16/9;overflow:hidden;margin:0;background:#1b2226;isolation:isolate}
+figure img{position:absolute;inset:0;height:100%;width:100%;object-fit:contain;pointer-events:none;user-select:none}
+#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#bar{position:absolute;left:var(--split);width:2px;top:0;bottom:0;background:white;box-shadow:0 0 6px #1117}
+#bar b{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--paper);color:#152123;font:700 18px/36px Consolas;text-align:center;width:36px;border-radius:50%;box-shadow:0 1px 8px #0005}
+input{appearance:none;opacity:0;position:absolute;inset:0;margin:0;width:100%;height:100%;cursor:ew-resize;touch-action:pan-y}
+input::-webkit-slider-thumb{appearance:none;width:1px;height:100%}
+figure:has(input:focus-visible){outline:3px solid var(--accent);outline-offset:3px}
+.tag{position:absolute;bottom:14px;left:14px;font-size:13px;padding:5px 10px;background:#101719dd}
+.tag.current{left:auto;right:14px;color:var(--accent)}
+nav{width:150px;flex-direction:column;gap:12px}
+button{font:inherit;background:transparent;color:var(--dim);cursor:pointer;border:0;padding:0}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+button:hover{color:white}
+nav button{width:100%;text-align:left;position:relative}
+nav img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;filter:brightness(.66)}
+nav button[aria-pressed=true] img,nav button:hover img{filter:none}
+nav button[aria-pressed=true] img{outline:2px solid var(--accent);outline-offset:2px}
+nav span{display:block;padding-top:5px;font-size:14px}
+button[aria-pressed=true]{color:var(--accent)}
+footer{justify-content:space-between;gap:15px;padding:14px 0 10px;flex-wrap:wrap}
+.choices{gap:15px}
+.choices button{padding:6px 1px;border-bottom:2px solid transparent}
+.choices button[aria-pressed=true]{border-color:var(--accent)}
+strong{font-size:19px;margin-right:14px}
+#hint{color:var(--dim);font-size:14px}
+.readout{padding:14px 0;border-top:1px solid #384349;gap:12px 30px;flex-wrap:wrap}
+.readout b{color:var(--paper);font-weight:400}
+[hidden]{display:none!important}
+@media(max-width:1200px){nav{width:12%;gap:9px}.rail{gap:15px}nav span{font-size:12px}}
+@media(max-width:900px){main{width:94vw}.rail{display:block}nav{margin-top:16px;width:100%;flex-direction:row;gap:12px}nav button{flex:1}header small{font-size:11px}footer{gap:8px}}
+@media(max-width:620px){header small,#hint{display:none}header{min-height:54px}header span{font-size:12px}.tag{bottom:6px;left:6px;font-size:11px}.tag.current{right:6px}nav{gap:7px}nav span{text-align:center;font-size:11px}.readout{font-size:12px;gap:9px 15px}strong{font-size:16px}.choices{gap:10px}.choices button{font-size:13px}}
+</style>
+<main>
+<header>
+  <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M0 3h7l9 17 9-17h7L16 31zM11 3h10l-5 10z"/></svg>
+  <h1>Vectis</h1><span>0.2 / 城市实机对照</span><small id="device"></small>
+</header>
+<div class="rail">
+ <figure style="--split:38%">
+   <img id="right" alt="组合画质"><img id="left" alt="索引绘制参考">
+   <div id="bar"><b>‹ ›</b></div>
+   <span class="tag" id="before">索引参考</span><span class="tag current" id="after">DXR + 体积云</span>
+   <input type="range" id="split" min="0" max="100" value="38" aria-label="左右拖动比较原生渲染画面">
+ </figure>
+ <nav aria-label="切换机位"></nav>
+</div>
+<footer>
+ <div aria-live="polite"><strong id="title"></strong><span id="hint"></span></div>
+ <div class="choices"><button>索引参考</button><button>拖动对照</button><button>组合画质</button></div>
+</footer>
+<div class="readout"></div>
+</main>
+<script>
+const {views,gpu}=/*CAPTURES*/;
+const el=s=>document.querySelector(s), img=s=>'data:image/png;base64,'+s;
+const controls=[...document.querySelectorAll('.choices button')];
+let current=0,position=38;
+el('#device').textContent=gpu+'  /  DX12  /  1920 × 1080';
+function show(value){
+ const both=value>0&&value<100;
+ if(both)position=value;
+ el('figure').style.setProperty('--split',value+'%');
+ el('#split').value=value;
+ el('#split').hidden=el('#bar').hidden=!both;
+ el('#before').hidden=value<14;
+ el('#after').hidden=value>80;
+ controls.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===(value===0?2:value===100?0:1))));
+}
+function select(i){
+ current=i;
+ const v=views[i];
+ el('#right').src=img(v.rgb);
+ el('#left').hidden=el('.choices').hidden=!v.reference;
+ if(v.reference)el('#left').src=img(v.reference);
+ el('#title').textContent=v.title;
+ el('#hint').textContent=v.description;
+ document.querySelectorAll('nav button').forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+ const line=el('.readout');
+ line.replaceChildren();
+ for(const [label,n] of [['组合画质 · 实例',10000],['提交的 Meshlet',v.count-v.culled],['剔除的 Meshlet',v.culled],['三角形',v.triangles],['太阳仰角',v.sun[1]+'°']]){
+  const s=document.createElement('span'),b=document.createElement('b');
+  b.textContent=n.toLocaleString('en-US');s.append(label+' ',b);line.append(s);
+ }
+ show(v.reference?position:0);
+}
+views.forEach((v,i)=>{
+ const b=document.createElement('button'),t=document.createElement('span'),p=new Image();
+ p.alt='';p.src=img(v.rgb);t.textContent=v.title;b.append(p,t);b.onclick=()=>select(i);el('nav').append(b);
+});
+controls.forEach((b,i)=>b.onclick=()=>show([100,position,0][i]));
+el('#split').oninput=e=>show(Math.min(99,Math.max(1,+e.target.value)));
+document.addEventListener('keydown',e=>{
+ if(e.key==='ArrowUp'||e.key==='ArrowDown'){
+  e.preventDefault();select((current+(e.key==='ArrowUp'?-1:1)+views.length)%views.length);
+ }
+});
+select(0);
+</script>
+</html>
