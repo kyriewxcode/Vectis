@@ -14,5 +14,8 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
+vectis-baker.workspace = true
+vectis-math.workspace = true
 vectis-protocol.workspace = true
 vectis-supervisor.workspace = true
+vectis-world.workspace = true

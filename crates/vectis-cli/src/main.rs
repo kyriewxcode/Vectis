@@ -1,4 +1,5 @@
-//! `vectis` CLI — shared contract frontend over `vectis-supervisor` and `vectis-worker`.
+//! `vectis` CLI — shared contract frontend over `vectis-baker`, `vectis-world`,
+//! `vectis-supervisor`, and `vectis-worker`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -6,18 +7,20 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use vectis_baker::build_world;
+use vectis_math::{ChunkCoord, OrthoCamera};
 use vectis_protocol::{
-    AdapterLuid, AdapterSelection, ErrorCode, ProtocolError, RenderTriangleRequest, WorkerPayload,
-    WorkerRequest,
+    AdapterLuid, AdapterSelection, CaptureViewRequest, DiagnosticChannel, ErrorCode,
+    InspectRequest, PickRequest, ProtocolError, RenderTriangleRequest, RunMode, SessionRunRequest,
+    SpatialQueryKind, SpatialQueryRequest, WorkerPayload, WorkerRequest, WorldBuildRequest,
 };
-use vectis_supervisor::{RunOptions, Supervisor};
+use vectis_supervisor::{
+    inspect_snapshot, pick_snapshot, query_snapshot_spatial, RunOptions, Supervisor,
+};
+use vectis_world::validate_world;
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "vectis",
-    version,
-    about = "Vectis AI-First 3D Engine CLI (M0 Minimal Runnable Foundation)"
-)]
+#[command(name = "vectis", version, about = "Vectis AI-First 3D Engine CLI")]
 struct Cli {
     /// Enumerate DXGI adapters (plus WARP) with LUID, VRAM, driver version, and optional capabilities.
     #[arg(long)]
@@ -40,7 +43,7 @@ struct Cli {
     #[arg(long, global = true)]
     adapter_luid: Option<String>,
 
-    /// Disable DX12 Debug Layer (enabled by default in M0).
+    /// Disable DX12 Debug Layer (enabled by default).
     #[arg(long, global = true)]
     no_debug_layer: bool,
 
@@ -60,7 +63,6 @@ struct Cli {
 enum Commands {
     /// Enumerate DXGI adapters and discovered DXC compiler version.
     ListAdapters {
-        /// Probe SM 6.6 / Binding Tier 3 / Bindless compute capabilities on each adapter.
         #[arg(long)]
         probe: bool,
     },
@@ -80,6 +82,109 @@ enum Commands {
     VerifyRecovery,
     /// Verify basic worker IPC health.
     Ping,
+    /// Validate a `.vworld` and its referenced `.vlayer` KDL files.
+    Validate {
+        #[arg(long)]
+        world: PathBuf,
+    },
+    /// Incrementally or fully bake a `.vworld` project into versioned `.vchunk` artifacts.
+    Build {
+        #[arg(long)]
+        world: PathBuf,
+        #[arg(long)]
+        build_dir: PathBuf,
+        #[arg(long)]
+        full: bool,
+    },
+    /// Execute a deterministic headless session run, capture top-down MRT views, and publish an immutable snapshot.
+    Run {
+        #[arg(long)]
+        build_dir: PathBuf,
+        #[arg(long)]
+        snapshot_root: PathBuf,
+        #[arg(long)]
+        revision: Option<String>,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 300)]
+        tick: u64,
+        /// Optional semicolon-separated chunk list (e.g. "0,0;1,0").
+        #[arg(long)]
+        load_chunks: Option<String>,
+        #[arg(long, default_value_t = 256.0)]
+        cam_x: f64,
+        #[arg(long, default_value_t = 50.0)]
+        cam_y: f64,
+        #[arg(long, default_value_t = 128.0)]
+        cam_z: f64,
+        #[arg(long, default_value_t = 24.0)]
+        ortho_size: f32,
+        #[arg(long, default_value_t = 512)]
+        width: u32,
+        #[arg(long, default_value_t = 512)]
+        height: u32,
+        #[arg(long)]
+        no_capture: bool,
+    },
+    /// Pick pixel `(x, y)` on a published `(snapshot, view)` back to EntityId & KDL source provenance.
+    Pick {
+        #[arg(long)]
+        snapshot_root: PathBuf,
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        view: String,
+        #[arg(long)]
+        x: u32,
+        #[arg(long)]
+        y: u32,
+        #[arg(long)]
+        field: Option<String>,
+    },
+    /// Run spatial overlap query on a published snapshot.
+    SpatialQuery {
+        #[arg(long)]
+        snapshot_root: PathBuf,
+        #[arg(long)]
+        snapshot: String,
+    },
+    /// Inspect entities and field provenance on a published snapshot.
+    Inspect {
+        #[arg(long)]
+        snapshot_root: PathBuf,
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        entity: Option<String>,
+        #[arg(long)]
+        globals: bool,
+    },
+}
+
+fn parse_chunk_list(s: &str) -> Result<Vec<ChunkCoord>, ProtocolError> {
+    let mut out = Vec::new();
+    for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (xs, zs) = part.split_once(',').ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid chunk '{part}', expected 'x,z'"),
+            )
+        })?;
+        let x: i32 = xs.trim().parse().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid chunk x '{xs}'"),
+            )
+        })?;
+        let z: i32 = zs.trim().parse().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid chunk z '{zs}'"),
+            )
+        })?;
+        out.push(ChunkCoord::new(x, z));
+    }
+    Ok(out)
 }
 
 fn resolve_adapter_selection(
@@ -109,11 +214,205 @@ fn resolve_adapter_selection(
 }
 
 fn run(cli: Cli) -> Result<(), ProtocolError> {
-    let supervisor = Supervisor::discover()?;
+    let enable_debug_layer = !cli.no_debug_layer;
     let run_opts = RunOptions {
         timeout: Duration::from_secs(cli.timeout_secs),
     };
-    let enable_debug_layer = !cli.no_debug_layer;
+
+    // Pure CPU commands that do not need a worker process.
+    match &cli.command {
+        Some(Commands::Validate { world }) => {
+            let report = validate_world(world);
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if report.valid {
+                println!(
+                    "VALID: {} (schema v{}, {} layers, {} entities, {} chunks)",
+                    report.world_file.display(),
+                    report.schema_version,
+                    report.layers_checked.len(),
+                    report.entity_count,
+                    report.chunk_count
+                );
+            } else {
+                println!("INVALID: {} issue(s)", report.issues.len());
+                for i in &report.issues {
+                    if let Some(ref loc) = i.location {
+                        println!(
+                            "  [{}] {}:{}:{} ({}) {}",
+                            i.code,
+                            loc.file.display(),
+                            loc.start_line,
+                            loc.start_col,
+                            loc.field_path,
+                            i.message
+                        );
+                    } else {
+                        println!("  [{}] {}", i.code, i.message);
+                    }
+                }
+            }
+            if !report.valid {
+                return Err(ProtocolError::new(
+                    ErrorCode::WorldValidationFailed,
+                    format!("validation failed with {} issue(s)", report.issues.len()),
+                ));
+            }
+            return Ok(());
+        }
+        Some(Commands::Build {
+            world,
+            build_dir,
+            full,
+        }) => {
+            let report = build_world(&WorldBuildRequest {
+                world_file: world.clone(),
+                build_dir: build_dir.clone(),
+                full_rebake: *full,
+                compile_shaders: false,
+            })?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!("Revision : {}", report.world_revision);
+                println!(
+                    "Mode     : {}",
+                    if report.incremental {
+                        "incremental"
+                    } else {
+                        "full"
+                    }
+                );
+                println!("Rust     : rebuilt={}", report.rust_rebuilt);
+                println!(
+                    "Entities : {} across {} chunk(s)",
+                    report.total_entities, report.total_chunks
+                );
+                println!("Updated  : {:?}", report.updated_chunks);
+                println!(
+                    "Meshes   : reused={} written={}",
+                    report.shared_meshes_reused, report.shared_meshes_written
+                );
+                println!("Bake ms  : {} ms", report.bake_ms);
+            }
+            return Ok(());
+        }
+        Some(Commands::Pick {
+            snapshot_root,
+            snapshot,
+            view,
+            x,
+            y,
+            field,
+        }) => {
+            let res = pick_snapshot(&PickRequest {
+                snapshot_root: snapshot_root.clone(),
+                snapshot_id: snapshot.clone(),
+                view_id: view.clone(),
+                x: *x,
+                y: *y,
+                field_path: field.clone(),
+            })?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if !res.hit {
+                println!("Pixel ({}, {}) -> background (short_id=0)", res.x, res.y);
+            } else {
+                println!(
+                    "Pixel ({}, {}) -> entity={} (short_id={})",
+                    res.x,
+                    res.y,
+                    res.entity_id.as_deref().unwrap_or("?"),
+                    res.short_id
+                );
+                if let Some(ref val) = res.effective_value {
+                    println!(
+                        "  {} = {}",
+                        res.field_path.as_deref().unwrap_or("<field>"),
+                        val
+                    );
+                }
+                if let Some(ref loc) = res.provenance {
+                    println!(
+                        "  Source: {}:{}:{}..{}:{} (layer={}, stale={})",
+                        loc.file.display(),
+                        loc.start_line,
+                        loc.start_col,
+                        loc.end_line,
+                        loc.end_col,
+                        loc.layer,
+                        res.source_stale
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Some(Commands::SpatialQuery {
+            snapshot_root,
+            snapshot,
+        }) => {
+            let res = query_snapshot_spatial(&SpatialQueryRequest {
+                snapshot_root: snapshot_root.clone(),
+                snapshot_id: snapshot.clone(),
+                query: SpatialQueryKind::OverlapAll { region: None },
+            })?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "SpatialQuery [{}]: complete={} missing={:?} precision={} hits={}",
+                    res.snapshot_id,
+                    res.complete,
+                    res.missing_chunks,
+                    res.precision,
+                    res.hits.len()
+                );
+                for h in &res.hits {
+                    println!(
+                        "  overlap {} <-> {} extents={:?}",
+                        h.entity_a,
+                        h.entity_b.as_deref().unwrap_or("-"),
+                        h.overlap_extents
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Some(Commands::Inspect {
+            snapshot_root,
+            snapshot,
+            entity,
+            globals,
+        }) => {
+            let res = inspect_snapshot(&InspectRequest {
+                snapshot_root: snapshot_root.clone(),
+                snapshot_id: snapshot.clone(),
+                entity_id: entity.clone(),
+                chunk: None,
+                include_world_globals: *globals,
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let supervisor = Supervisor::discover()?;
 
     if cli.list_adapters {
         return cmd_list_adapters(
@@ -126,15 +425,13 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
     }
 
     match cli.command {
-        Some(Commands::ListAdapters { probe }) => {
-            cmd_list_adapters(
-                &supervisor,
-                &run_opts,
-                probe || cli.probe,
-                enable_debug_layer,
-                cli.json,
-            )
-        }
+        Some(Commands::ListAdapters { probe }) => cmd_list_adapters(
+            &supervisor,
+            &run_opts,
+            probe || cli.probe,
+            enable_debug_layer,
+            cli.json,
+        ),
         Some(Commands::RenderTriangle {
             width,
             height,
@@ -175,11 +472,7 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                     report.adapter.name,
                     report.adapter.luid,
                     report.adapter.is_software,
-                    report
-                        .adapter
-                        .driver_version
-                        .as_deref()
-                        .unwrap_or("unknown")
+                    report.adapter.driver_version.as_deref().unwrap_or("unknown")
                 );
                 println!(
                     "DXC      : {} [{}]",
@@ -210,9 +503,6 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                     );
                 }
                 println!("DX12 Msg : {}", report.debug_layer_messages.len());
-                for msg in &report.debug_layer_messages {
-                    println!("  - {msg}");
-                }
                 println!(
                     "Status   : {}",
                     if report.all_checks_passed {
@@ -228,6 +518,100 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                     ErrorCode::VerificationFailed,
                     "one or more M0 offscreen render checks failed",
                 ));
+            }
+            Ok(())
+        }
+        Some(Commands::Run {
+            build_dir,
+            snapshot_root,
+            revision,
+            seed,
+            tick,
+            load_chunks,
+            cam_x,
+            cam_y,
+            cam_z,
+            ortho_size,
+            width,
+            height,
+            no_capture,
+        }) => {
+            let adapter =
+                resolve_adapter_selection(cli.adapter.as_deref(), cli.adapter_luid.as_deref())?;
+            let parsed_chunks = match load_chunks {
+                Some(s) => Some(parse_chunk_list(&s)?),
+                None => None,
+            };
+            let views = if no_capture {
+                Vec::new()
+            } else {
+                vec![CaptureViewRequest {
+                    name: "top_down".to_string(),
+                    width,
+                    height,
+                    camera: OrthoCamera::top_down(
+                        cam_x, cam_y, cam_z, ortho_size, ortho_size, 1.0, 100.0,
+                    ),
+                    channels: vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
+                }]
+            };
+            let run_id = supervisor.next_run_id("cli-run");
+            let req = WorkerRequest::SessionRun {
+                run_id,
+                request: Box::new(SessionRunRequest {
+                    build_dir,
+                    world_revision: revision,
+                    snapshot_root,
+                    mode: RunMode::Replay,
+                    seed,
+                    target_tick: tick,
+                    load_chunks: parsed_chunks,
+                    allow_backfill: false,
+                    adapter,
+                    enable_debug_layer,
+                    enable_gbv: cli.gbv,
+                    shader_dir: None,
+                    views,
+                    spatial_query: Some(SpatialQueryKind::OverlapAll { region: None }),
+                    hold_before_publish_ready_file: None,
+                    hold_before_publish_ms: 0,
+                }),
+            };
+            let payload = supervisor.execute(&req, &run_opts)?;
+            let WorkerPayload::SessionRun { report } = payload else {
+                return Err(ProtocolError::new(
+                    ErrorCode::InternalError,
+                    "unexpected worker payload for SessionRun",
+                ));
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                let s = &report.snapshot;
+                println!("Snapshot : {}", s.snapshot_id);
+                println!("Revision : {}", s.world_revision);
+                println!("Tick     : {} (seed={})", s.tick, s.seed);
+                println!("Hash     : {}", s.logic_hash);
+                println!("Chunks   : {:?}", s.resident_chunks);
+                println!("Entities : {}", s.entities.len());
+                for v in &s.views {
+                    println!(
+                        "View     : {} ({}x{}) mapping={:?}",
+                        v.view_id, v.width, v.height, v.short_id_to_entity
+                    );
+                }
+                if let Some(ref sq) = report.spatial_result {
+                    println!(
+                        "Spatial  : complete={} missing={:?} hits={}",
+                        sq.complete,
+                        sq.missing_chunks,
+                        sq.hits.len()
+                    );
+                }
+                println!("Timings  : {:?}", s.timings_ms);
             }
             Ok(())
         }
@@ -271,8 +655,9 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
         }
         None => Err(ProtocolError::new(
             ErrorCode::InvalidArgument,
-            "no command specified; try `--list-adapters`, `render-triangle`, `verify-recovery`, or `--help`",
+            "no command specified; try `--list-adapters`, `validate`, `build`, `run`, `pick`, or `--help`",
         )),
+        _ => unreachable!(),
     }
 }
 

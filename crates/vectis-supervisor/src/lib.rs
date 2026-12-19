@@ -8,6 +8,9 @@
 //! - Never expose unpublished/incomplete outputs when a worker crashes
 //! - Remain healthy after a worker kill so subsequent runs succeed immediately
 
+pub mod snapshot;
+pub use snapshot::{inspect_snapshot, load_snapshot, pick_snapshot, query_snapshot_spatial};
+
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -152,7 +155,11 @@ impl ActiveWorker {
 
     fn discard_unpublished_artifacts(&self) {
         if let Some(ref staging) = self.cleanup_staging {
-            let _ = fs::remove_file(staging);
+            if staging.is_dir() {
+                let _ = fs::remove_dir_all(staging);
+            } else {
+                let _ = fs::remove_file(staging);
+            }
         }
     }
 }
@@ -311,6 +318,11 @@ impl Supervisor {
             WorkerRequest::HoldForKill {
                 staging_artifact, ..
             } => staging_artifact.clone(),
+            WorkerRequest::SessionRun { run_id, request } => Some(
+                request
+                    .snapshot_root
+                    .join(format!("snap-{run_id}-t{}.staging", request.target_tick)),
+            ),
             _ => None,
         };
 

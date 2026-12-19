@@ -22,7 +22,9 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Pure CPU & Protocol tests
-        run: cargo test -p vectis-protocol -p vectis-supervisor
-      - name: Full workspace tests (including DX12 WARP capability check)
+      - name: Pure CPU tests (math, protocol, world, spatial, baker)
+        run: cargo test -p vectis-math -p vectis-protocol -p vectis-world -p vectis-spatial -p vectis-baker
+      - name: Build binaries
+        run: cargo build --workspace --bins
+      - name: Full workspace & DX12 tests
         run: cargo test --workspace

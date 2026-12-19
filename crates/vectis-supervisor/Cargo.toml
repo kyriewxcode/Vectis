@@ -9,4 +9,7 @@ workspace = true
 
 [dependencies]
 serde_json.workspace = true
+vectis-math.workspace = true
 vectis-protocol.workspace = true
+vectis-spatial.workspace = true
+vectis-world.workspace = true

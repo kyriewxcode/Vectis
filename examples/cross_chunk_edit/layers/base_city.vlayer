@@ -1,0 +1,18 @@
+// Base layer declaring two opaque box buildings A and B across the x = 256 boundary.
+// - building_a: x=252.0 ([251, 253] in chunk (0,0)), z=128.0, y=[0, 12] (roof y=12)
+// - building_b: x=261.5 ([260.5, 262.5] in chunk (1,0)), z=128.0, y=[0, 8] (roof y=8)
+schema_version 1
+
+entity "building_a" {
+    asset "builtin:box"
+    position x=252.0 y=6.0 z=128.0
+    half_extents x=1.0 y=6.0 z=1.0
+    color r=0.91 g=0.36 b=0.16
+}
+
+entity "building_b" {
+    asset "builtin:box"
+    position x=261.5 y=4.0 z=128.0
+    half_extents x=1.0 y=4.0 z=1.0
+    color r=0.18 g=0.58 b=0.86
+}

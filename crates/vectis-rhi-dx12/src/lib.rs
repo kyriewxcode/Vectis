@@ -4,6 +4,8 @@
 #[cfg(windows)]
 pub mod adapter;
 #[cfg(windows)]
+pub mod box_mrt;
+#[cfg(windows)]
 pub mod device;
 #[cfg(windows)]
 pub mod dxc;
@@ -12,6 +14,10 @@ pub mod offscreen;
 
 #[cfg(windows)]
 pub use adapter::{enumerate_adapters, probe_adapter_capabilities, select_adapter};
+#[cfg(windows)]
+pub use box_mrt::{
+    render_m1_mrt_views, MrtBatchOutput, MrtRenderScene, MrtViewOutput, MrtViewSpec,
+};
 #[cfg(windows)]
 pub use dxc::{compile_hlsl, discover_dxc, resolve_m0_shader_dir};
 #[cfg(windows)]

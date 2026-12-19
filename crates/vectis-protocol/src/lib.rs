@@ -4,6 +4,9 @@
 //! This crate intentionally has zero DX12 or OS-GPU dependencies so tools and CPU
 //! tests can build and run independently.
 
+pub mod m1;
+pub use m1::*;
+
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -28,6 +31,9 @@ pub enum ErrorCode {
     WorkerExited,
     SnapshotExpired,
     RenderStateExpired,
+    WorldValidationFailed,
+    BakeFailed,
+    SourceStale,
     VerificationFailed,
     InternalError,
 }
@@ -48,6 +54,9 @@ impl fmt::Display for ErrorCode {
             Self::WorkerExited => "WORKER_EXITED",
             Self::SnapshotExpired => "SNAPSHOT_EXPIRED",
             Self::RenderStateExpired => "RENDER_STATE_EXPIRED",
+            Self::WorldValidationFailed => "WORLD_VALIDATION_FAILED",
+            Self::BakeFailed => "BAKE_FAILED",
+            Self::SourceStale => "SOURCE_STALE",
             Self::VerificationFailed => "VERIFICATION_FAILED",
             Self::InternalError => "INTERNAL_ERROR",
         };
@@ -274,7 +283,7 @@ pub struct RenderTriangleReport {
 }
 
 /// Requests sent from `vectis-supervisor` to an isolated `vectis-worker` process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
     Ping {
@@ -288,6 +297,10 @@ pub enum WorkerRequest {
     RenderTriangle {
         run_id: String,
         request: RenderTriangleRequest,
+    },
+    SessionRun {
+        run_id: String,
+        request: Box<SessionRunRequest>,
     },
     /// Deterministic testing hook: signals readiness by writing `ready_file`, then
     /// writes an incomplete staging artifact and sleeps so a supervisor test can
@@ -306,13 +319,14 @@ impl WorkerRequest {
             Self::Ping { run_id }
             | Self::ListAdapters { run_id, .. }
             | Self::RenderTriangle { run_id, .. }
+            | Self::SessionRun { run_id, .. }
             | Self::HoldForKill { run_id, .. } => run_id,
         }
     }
 }
 
 /// Structured response payload produced by `vectis-worker`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerPayload {
     Pong {
@@ -326,13 +340,16 @@ pub enum WorkerPayload {
     RenderTriangle {
         report: Box<RenderTriangleReport>,
     },
+    SessionRun {
+        report: Box<SessionRunReport>,
+    },
     HoldCompleted {
         worker_pid: u32,
     },
 }
 
 /// Envelope returned by `vectis-worker` to `vectis-supervisor`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerResponse {
     pub run_id: String,
     pub ok: bool,

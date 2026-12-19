@@ -1,15 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/vectis-math",
     "crates/vectis-protocol",
+    "crates/vectis-world",
+    "crates/vectis-spatial",
+    "crates/vectis-baker",
     "crates/vectis-rhi-dx12",
     "crates/vectis-supervisor",
     "crates/vectis-app",
     "crates/vectis-cli",
+    "crates/vectis-mcp",
 ]
 
 [workspace.package]
-version = "0.1.0-m0"
+version = "0.1.0-m1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -21,13 +26,19 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
+kdl = "6.3"
 png = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 thiserror = "2.0"
+vectis-baker = { path = "crates/vectis-baker" }
+vectis-math = { path = "crates/vectis-math" }
 vectis-protocol = { path = "crates/vectis-protocol" }
 vectis-rhi-dx12 = { path = "crates/vectis-rhi-dx12" }
+vectis-spatial = { path = "crates/vectis-spatial" }
 vectis-supervisor = { path = "crates/vectis-supervisor" }
+vectis-world = { path = "crates/vectis-world" }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

@@ -1,0 +1,339 @@
+//! Baked `.vchunk` static instance table format, versioned `WorldManifest`,
+//! provenance index persistence, and deterministic SHA-256 logic hashing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use vectis_math::{Aabb64, ChunkCoord, DVec3};
+use vectis_protocol::{ErrorCode, ProtocolError, SnapshotEntityRecord, SourceLocation};
+
+pub const CHUNK_FORMAT_VERSION: u32 = 1;
+
+/// Static instance entry stored inside its primary `.vchunk` file.
+/// Stores chunk-local f32 transform alongside canonical 64-bit world AABB/position
+/// so rendering uploads `(chunk_origin - camera_origin)` in f64->f32 per frame without
+/// rewriting static instances.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkStaticInstance {
+    pub entity_id: String,
+    pub home_chunk: ChunkCoord,
+    pub intersected_chunks: Vec<ChunkCoord>,
+    pub asset: String,
+    pub mesh_hash: String,
+    /// Position relative to `home_chunk.origin(chunk_size)` in meters.
+    pub local_position: [f32; 3],
+    pub world_position: DVec3,
+    pub half_extents: DVec3,
+    pub color: [f32; 3],
+    pub aabb: Aabb64,
+}
+
+impl ChunkStaticInstance {
+    pub fn to_snapshot_record(&self) -> SnapshotEntityRecord {
+        SnapshotEntityRecord {
+            entity_id: self.entity_id.clone(),
+            home_chunk: self.home_chunk,
+            intersected_chunks: self.intersected_chunks.clone(),
+            asset: self.asset.clone(),
+            mesh_hash: self.mesh_hash.clone(),
+            position: self.world_position,
+            half_extents: self.half_extents,
+            color: self.color,
+            aabb: self.aabb,
+        }
+    }
+}
+
+/// Cross-chunk reference for large objects whose AABB straddles into a neighboring chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossChunkRef {
+    pub entity_id: String,
+    pub primary_chunk: ChunkCoord,
+}
+
+/// Baked `.vchunk` file representing one spatial cell's static instance table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BakedChunk {
+    pub format_version: u32,
+    pub chunk: ChunkCoord,
+    pub chunk_size: f64,
+    /// Primary instances owned by this chunk (sorted by `entity_id`).
+    pub instances: Vec<ChunkStaticInstance>,
+    /// References to large entities owned by neighboring chunks that overlap this cell.
+    pub external_refs: Vec<CrossChunkRef>,
+}
+
+impl BakedChunk {
+    pub fn file_name(chunk: ChunkCoord) -> String {
+        format!("chunk_{}_{}.vchunk", chunk.x, chunk.z)
+    }
+}
+
+/// Shared mesh descriptor stored independently from `.vchunk` so moving entities reuse geometry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SharedMeshAsset {
+    pub mesh_hash: String,
+    pub asset_id: String,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    /// Unit-box or asset-local vertex positions + normals.
+    pub vertices: Vec<[f32; 6]>, // [px, py, pz, nx, ny, nz]
+    pub indices: Vec<u32>,
+}
+
+/// Dependency record for incremental bake invalidation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyEntry {
+    pub kind: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// Published immutable version manifest (`revisions/<world_revision>/manifest.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldManifest {
+    pub format_version: u32,
+    pub world_revision: String,
+    pub world_file: PathBuf,
+    pub chunk_size: f64,
+    pub units: String,
+    pub sun_angle_deg: [f64; 2],
+    pub layer_order: Vec<String>,
+    /// Sorted list of all chunks containing at least one primary instance or external reference.
+    pub chunks: Vec<ChunkCoord>,
+    /// Map `"cx,cz"` -> relative `.vchunk` path inside `build_dir`.
+    pub chunk_files: BTreeMap<String, PathBuf>,
+    /// Map `entity_id` -> `home_chunk` for normalized equivalence verification.
+    pub entity_chunk_index: BTreeMap<String, ChunkCoord>,
+    /// Shared asset ID -> content-addressed mesh hash.
+    pub shared_meshes: BTreeMap<String, String>,
+    pub dependencies: Vec<DependencyEntry>,
+    pub provenance_file: PathBuf,
+}
+
+/// Persisted field provenance index (`revisions/<world_revision>/provenance.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceIndex {
+    pub world_revision: String,
+    /// Keyed by `entity_id` (or `"__world__"`) -> `field_path` -> `SourceLocation`.
+    pub entries: BTreeMap<String, BTreeMap<String, SourceLocation>>,
+}
+
+impl ProvenanceIndex {
+    pub fn lookup(&self, key: &str, field_path: &str) -> Option<&SourceLocation> {
+        self.entries.get(key)?.get(field_path)
+    }
+}
+
+/// Pointer file (`latest_revision.json`) flipped atomically after a revision is validated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestRevisionPointer {
+    pub world_revision: String,
+}
+
+pub fn chunk_key(chunk: ChunkCoord) -> String {
+    format!("{},{}", chunk.x, chunk.z)
+}
+
+/// Load the latest published `WorldManifest` (or a specific `world_revision`) from `build_dir`.
+pub fn load_world_manifest(
+    build_dir: &Path,
+    revision: Option<&str>,
+) -> Result<WorldManifest, ProtocolError> {
+    let rev = match revision {
+        Some(r) => r.to_string(),
+        None => {
+            let ptr_path = build_dir.join("latest_revision.json");
+            let raw = fs::read_to_string(&ptr_path).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::IoError,
+                    format!("failed to read {}: {e}", ptr_path.display()),
+                )
+            })?;
+            let ptr: LatestRevisionPointer = serde_json::from_str(&raw).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::InternalError,
+                    format!("invalid latest_revision.json: {e}"),
+                )
+            })?;
+            ptr.world_revision
+        }
+    };
+
+    let manifest_path = build_dir.join("revisions").join(&rev).join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed to read world manifest {}: {e}",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("invalid world manifest {}: {e}", manifest_path.display()),
+        )
+    })
+}
+
+/// Load the provenance index for a specific published revision.
+pub fn load_provenance_index(
+    build_dir: &Path,
+    world_revision: &str,
+) -> Result<ProvenanceIndex, ProtocolError> {
+    let path = build_dir
+        .join("revisions")
+        .join(world_revision)
+        .join("provenance.json");
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::IoError,
+            format!("failed to read provenance index {}: {e}", path.display()),
+        )
+    })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("invalid provenance index {}: {e}", path.display()),
+        )
+    })
+}
+
+/// Load a baked `.vchunk` file referenced by `manifest`.
+pub fn load_baked_chunk(
+    build_dir: &Path,
+    manifest: &WorldManifest,
+    chunk: ChunkCoord,
+) -> Result<Option<BakedChunk>, ProtocolError> {
+    let key = chunk_key(chunk);
+    let Some(rel_path) = manifest.chunk_files.get(&key) else {
+        return Ok(None);
+    };
+    let full = build_dir.join(rel_path);
+    let raw = fs::read_to_string(&full).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::IoError,
+            format!("failed to read baked chunk {}: {e}", full.display()),
+        )
+    })?;
+    let parsed: BakedChunk = serde_json::from_str(&raw).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("invalid baked chunk {}: {e}", full.display()),
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+/// Deterministic SplitMix64 PRNG stepped strictly at fixed 60 Hz ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeterministicRng {
+    state: u64,
+}
+
+impl DeterministicRng {
+    pub fn from_seed(seed: u64) -> Self {
+        Self {
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+}
+
+fn canonical_f64_bits(v: f64) -> [u8; 8] {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    norm.to_bits().to_le_bytes()
+}
+
+fn canonical_f32_bits(v: f32) -> [u8; 4] {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    norm.to_bits().to_le_bytes()
+}
+
+/// Compute the deterministic logic state hash covering ONLY canonical logical state:
+/// - `tick`, `rng_state`
+/// - effective global settings (`chunk_size`, `sun_angle_deg`)
+/// - sorted logical resident chunk IDs
+/// - sorted effective entities (persistent ID, chunk ownership, mesh hash, position, half_extents, color)
+///
+/// Explicitly EXCLUDES timings, runtime handles, memory addresses, `run_id`, and source file locations.
+pub fn compute_logic_hash(
+    tick: u64,
+    rng_state: u64,
+    chunk_size: f64,
+    sun_angle_deg: [f64; 2],
+    resident_chunks: &[ChunkCoord],
+    entities: &[SnapshotEntityRecord],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_LOGIC_HASH_V1");
+    hasher.update(tick.to_le_bytes());
+    hasher.update(rng_state.to_le_bytes());
+    hasher.update(canonical_f64_bits(chunk_size));
+    hasher.update(canonical_f64_bits(sun_angle_deg[0]));
+    hasher.update(canonical_f64_bits(sun_angle_deg[1]));
+
+    let mut sorted_chunks = resident_chunks.to_vec();
+    sorted_chunks.sort();
+    sorted_chunks.dedup();
+    hasher.update((sorted_chunks.len() as u64).to_le_bytes());
+    for c in &sorted_chunks {
+        hasher.update(c.x.to_le_bytes());
+        hasher.update(c.z.to_le_bytes());
+    }
+
+    let mut sorted_entities: Vec<&SnapshotEntityRecord> = entities.iter().collect();
+    sorted_entities.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+    hasher.update((sorted_entities.len() as u64).to_le_bytes());
+    for e in sorted_entities {
+        hasher.update((e.entity_id.len() as u64).to_le_bytes());
+        hasher.update(e.entity_id.as_bytes());
+        hasher.update(e.home_chunk.x.to_le_bytes());
+        hasher.update(e.home_chunk.z.to_le_bytes());
+        let mut ic = e.intersected_chunks.clone();
+        ic.sort();
+        hasher.update((ic.len() as u64).to_le_bytes());
+        for c in &ic {
+            hasher.update(c.x.to_le_bytes());
+            hasher.update(c.z.to_le_bytes());
+        }
+        hasher.update((e.asset.len() as u64).to_le_bytes());
+        hasher.update(e.asset.as_bytes());
+        hasher.update((e.mesh_hash.len() as u64).to_le_bytes());
+        hasher.update(e.mesh_hash.as_bytes());
+        hasher.update(canonical_f64_bits(e.position.x));
+        hasher.update(canonical_f64_bits(e.position.y));
+        hasher.update(canonical_f64_bits(e.position.z));
+        hasher.update(canonical_f64_bits(e.half_extents.x));
+        hasher.update(canonical_f64_bits(e.half_extents.y));
+        hasher.update(canonical_f64_bits(e.half_extents.z));
+        hasher.update(canonical_f32_bits(e.color[0]));
+        hasher.update(canonical_f32_bits(e.color[1]));
+        hasher.update(canonical_f32_bits(e.color[2]));
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}

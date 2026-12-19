@@ -1,0 +1,23 @@
+[package]
+name = "vectis-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "vectis-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vectis-baker.workspace = true
+vectis-protocol.workspace = true
+vectis-supervisor.workspace = true
+vectis-world.workspace = true
+
+[dev-dependencies]
+vectis-math.workspace = true
