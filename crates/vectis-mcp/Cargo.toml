@@ -12,12 +12,13 @@ name = "vectis-mcp"
 path = "src/main.rs"
 
 [dependencies]
-serde.workspace = true
 serde_json.workspace = true
-vectis-baker.workspace = true
 vectis-protocol.workspace = true
 vectis-supervisor.workspace = true
-vectis-world.workspace = true
 
 [dev-dependencies]
+vectis-world.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+vectis-city.workspace = true
 vectis-math.workspace = true

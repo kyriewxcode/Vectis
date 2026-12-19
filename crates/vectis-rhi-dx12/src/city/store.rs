@@ -1,0 +1,846 @@
+//! Static records use fenced ranges in persistent GPU-visible upload heaps.
+//! Sampled textures use individual DEFAULT resources and transient copy sources.
+use super::*;
+use bytemuck::Pod;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use vectis_render::retire::{Fences, Retirement};
+use vectis_world::{
+    self as world, TextureMagFilter, TextureMinFilter, TextureSamplerDesc, TextureWrap,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Transfer {
+    pub op: &'static str,
+    pub hash: String,
+    pub bytes: u64,
+    pub allocation_bytes: u64,
+    pub chunk: ChunkCoord,
+    pub descriptor: u32,
+    pub generation: u64,
+    pub fence: u64,
+    pub completed: Option<u64>,
+}
+#[derive(Default, Clone, Copy, Debug, Serialize)]
+pub struct MemoryStats {
+    /// Actual aligned allocation sizes, including reserved slots and retired resources.
+    pub bytes: u64,
+    pub pending: u64,
+    pub uploading: u64,
+    pub peak: u64,
+    pub texture_uploads: u64,
+    pub geometry_uploads: u64,
+    pub material_uploads: u64,
+    pub instance_uploads: u64,
+    pub reclaimed: u64,
+    pub upload_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Range {
+    start: u32,
+    length: u32,
+}
+
+struct FreeList(BTreeMap<u32, u32>);
+impl FreeList {
+    fn new(len: u32) -> Self {
+        Self([(0, len)].into())
+    }
+    /// Keep the same slot order as allocating one element at a time, even
+    /// when earlier evictions left only small fragments at the start.
+    fn first_run(&self, requested: usize) -> Result<usize> {
+        let (_, &free) = self.0.first_key_value().context("no free fenced range")?;
+        Ok(requested.min(free as usize))
+    }
+    fn take(&mut self, length: u32) -> Result<Range> {
+        let (&start, &count) = self
+            .0
+            .iter()
+            .find(|(_, n)| **n >= length)
+            .context("no free fenced range")?;
+        self.0.remove(&start);
+        if count > length {
+            self.0.insert(start + length, count - length);
+        }
+        Ok(Range { start, length })
+    }
+    fn give(
+        &mut self,
+        Range {
+            mut start,
+            mut length,
+        }: Range,
+    ) {
+        if let Some((&a, &l)) = self.0.range(..start).next_back() {
+            if a + l == start {
+                start = a;
+                length += l;
+                self.0.remove(&a);
+            }
+        }
+        if let Some(l) = self.0.remove(&(start + length)) {
+            length += l;
+        }
+        self.0.insert(start, length);
+    }
+}
+struct Arena {
+    buf: ID3D12Resource,
+    slots: FreeList,
+    stride: usize,
+    mapped: std::ptr::NonNull<u8>,
+    bytes: usize,
+}
+impl Arena {
+    fn new<T: Pod>(d: &ID3D12Device, capacity: u64, name: &str) -> Result<Self> {
+        let stride = size_of::<T>();
+        let count = u32::try_from(capacity.max(1))?;
+        let bytes = count as u64 * stride as u64;
+        ensure!(bytes <= i32::MAX as u64, "{name} allocation too large");
+        let buf = allocate(
+            d,
+            &buffer_desc(bytes),
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            name,
+        )?;
+        let mut raw = std::ptr::null_mut();
+        unsafe { buf.Map(0, Some(&D3D12_RANGE::default()), Some(&mut raw)) }?;
+        let mapped = std::ptr::NonNull::new(raw.cast()).context("null upload mapping")?;
+        Ok(Self {
+            buf,
+            slots: FreeList::new(count),
+            stride,
+            mapped,
+            bytes: bytes as usize,
+        })
+    }
+    fn push<T: Pod>(&mut self, data: &[T]) -> Result<Range> {
+        ensure!(
+            size_of::<T>() == self.stride && !data.is_empty(),
+            "invalid arena write"
+        );
+        let r = self.slots.take(u32::try_from(data.len())?)?;
+        let offset = r.start as usize * self.stride;
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        ensure!(
+            offset + bytes.len() <= self.bytes,
+            "upload outside mapped arena"
+        );
+        // Each allocation is disjoint from every in-flight range. Map remains
+        // valid until Drop after the direct queue is idle. Never read WC memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.mapped.as_ptr().add(offset),
+                bytes.len(),
+            )
+        };
+        Ok(r)
+    }
+}
+impl Drop for Arena {
+    fn drop(&mut self) {
+        unsafe { self.buf.Unmap(0, None) }
+    }
+}
+const VERTEX: usize = 0;
+const INDEX: usize = 1;
+const INSTANCE: usize = 2;
+const MATERIAL: usize = 3;
+const BINDING: usize = 4;
+
+struct Image {
+    texture: ID3D12Resource,
+    upload: Transfer,
+}
+enum Allocation {
+    Slots(usize, Range),
+    Image(Image),
+    Staging(ID3D12Resource),
+}
+struct Mesh {
+    vb: Range,
+    ib: Range,
+    page_key: u32,
+    primitives: usize,
+}
+impl Mesh {
+    fn draw(&self) -> Draw {
+        Draw {
+            first: self.ib.start,
+            count: self.ib.length,
+            base: self.vb.start as i32,
+            reserved: self.page_key,
+        }
+    }
+}
+
+struct TextureCopy {
+    target: ID3D12Resource,
+    levels: Vec<Footprint>,
+}
+
+struct Upload {
+    source: ID3D12Resource,
+    copies: Vec<TextureCopy>,
+}
+
+pub(super) struct Storage {
+    pub library: Library,
+    arenas: [Arena; 5],
+    textures: BTreeMap<String, Image>,
+    samplers: BTreeMap<TextureSamplerDesc, u32>,
+    pub texture_heap: Heap,
+    pub view_base: u32,
+    pub sampler_heap: Heap,
+    descriptors: FreeList,
+    meshes: BTreeMap<String, Mesh>,
+    materials: BTreeMap<String, Range>,
+    bindings: BTreeMap<String, Range>,
+    // A revision fixes the transform of each persistent ID.
+    pub records: BTreeMap<String, (u32, Instance)>,
+    pub entities: Vec<SnapshotEntityRecord>,
+    pub resident: Vec<ChunkCoord>,
+    pub active: ID3D12Resource,
+    staged: Vec<Upload>,
+    retired: Retirement<Allocation>,
+    pub stats: MemoryStats,
+    pub events: Vec<Transfer>,
+    budget: u64,
+    last: Fences,
+}
+impl Storage {
+    pub fn new(d: &ID3D12Device, library: Library, budget: u64) -> Result<Self> {
+        let count = library.ids.len().max(1) as u64;
+        let cat = &library.catalog;
+        // Bound vertex splits by index count, allow two LODs and four generations.
+        let max_indices = cat
+            .geometries
+            .values()
+            .map(|g| g.decoded_bytes / 4)
+            .sum::<u64>()
+            .max(1);
+        let num_bindings = cat
+            .assets
+            .values()
+            .map(|a| a.submesh_materials.len() as u64)
+            .sum::<u64>();
+        let num_tex = u32::try_from(cat.textures.len().max(1) * 4)?;
+        let page_count = u32::try_from(library.mesh_pages.iter().map(Vec::len).sum::<usize>())?;
+        let arenas = [
+            Arena::new::<Vertex>(d, max_indices * 8, "mesh vertices")?,
+            Arena::new::<u32>(d, max_indices * 8, "mesh indices")?,
+            Arena::new::<Instance>(d, count * 4, "static instances")?,
+            Arena::new::<Material>(d, cat.materials.len() as u64 * 4, "shared materials")?,
+            Arena::new::<u32>(d, num_bindings * 4, "material bindings")?,
+        ];
+        let active = create_upload_buffer(d, &[0; 4], "active slots")?;
+        let bytes = arenas.iter().map(|a| size(d, &a.buf)).sum::<u64>() + size(d, &active);
+        ensure!(
+            bytes <= budget,
+            "scene arenas require {bytes} bytes, GPU budget is {budget}"
+        );
+        Ok(Self {
+            library,
+            arenas,
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            view_base: num_tex,
+            texture_heap: Heap::new(
+                d,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_tex + lighting::LIGHT_VIEWS + 1 + page_count,
+                true,
+                "base color textures",
+            )?,
+            sampler_heap: Heap::new(
+                d,
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                64,
+                true,
+                "glTF samplers",
+            )?,
+            descriptors: FreeList::new(num_tex),
+            meshes: BTreeMap::new(),
+            materials: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            records: BTreeMap::new(),
+            entities: Vec::new(),
+            resident: Vec::new(),
+            active,
+            staged: Vec::new(),
+            retired: Retirement::default(),
+            stats: MemoryStats {
+                bytes,
+                peak: bytes,
+                ..Default::default()
+            },
+            events: Vec::new(),
+            budget,
+            last: Fences::default(),
+        })
+    }
+    pub fn srvs(&self, origins: &ID3D12Resource) -> [u64; 6] {
+        let a = |i: usize| addr(&self.arenas[i].buf);
+        [
+            a(INSTANCE),
+            addr(&self.active),
+            addr(origins),
+            a(VERTEX),
+            a(MATERIAL),
+            a(BINDING),
+        ]
+    }
+    pub fn index_view(&self) -> D3D12_INDEX_BUFFER_VIEW {
+        let r = &self.arenas[INDEX].buf;
+        D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: addr(r),
+            SizeInBytes: unsafe { r.GetDesc().Width } as u32,
+            Format: DXGI_FORMAT_R32_UINT,
+        }
+    }
+    pub(super) fn ray_vertices(&self, base: i32) -> Option<u32> {
+        self.meshes
+            .values()
+            .find(|m| m.vb.start == base as u32)
+            .map(|m| m.vb.length)
+    }
+    fn reserve(&mut self, n: u64) -> Result<()> {
+        ensure!(
+            n <= self.budget - self.stats.bytes,
+            "GPU scene budget exhausted ({} + {n} > {})",
+            self.stats.bytes,
+            self.budget
+        );
+        self.stats.bytes += n;
+        self.stats.peak = self.stats.peak.max(self.stats.bytes);
+        Ok(())
+    }
+    fn sampler(&mut self, d: &ID3D12Device, key: TextureSamplerDesc) -> Result<u32> {
+        if let Some(&id) = self.samplers.get(&key) {
+            return Ok(id);
+        }
+        let id = self.samplers.len() as u32;
+        ensure!(id < 64, "sampler heap exhausted");
+        let address = |mode| match mode {
+            TextureWrap::ClampToEdge => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            TextureWrap::Repeat => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            TextureWrap::MirroredRepeat => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        };
+        let min = matches!(
+            key.min_filter,
+            TextureMinFilter::Linear
+                | TextureMinFilter::LinearMipmapNearest
+                | TextureMinFilter::LinearMipmapLinear
+        );
+        let mag = key.mag_filter == TextureMagFilter::Linear;
+        let linear_mip = matches!(
+            key.min_filter,
+            TextureMinFilter::LinearMipmapLinear | TextureMinFilter::NearestMipmapLinear
+        );
+        let has_mip = !matches!(
+            key.min_filter,
+            TextureMinFilter::Linear | TextureMinFilter::Nearest
+        );
+        let desc = D3D12_SAMPLER_DESC {
+            Filter: match (min, mag, linear_mip) {
+                (true, true, false) => D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                (true, false, false) => D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT,
+                (false, true, false) => D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT,
+                (false, false, false) => D3D12_FILTER_MIN_MAG_MIP_POINT,
+                // Preserve narrow projected facade details at grazing angles.
+                (true, true, true) => D3D12_FILTER_ANISOTROPIC,
+                (true, false, true) => D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR,
+                (false, true, true) => D3D12_FILTER_MIN_POINT_MAG_MIP_LINEAR,
+                (false, false, true) => D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR,
+            },
+            AddressU: address(key.wrap_s),
+            AddressV: address(key.wrap_t),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxAnisotropy: if min && mag && linear_mip { 8 } else { 1 },
+            MaxLOD: if has_mip { f32::MAX } else { 0. },
+            ..Default::default()
+        };
+        unsafe { d.CreateSampler(&desc, self.sampler_heap.at(id)) };
+        self.samplers.insert(key, id);
+        Ok(id)
+    }
+
+    /// Copy sources submitted together have the same fence. Share their
+    /// staging allocation, never the destination texture or its lifetime.
+    fn add_textures(
+        &mut self,
+        d: &ID3D12Device,
+        textures: Vec<(String, ChunkCoord)>,
+        sources: &Sources<'_>,
+    ) -> Result<()> {
+        let mut pending = textures.into_iter();
+        while !pending.as_slice().is_empty() {
+            let mut bytes = Vec::new();
+            let mut batch = Vec::new();
+            let mut total = 0;
+            for (hash, chunk) in pending.by_ref() {
+                let owned;
+                let t = if let Some(t) = sources.tex.get(hash.as_str()) {
+                    *t
+                } else {
+                    owned = world::load_and_validate_texture_asset(&self.library.root, &hash)?;
+                    &owned
+                };
+                let m = &t.metadata;
+                ensure!(hash == m.texture_hash, "texture binding mismatch");
+                let format = match m.color_space {
+                    world::ColorSpace::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    world::ColorSpace::Linear => DXGI_FORMAT_R8G8B8A8_UNORM,
+                };
+                ensure!(m.width != 0 && m.height != 0, "empty base color texture");
+                let mut desc = texture_desc(m.width, m.height, format, D3D12_RESOURCE_FLAG_NONE);
+                desc.MipLevels = (m.width.max(m.height).ilog2() + 1) as u16;
+                let texture = allocate(
+                    d,
+                    &desc,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    &hash,
+                )?;
+                let allocation = size(d, &texture);
+                total += allocation;
+                ensure!(
+                    total <= self.budget - self.stats.bytes,
+                    "GPU scene budget exhausted"
+                );
+                let data = mips::prepare(
+                    d,
+                    &texture,
+                    &t.rgba8_pixels,
+                    m.color_space == world::ColorSpace::Srgb,
+                    &mut bytes,
+                )?;
+                batch.push((hash, chunk, texture, allocation, data));
+                // Bound temporary host storage even on a full-world reload.
+                if bytes.len() >= 4 << 20 {
+                    break;
+                }
+            }
+            let source = create_upload_buffer(d, &bytes, "texture uploads")?;
+            let staging = size(d, &source);
+            self.reserve(total + staging)?;
+            self.stats.uploading += staging;
+            let mut copies = Vec::with_capacity(batch.len());
+            for (hash, chunk, texture, allocation_bytes, data) in batch {
+                let descriptor = self.descriptors.take(1)?.start;
+                unsafe {
+                    d.CreateShaderResourceView(&texture, None, self.texture_heap.at(descriptor))
+                };
+                copies.push(TextureCopy {
+                    target: texture.clone(),
+                    levels: data.levels,
+                });
+                self.stats.texture_uploads += 1;
+                self.stats.upload_bytes += data.payload;
+                let upload = Transfer {
+                    op: "upload",
+                    hash: hash.clone(),
+                    bytes: data.payload,
+                    chunk,
+                    descriptor,
+                    allocation_bytes,
+                    generation: self.stats.texture_uploads,
+                    fence: 0,
+                    completed: None,
+                };
+                self.textures.insert(hash, Image { texture, upload });
+            }
+            self.staged.push(Upload { source, copies });
+        }
+        Ok(())
+    }
+
+    fn geometry(&mut self, hash: &str, s: &Sources<'_>) -> Result<()> {
+        if self.meshes.contains_key(hash) {
+            return Ok(());
+        }
+        let owned;
+        let g = if let Some(g) = s.geo.get(hash) {
+            *g
+        } else {
+            owned = world::load_and_validate_geometry_asset(&self.library.root, hash)?;
+            &owned.asset
+        };
+        let (vertices, indices) = mesh_data(g)?;
+        let vb = self.arenas[VERTEX].push(&vertices)?;
+        let ib = self.arenas[INDEX].push(&indices)?;
+        self.stats.geometry_uploads += 1;
+        self.stats.upload_bytes +=
+            vb.length as u64 * size_of::<Vertex>() as u64 + ib.length as u64 * 4;
+        self.meshes.insert(
+            hash.to_owned(),
+            Mesh {
+                vb,
+                ib,
+                page_key: self
+                    .library
+                    .mesh_keys
+                    .get(hash)
+                    .copied()
+                    .unwrap_or(u32::MAX),
+                primitives: g.submeshes.len(),
+            },
+        );
+        Ok(())
+    }
+
+    fn material(&mut self, d: &ID3D12Device, hash: &str, s: &Sources<'_>) -> Result<u32> {
+        if let Some(r) = self.materials.get(hash) {
+            return Ok(r.start);
+        }
+        let owned;
+        let m = if let Some(v) = s.mat.get(hash) {
+            *v
+        } else {
+            owned = world::load_and_validate_material_asset(&self.library.root, hash)?.0;
+            &owned
+        };
+        let (texture, sampler) = if let Some(tb) = &m.base_color_texture {
+            let th = &tb.texture_hash;
+            (
+                self.textures
+                    .get(th)
+                    .context("missing texture binding")?
+                    .upload
+                    .descriptor,
+                self.sampler(d, tb.sampler)?,
+            )
+        } else {
+            (u32::MAX, 0)
+        };
+        let r = self.arenas[MATERIAL].push(&[Material {
+            factor: m.base_color_factor,
+            roughness: m.roughness_factor,
+            metallic: m.metallic_factor,
+            texture,
+            sampler,
+        }])?;
+        self.materials.insert(hash.to_owned(), r);
+        self.stats.material_uploads += 1;
+        self.stats.upload_bytes += size_of::<Material>() as u64;
+        Ok(r.start)
+    }
+}
+
+impl Storage {
+    fn retire_slot(&mut self, index: usize, r: Range) {
+        let n = self.arenas[index].stride as u64 * r.length as u64;
+        self.retired
+            .enqueue(self.last, n, Allocation::Slots(index, r));
+    }
+    /// A chunk change commonly removes hundreds of adjacent instances with
+    /// the same last-use fence. Queue one retirement per contiguous range.
+    fn retire_instances(&mut self, slots: &mut [u32]) {
+        slots.sort_unstable();
+        let mut remaining = slots.iter().copied().peekable();
+        while let Some(start) = remaining.next() {
+            let mut length = 1;
+            while remaining.next_if_eq(&(start + length)).is_some() {
+                length += 1;
+            }
+            self.retire_slot(INSTANCE, Range { start, length });
+        }
+    }
+
+    fn upload_instances(&mut self, ids: &[&str], instances: &[Instance]) -> Result<()> {
+        debug_assert_eq!(ids.len(), instances.len());
+        let mut pos = 0;
+        while pos < instances.len() {
+            let arena = &mut self.arenas[INSTANCE];
+            let count = arena.slots.first_run(instances.len() - pos)?;
+            let range = arena.push(&instances[pos..pos + count])?;
+            for slot in range.start..range.start + range.length {
+                let old = self
+                    .records
+                    .insert(ids[pos].to_owned(), (slot, instances[pos]));
+                if let Some((start, _)) = old {
+                    self.retire_slot(INSTANCE, Range { start, length: 1 });
+                }
+                pos += 1;
+            }
+            self.stats.instance_uploads += count as u64;
+            self.stats.upload_bytes += (count * size_of::<Instance>()) as u64;
+        }
+        Ok(())
+    }
+    pub fn collect(&mut self, d: &ID3D12Device, completed: u64) {
+        for item in self.retired.collect(Fences::direct(completed)) {
+            let bytes = match item {
+                Allocation::Slots(index, r) => {
+                    self.arenas[index].slots.give(r);
+                    0
+                }
+                Allocation::Image(img) => {
+                    let mut event = img.upload;
+                    event.op = "release";
+                    event.completed = Some(completed);
+                    self.descriptors.give(Range {
+                        start: event.descriptor,
+                        length: 1,
+                    });
+                    let bytes = event.allocation_bytes;
+                    drop(img.texture);
+                    self.events.push(event);
+                    bytes
+                }
+                Allocation::Staging(buf) => {
+                    let n = size(d, &buf);
+                    self.stats.uploading -= n;
+                    n
+                }
+            };
+            self.stats.bytes -= bytes;
+            self.stats.reclaimed += bytes;
+        }
+        self.stats.pending = self.retired.bytes();
+    }
+
+    pub fn update<'a>(
+        &mut self,
+        d: &ID3D12Device,
+        completed: u64,
+        entities: impl Iterator<Item = &'a SnapshotEntityRecord> + Clone,
+        resident: &[ChunkCoord],
+        sources: &Sources<'_>,
+    ) -> Result<()> {
+        ensure!(
+            self.staged.is_empty(),
+            "submit staged texture copies before changing residency"
+        );
+        let mut assets = BTreeMap::new();
+        let mut names = HashSet::with_capacity(entities.size_hint().0);
+        for e in entities.clone() {
+            ensure!(
+                names.insert(e.entity_id.as_str()),
+                "duplicate entity {}",
+                e.entity_id
+            );
+            assets.entry(e.asset.as_str()).or_insert(e.home_chunk);
+        }
+        let mut geom = BTreeSet::new();
+        let mut mat = BTreeSet::new();
+        let mut tex = BTreeSet::new();
+        let mut new_textures = Vec::new();
+        for (&a, &home) in &assets {
+            let b = self
+                .library
+                .catalog
+                .assets
+                .get(a)
+                .context("unknown render asset")?;
+            geom.insert(b.geometry_hash.clone());
+            if let Some(h) = self.library.far.get(a) {
+                geom.insert(h.clone());
+            }
+            mat.extend(b.submesh_materials.iter().cloned());
+            for hash in &b.texture_hashes {
+                if tex.insert(hash.clone()) && !self.textures.contains_key(hash) {
+                    new_textures.push((hash.clone(), home));
+                }
+            }
+        }
+        for (_, mut image) in self.textures.extract_if(.., |k, _| !tex.contains(k)) {
+            image.upload.fence = self.last.direct;
+            self.retired.enqueue(
+                self.last,
+                image.upload.allocation_bytes,
+                Allocation::Image(image),
+            );
+        }
+        let mut removed = Vec::new();
+        for (_, m) in self.meshes.extract_if(.., |k, _| !geom.contains(k)) {
+            removed.push((VERTEX, m.vb));
+            removed.push((INDEX, m.ib));
+        }
+        for (_, r) in self.materials.extract_if(.., |k, _| !mat.contains(k)) {
+            removed.push((MATERIAL, r));
+        }
+        for (_, r) in self
+            .bindings
+            .extract_if(.., |k, _| !assets.contains_key(k.as_str()))
+        {
+            removed.push((BINDING, r));
+        }
+        let mut vacated: Vec<_> = self
+            .records
+            .extract_if(.., |k, _| !names.contains(k.as_str()))
+            .map(|(_, (slot, _))| slot)
+            .collect();
+        let mut active_changed = !vacated.is_empty();
+        self.retire_instances(&mut vacated);
+        for (heap, r) in removed {
+            self.retire_slot(heap, r);
+        }
+        self.collect(d, completed);
+        for hash in geom {
+            self.geometry(&hash, sources)?;
+        }
+        self.add_textures(d, new_textures, sources)?;
+        for &asset in assets.keys() {
+            if self.bindings.contains_key(asset) {
+                continue;
+            }
+            let b = &self.library.catalog.assets[asset];
+            let hashes = b.submesh_materials.clone();
+            ensure!(
+                self.meshes[&b.geometry_hash].primitives == hashes.len(),
+                "primitive bindings mismatch"
+            );
+            if let Some(f) = self.library.far.get(asset) {
+                ensure!(
+                    self.meshes[f].primitives == hashes.len(),
+                    "far primitive bindings mismatch"
+                );
+            }
+            let mut slots = Vec::new();
+            for hash in hashes {
+                slots.push(self.material(d, &hash, sources)?);
+            }
+            let r = self.arenas[BINDING].push(&slots)?;
+            self.stats.upload_bytes += r.length as u64 * 4;
+            self.bindings.insert(asset.to_owned(), r);
+        }
+        // Resolve immutable draw ranges once per asset, not once per instance.
+        let mut draws = HashMap::with_capacity(assets.len());
+        for &asset in assets.keys() {
+            let b = &self.library.catalog.assets[asset];
+            let near = self.meshes[&b.geometry_hash].draw();
+            let far = self.library.far.get(asset).map(|h| self.meshes[h].draw());
+            draws.insert(asset, (self.bindings[asset].start, near, far));
+        }
+        // Bound temporary CPU space. Occupied slots remain untouched until
+        // their own fence completes, even for same-ID transform edits.
+        const BATCH: usize = 512;
+        let mut ids = Vec::with_capacity(BATCH);
+        let mut changes = Vec::with_capacity(BATCH);
+        for e in entities {
+            let &(binding, near, far) = &draws[e.asset.as_str()];
+            let inst = self.library.instance(e, binding, near, far)?;
+            // A persistent ID may survive a transform or material edit. Never overwrite a
+            // GPU slot referenced by an in-flight indirect command.
+            if self
+                .records
+                .get(&e.entity_id)
+                .is_some_and(|(_, old)| *old == inst)
+            {
+                continue;
+            }
+            active_changed = true;
+            ids.push(e.entity_id.as_str());
+            changes.push(inst);
+            if changes.len() == BATCH {
+                self.upload_instances(&ids, &changes)?;
+                ids.clear();
+                changes.clear();
+            }
+        }
+        self.upload_instances(&ids, &changes)?;
+        if active_changed {
+            let ids: Vec<_> = self.records.values().map(|&(i, _)| i).collect();
+            let active = create_upload_buffer(
+                d,
+                if ids.is_empty() {
+                    &[0; 4]
+                } else {
+                    bytemuck::cast_slice(&ids)
+                },
+                "active slots",
+            )?;
+            self.reserve(size(d, &active))?;
+            let old = std::mem::replace(&mut self.active, active);
+            let bytes = size(d, &old);
+            self.stats.uploading += bytes;
+            self.retired
+                .enqueue(self.last, bytes, Allocation::Staging(old));
+            self.stats.upload_bytes += (ids.len() * 4) as u64;
+        }
+        self.entities.clear();
+        self.resident = resident.to_vec();
+        self.collect(d, completed);
+        Ok(())
+    }
+
+    pub fn record_uploads(&self, list: &ID3D12GraphicsCommandList) {
+        for u in &self.staged {
+            for copy in &u.copies {
+                for level in &copy.levels {
+                    level.copy(list, &copy.target, &u.source, true);
+                }
+                record_transition(
+                    list,
+                    &copy.target,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+            }
+        }
+    }
+    pub fn submitted(&mut self, d: &ID3D12Device, fence: u64) {
+        self.last = Fences::direct(fence);
+        if !self.staged.is_empty() {
+            for t in self.textures.values_mut().filter(|t| t.upload.fence == 0) {
+                t.upload.fence = fence;
+                self.events.push(t.upload.clone());
+            }
+        }
+        for u in self.staged.drain(..) {
+            self.retired
+                .enqueue(self.last, size(d, &u.source), Allocation::Staging(u.source));
+        }
+        self.stats.pending = self.retired.bytes();
+    }
+    pub fn mapping(&self) -> BTreeMap<u32, String> {
+        self.records
+            .iter()
+            .map(|(k, (_, inst))| (inst.short_id, k.clone()))
+            .collect()
+    }
+    pub fn commands(&self, origins: &[[f32; 4]], frustum: &vectis_math::Frustum) -> Vec<Command> {
+        self.records
+            .values()
+            .filter_map(|(slot, i)| i.reference(*slot, origins, frustum))
+            .collect()
+    }
+    pub fn slot_table(&self) -> BTreeMap<u32, (String, Instance)> {
+        self.records
+            .iter()
+            .map(|(id, (slot, i))| (*slot, (id.clone(), *i)))
+            .collect()
+    }
+}
+impl Storage {
+    pub fn texture_addresses(&self) -> BTreeSet<u32> {
+        self.textures
+            .values()
+            .map(|img| img.upload.descriptor)
+            .collect()
+    }
+}
+
+#[test]
+fn fragmented_instance_batches_preserve_single_slot_order() {
+    let mut single = FreeList::new(32);
+    single.take(32).unwrap();
+    for (start, length) in [(6, 2), (0, 3), (11, 7), (29, 3)] {
+        single.give(Range { start, length });
+    }
+    let mut batched = FreeList(single.0.clone());
+    let expected: Vec<_> = (0..13).map(|_| single.take(1).unwrap().start).collect();
+    let mut actual = Vec::new();
+    while actual.len() < expected.len() {
+        let len = batched.first_run(expected.len() - actual.len()).unwrap();
+        let range = batched.take(len as u32).unwrap();
+        actual.extend(range.start..range.start + range.length);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(single.0, batched.0);
+}

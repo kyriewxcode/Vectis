@@ -1,0 +1,549 @@
+use super::*;
+use vectis_dxc::HlslJob;
+
+pub(super) const COLORS: [(Channel, &str, &str, DXGI_FORMAT); 4] = [
+    (Channel::Rgb, "rgb", "RGB", DXGI_FORMAT_R8G8B8A8_UNORM),
+    (Channel::EntityId, "entity_id", "ID", DXGI_FORMAT_R32_UINT),
+    (
+        Channel::Albedo,
+        "albedo",
+        "ALBEDO",
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+    ),
+    (
+        Channel::Normal,
+        "normal",
+        "NORMALS",
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+    ),
+];
+
+fn signature(d: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12CommandSignature)> {
+    let mut params = vec![D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 1,
+                RegisterSpace: 0,
+                Num32BitValues: 2,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    for (ty, count) in [
+        (D3D12_ROOT_PARAMETER_TYPE_CBV, 1),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, 6),
+        (D3D12_ROOT_PARAMETER_TYPE_UAV, 9),
+    ] {
+        for reg in 0..count {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: ty,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: reg,
+                        RegisterSpace: 0,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+    }
+    // t6/7 DXR, t8 meshlet page table, t9/10 visible stream, u9 mesh counters.
+    for i in 6..=11 {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: if i == 11 {
+                D3D12_ROOT_PARAMETER_TYPE_UAV
+            } else {
+                D3D12_ROOT_PARAMETER_TYPE_SRV
+            },
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: if i == 11 { 9 } else { i },
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+                ..Default::default()
+            },
+        },
+    };
+    let indirect = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: 0,
+                    DestOffsetIn32BitValues: 0,
+                    Num32BitValuesToSet: 2,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+            ..Default::default()
+        },
+    ];
+    unsafe {
+        let mut blob = None;
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)
+            .context("serialize city root")?;
+        let blob = blob.context("empty root signature")?;
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let root: ID3D12RootSignature = d.CreateRootSignature(0, bytes)?;
+        let mut command = None;
+        d.CreateCommandSignature(
+            &D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: size_of::<Command>() as u32,
+                NumArgumentDescs: indirect.len() as u32,
+                pArgumentDescs: indirect.as_ptr(),
+                NodeMask: 0,
+            },
+            &root,
+            &mut command,
+        )
+        .context("indexed command signature")?;
+        let cmd = command.context("empty command signature")?;
+        set_d3d_name(&root, "city.root");
+        set_d3d_name(&cmd, "city.draw_indexed");
+        Ok((root, cmd))
+    }
+}
+
+pub(super) fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE {
+        pShaderBytecode: code.as_ptr().cast(),
+        BytecodeLength: code.len(),
+    }
+}
+
+fn compute(
+    d: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    code: &[u8],
+    name: &str,
+) -> Result<ID3D12PipelineState> {
+    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: bytecode(code),
+        ..Default::default()
+    };
+    let result = unsafe { d.CreateComputePipelineState(&desc) };
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    let pso = result.with_context(|| format!("create {name}"))?;
+    set_d3d_name(&pso, name);
+    Ok(pso)
+}
+
+pub(super) fn graphics(
+    d: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &[u8],
+    ps: &[u8],
+    formats: &[DXGI_FORMAT],
+    depth: bool,
+    name: &str,
+) -> Result<ID3D12PipelineState> {
+    let mut rtv = [DXGI_FORMAT_UNKNOWN; 8];
+    rtv[..formats.len()].copy_from_slice(formats);
+    let mut blend = D3D12_BLEND_DESC::default();
+    for rt in &mut blend.RenderTarget {
+        *rt = D3D12_RENDER_TARGET_BLEND_DESC {
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: 15,
+            ..Default::default()
+        };
+    }
+    if name == "egui overlay" {
+        let rt = &mut blend.RenderTarget[0];
+        rt.BlendEnable = true.into();
+        rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    }
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: bytecode(vs),
+        PS: if ps.is_empty() {
+            Default::default()
+        } else {
+            bytecode(ps)
+        },
+        BlendState: blend,
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: depth.into(),
+            DepthWriteMask: if depth {
+                D3D12_DEPTH_WRITE_MASK_ALL
+            } else {
+                D3D12_DEPTH_WRITE_MASK_ZERO
+            },
+            DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: formats.len() as u32,
+        RTVFormats: rtv,
+        DSVFormat: if depth {
+            DXGI_FORMAT_D32_FLOAT
+        } else {
+            DXGI_FORMAT_UNKNOWN
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let result = unsafe { d.CreateGraphicsPipelineState(&desc) };
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    let pso = result.with_context(|| format!("create {name}"))?;
+    set_d3d_name(&pso, name);
+    Ok(pso)
+}
+
+pub(super) struct OcclusionPipelines {
+    pub reset: ID3D12PipelineState,
+    pub first: ID3D12PipelineState,
+    pub depth: ID3D12PipelineState,
+    pub reduce: ID3D12PipelineState,
+    pub retest: ID3D12PipelineState,
+}
+pub(super) struct Pipelines {
+    pub mesh_cull: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
+    pub hiz: Option<OcclusionPipelines>,
+    pub root: ID3D12RootSignature,
+    pub signature: ID3D12CommandSignature,
+    pub reset: ID3D12PipelineState,
+    pub cull: ID3D12PipelineState,
+    pub sky: ID3D12PipelineState,
+    pub sun_depth: Option<ID3D12PipelineState>,
+    pub sun_cull: Option<ID3D12PipelineState>,
+    pub atmosphere: Option<ID3D12PipelineState>,
+    pub cloud_integrate: Option<ID3D12PipelineState>,
+    pub cloud_lattice: Option<ID3D12PipelineState>,
+    pub shaders: PathBuf,
+    pub clear_heat: Option<ID3D12PipelineState>,
+    pub count: Option<ID3D12PipelineState>,
+    pub opaque: BTreeMap<u32, ID3D12PipelineState>,
+    vs: Vec<u8>,
+}
+
+fn compile(
+    dxc: &DxcToolInfo,
+    path: &Path,
+    entry: &str,
+    profile: &str,
+    defines: &[String],
+) -> Result<Vec<u8>> {
+    let options = ["-HV", "2021", "-WX", "-O3", "-Gis"].map(String::from);
+    let options = [options.as_slice(), defines].concat();
+    Ok(HlslJob {
+        dxc,
+        source_path: path,
+        entry_point: entry,
+        target_profile: profile,
+        include_dir: None,
+        options: &options,
+    }
+    .compile()?)
+}
+
+impl Pipelines {
+    pub fn new(d: &ID3D12Device, dxc: &DxcToolInfo, path: PathBuf) -> Result<Self> {
+        let (root, signature) = signature(d)?;
+        let shader = |entry, profile| compile(dxc, &path, entry, profile, &[]);
+        let reset = compute(d, &root, &shader("Reset", "cs_6_6")?, "reset")?;
+        let cull = compute(d, &root, &shader("Cull", "cs_6_6")?, "cull")?;
+        let vs = shader("VS", "vs_6_6")?;
+        let sky = graphics(
+            d,
+            &root,
+            &shader("SkyVS", "vs_6_6")?,
+            &shader("SkyPS", "ps_6_6")?,
+            &[DXGI_FORMAT_R8G8B8A8_UNORM],
+            false,
+            "background",
+        )?;
+        Ok(Self {
+            mesh_cull: None,
+            root,
+            signature,
+            reset,
+            cull,
+            sky,
+            sun_cull: None,
+            hiz: None,
+            sun_depth: None,
+            atmosphere: None,
+            cloud_integrate: None,
+            cloud_lattice: None,
+            vs,
+            shaders: path,
+            clear_heat: None,
+            count: None,
+            opaque: BTreeMap::new(),
+        })
+    }
+    pub fn prepare_hiz(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo) -> Result<()> {
+        if self.hiz.is_none() {
+            let make = |entry: &str| {
+                compute(
+                    d,
+                    &self.root,
+                    &compile(dxc, &self.shaders, entry, "cs_6_6", &[])?,
+                    entry,
+                )
+            };
+            self.hiz = Some(OcclusionPipelines {
+                reset: make("HizReset")?,
+                first: make("HizFirst")?,
+                depth: graphics(d, &self.root, &self.vs, &[], &[], true, "hiz_depth")?,
+                reduce: make("HizReduce")?,
+                retest: make("HizRetest")?,
+            });
+        }
+        Ok(())
+    }
+    pub fn prepare_lighting(
+        &mut self,
+        d: &ID3D12Device,
+        dxc: &DxcToolInfo,
+        lights: Lighting,
+    ) -> Result<()> {
+        let shader = |entry, profile| compile(dxc, &self.shaders, entry, profile, &[]);
+        if lights.shadow && self.sun_depth.is_none() {
+            self.sun_cull = Some(compute(
+                d,
+                &self.root,
+                &shader("SunCull", "cs_6_6")?,
+                "sun_cull",
+            )?);
+            self.sun_depth = Some(graphics(
+                d,
+                &self.root,
+                &shader("SunVS", "vs_6_6")?,
+                &[],
+                &[],
+                true,
+                "sun_depth",
+            )?);
+        }
+        if lights.atmosphere && self.atmosphere.is_none() {
+            self.atmosphere = Some(compute(
+                d,
+                &self.root,
+                &shader("Atmosphere", "cs_6_6")?,
+                "atmosphere",
+            )?);
+        }
+        if lights.clouds && self.cloud_integrate.is_none() {
+            self.cloud_lattice = Some(compute(
+                d,
+                &self.root,
+                &shader("CloudLattice", "cs_6_6")?,
+                "cloud_lattice",
+            )?);
+            self.cloud_integrate = Some(compute(
+                d,
+                &self.root,
+                &shader("CloudIntegrate", "cs_6_6")?,
+                "cloud_integrate",
+            )?);
+        }
+        Ok(())
+    }
+    pub fn prepare(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo, v: &View) -> Result<u32> {
+        let channels = &v.channels;
+        let mut mask = 0;
+        let mut defines = Vec::new();
+        let mut formats = Vec::new();
+        if v.dxr {
+            mask |= 1 << 8;
+            defines.push("-DVECTIS_DXR=1".to_owned());
+        }
+        if v.mesh_shaders {
+            mask |= 1 << 9;
+            if self.mesh_cull.is_none() {
+                let make = |entry: &str| {
+                    let code = compile(
+                        dxc,
+                        &self.shaders,
+                        entry,
+                        "cs_6_6",
+                        &["-DVECTIS_MESH=1".into()],
+                    )?;
+                    compute(d, &self.root, &code, entry)
+                };
+                self.mesh_cull = Some((make("Reset")?, make("Cull")?));
+            }
+        }
+        for (i, (channel, _, define, format)) in COLORS.iter().enumerate() {
+            if channels.contains(channel) {
+                mask |= 1 << i;
+                defines.push(format!("-D{define}=SV_Target{}", formats.len()));
+                formats.push(*format);
+            }
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = self.opaque.entry(mask) {
+            let ps = if formats.is_empty() {
+                Vec::new()
+            } else {
+                compile(dxc, &self.shaders, "PS", "ps_6_6", &defines)?
+            };
+            let state = if v.mesh_shaders {
+                let ms = |name, profile| {
+                    compile(
+                        dxc,
+                        &self.shaders,
+                        name,
+                        profile,
+                        &["-DVECTIS_MESH=1".into()],
+                    )
+                };
+                mesh_pipeline(
+                    d,
+                    &self.root,
+                    &ms("Amplify", "as_6_6")?,
+                    &ms("DrawClusters", "ms_6_6")?,
+                    &ps,
+                    &formats,
+                )?
+            } else {
+                graphics(d, &self.root, &self.vs, &ps, &formats, true, "opaque")?
+            };
+            e.insert(state);
+        }
+        if channels.contains(&Channel::OverdrawLod) && self.count.is_none() {
+            let clear = compile(dxc, &self.shaders, "ClearHeat", "cs_6_6", &[])?;
+            self.clear_heat = Some(compute(d, &self.root, &clear, "clear_heat")?);
+            let ps = compile(dxc, &self.shaders, "CountPS", "ps_6_6", &[])?;
+            self.count = Some(graphics(
+                d,
+                &self.root,
+                &self.vs,
+                &ps,
+                &[],
+                false,
+                "overdraw",
+            )?);
+        }
+        Ok(mask)
+    }
+}
+
+// D3D12 parses a stream of pointer-aligned (tag, natural-alignment payload)
+// records. A conventional graphics PSO descriptor has no AS/MS slots.
+#[repr(C, align(8))]
+struct Item<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+#[repr(C)]
+struct MeshPipeline {
+    root: Item<*mut std::ffi::c_void>,
+    amplification: Item<D3D12_SHADER_BYTECODE>,
+    mesh: Item<D3D12_SHADER_BYTECODE>,
+    pixel: Item<D3D12_SHADER_BYTECODE>,
+    topology: Item<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    rasterizer: Item<D3D12_RASTERIZER_DESC>,
+    depth: Item<D3D12_DEPTH_STENCIL_DESC>,
+    depth_format: Item<DXGI_FORMAT>,
+    targets: Item<D3D12_RT_FORMAT_ARRAY>,
+}
+
+fn mesh_pipeline(
+    d: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    amplification: &[u8],
+    mesh: &[u8],
+    pixel: &[u8],
+    formats: &[DXGI_FORMAT],
+) -> Result<ID3D12PipelineState> {
+    let mut rt = D3D12_RT_FORMAT_ARRAY {
+        NumRenderTargets: formats.len() as u32,
+        ..Default::default()
+    };
+    rt.RTFormats[..formats.len()].copy_from_slice(formats);
+    let mut stream = MeshPipeline {
+        root: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            root.as_raw(),
+        ),
+        amplification: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            bytecode(amplification),
+        ),
+        mesh: Item(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(mesh)),
+        pixel: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            if pixel.is_empty() {
+                Default::default()
+            } else {
+                bytecode(pixel)
+            },
+        ),
+        topology: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        ),
+        rasterizer: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+        ),
+        depth: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+            D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                ..Default::default()
+            },
+        ),
+        depth_format: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            DXGI_FORMAT_D32_FLOAT,
+        ),
+        targets: Item(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rt,
+        ),
+    };
+    let d2: ID3D12Device2 = d.cast()?;
+    let pso = unsafe {
+        d2.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: size_of::<MeshPipeline>(),
+            pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+        })
+    }
+    .context("create AS/MS pipeline")?;
+    set_d3d_name(&pso, "city.meshlets");
+    Ok(pso)
+}

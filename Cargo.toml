@@ -2,10 +2,14 @@
 resolver = "2"
 members = [
     "crates/vectis-math",
+    "crates/vectis-render",
     "crates/vectis-protocol",
     "crates/vectis-world",
     "crates/vectis-spatial",
     "crates/vectis-baker",
+    "crates/vectis-city",
+    "crates/vectis-dxc",
+    "crates/vectis-streaming",
     "crates/vectis-rhi-dx12",
     "crates/vectis-supervisor",
     "crates/vectis-app",
@@ -14,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-m1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -25,14 +29,21 @@ unsafe_op_in_unsafe_fn = "warn"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+vectis-render = { path = "crates/vectis-render" }
 clap = { version = "4.5", features = ["derive"] }
 kdl = "6.3"
 png = "0.17"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+tempfile = "3"
 sha2 = "0.10"
 thiserror = "2.0"
 vectis-baker = { path = "crates/vectis-baker" }
+vectis-city = { path = "crates/vectis-city" }
+vectis-dxc = { path = "crates/vectis-dxc" }
+vectis-streaming = { path = "crates/vectis-streaming" }
 vectis-math = { path = "crates/vectis-math" }
 vectis-protocol = { path = "crates/vectis-protocol" }
 vectis-rhi-dx12 = { path = "crates/vectis-rhi-dx12" }

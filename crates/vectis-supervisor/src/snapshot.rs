@@ -4,7 +4,52 @@
 //! All queries operate strictly on published immutable snapshots and remain readable
 //! even after the `vectis-worker` process that produced them has exited.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::PathBuf;
+use vectis_world::ProvenanceIndex;
+
+fn corrupt(why: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(ErrorCode::VerificationFailed, why)
+}
+fn io(e: std::io::Error) -> ProtocolError {
+    ProtocolError::new(ErrorCode::IoError, e.to_string())
+}
+
+pub fn ensure_live(dir: &Path, snapshot: &SnapshotManifest) -> Result<(), ProtocolError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let expiry = snapshot
+        .timings_ms
+        .frozen
+        .as_ref()
+        .and_then(|info| info.expires_unix_ms);
+    if dir.join("expired").try_exists().map_err(io)? || expiry.is_some_and(|t| now >= t) {
+        return Err(ProtocolError::new(
+            ErrorCode::SnapshotExpired,
+            format!("{} expired", snapshot.snapshot_id),
+        ));
+    }
+    Ok(())
+}
+
+fn provenance(root: &Path, s: &SnapshotManifest) -> Result<ProvenanceIndex, ProtocolError> {
+    let Some(f) = s.timings_ms.frozen.as_ref() else {
+        return load_provenance_index(&s.build_dir, &s.world_revision);
+    };
+    let bytes = fs::read(root.join(&s.snapshot_id).join("provenance.json")).map_err(io)?;
+    if sha256_hex(&bytes) != f.provenance_sha256 {
+        return Err(corrupt("provenance digest mismatch"));
+    }
+    let index: ProvenanceIndex =
+        serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
+    if index.world_revision != s.world_revision {
+        return Err(corrupt("provenance revision mismatch"));
+    }
+    Ok(index)
+}
 use std::path::Path;
 
 use vectis_protocol::{
@@ -23,7 +68,9 @@ pub fn load_snapshot(
     snapshot_root: &Path,
     snapshot_id: &str,
 ) -> Result<SnapshotManifest, ProtocolError> {
-    let path = snapshot_root.join(snapshot_id).join("snapshot.json");
+    vectis_protocol::validate_id(snapshot_id)?;
+    let dir = snapshot_root.join(snapshot_id);
+    let path = dir.join("snapshot.json");
     if !path.is_file() {
         return Err(ProtocolError::new(
             ErrorCode::SnapshotExpired,
@@ -39,12 +86,71 @@ pub fn load_snapshot(
             format!("failed to read snapshot manifest {}: {e}", path.display()),
         )
     })?;
-    serde_json::from_str(&raw).map_err(|e| {
+    let mut snapshot: SnapshotManifest = serde_json::from_str(&raw).map_err(|e| {
         ProtocolError::new(
             ErrorCode::InternalError,
             format!("invalid snapshot manifest {}: {e}", path.display()),
         )
-    })
+    })?;
+    if snapshot.snapshot_id != snapshot_id {
+        return Err(corrupt("snapshot directory ID mismatch"));
+    }
+    ensure_live(&dir, &snapshot)?;
+    let batches = dir.join("captures");
+    if batches.try_exists().map_err(io)? {
+        let mut paths = Vec::new();
+        for item in fs::read_dir(batches).map_err(io)? {
+            let entry = item.map_err(io)?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if entry.file_type().map_err(io)?.is_dir() {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let bytes = fs::read(path.join("views.json")).map_err(io)?;
+            let batch: Vec<vectis_protocol::ViewManifest> =
+                serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
+            snapshot.views.extend(batch);
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for view in &snapshot.views {
+        if view.snapshot_id != snapshot_id || !ids.insert(&view.view_id) {
+            return Err(corrupt("view mismatch or duplicate view ID"));
+        }
+    }
+    if snapshot.timings_ms.spatial_dependencies.is_none() {
+        let resident: std::collections::BTreeSet<_> = snapshot.resident_chunks.iter().collect();
+        if !snapshot
+            .all_world_chunks
+            .iter()
+            .all(|c| resident.contains(c))
+        {
+            let world = vectis_world::load_world_manifest(
+                &snapshot.build_dir,
+                Some(&snapshot.world_revision),
+            )?;
+            if world.world_revision != snapshot.world_revision
+                || world.chunks != snapshot.all_world_chunks
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    "legacy snapshot world mismatch",
+                ));
+            }
+            snapshot.timings_ms.spatial_dependencies =
+                Some(vectis_world::stream_index::missing_dependencies(
+                    &snapshot.build_dir,
+                    &world,
+                    &snapshot.resident_chunks,
+                    &snapshot.entities,
+                )?);
+        }
+    }
+    Ok(snapshot)
 }
 
 fn entity_field_value(e: &SnapshotEntityRecord, field_path: &str) -> Option<serde_json::Value> {
@@ -194,7 +300,7 @@ pub fn pick_snapshot(req: &PickRequest) -> Result<PickResult, ProtocolError> {
             )
         })?;
 
-    let provenance_index = load_provenance_index(&snapshot.build_dir, &snapshot.world_revision)?;
+    let provenance_index = provenance(&req.snapshot_root, &snapshot)?;
 
     let (effective_value, provenance, source_stale) = if let Some(ref fpath) = req.field_path {
         let val = entity_field_value(entity, fpath).ok_or_else(|| {
@@ -243,9 +349,22 @@ pub fn query_snapshot_spatial(
 /// Execute `vectis_ecs_inspect` against an immutable published snapshot's static instance table
 /// and global world config.
 pub fn inspect_snapshot(req: &InspectRequest) -> Result<InspectResult, ProtocolError> {
+    inspect_selected(req, None)
+}
+pub(crate) fn inspect_selected(
+    req: &InspectRequest,
+    filter: Option<&BTreeSet<String>>,
+) -> Result<InspectResult, ProtocolError> {
     let snapshot = load_snapshot(&req.snapshot_root, &req.snapshot_id)?;
-    let prov_index = load_provenance_index(&snapshot.build_dir, &snapshot.world_revision)?;
+    let prov_index = provenance(&req.snapshot_root, &snapshot)?;
 
+    let mut sources = BTreeMap::<PathBuf, Option<String>>::new();
+    let mut stale_file = |loc: &vectis_protocol::SourceLocation| {
+        let digest = sources
+            .entry(loc.file.clone())
+            .or_insert_with(|| fs::read(&loc.file).ok().map(|v| sha256_hex(&v)));
+        digest.as_ref() != Some(&loc.source_sha256)
+    };
     let mut entities = Vec::new();
     for e in &snapshot.entities {
         if let Some(ref target_id) = req.entity_id {
@@ -261,9 +380,12 @@ pub fn inspect_snapshot(req: &InspectRequest) -> Result<InspectResult, ProtocolE
 
         let mut fields = Vec::new();
         for &fpath in MergedEntity::all_field_paths() {
+            if filter.is_some_and(|fields| !fields.contains(fpath)) {
+                continue;
+            }
             if let Some(val) = entity_field_value(e, fpath) {
                 let prov = prov_index.lookup(&e.entity_id, fpath).cloned();
-                let stale = prov.as_ref().is_some_and(check_source_stale);
+                let stale = prov.as_ref().is_some_and(&mut stale_file);
                 fields.push(InspectedField {
                     field_path: fpath.to_string(),
                     value: val,
@@ -292,9 +414,12 @@ pub fn inspect_snapshot(req: &InspectRequest) -> Result<InspectResult, ProtocolE
             sun_angle_deg: snapshot.sun_angle_deg,
         };
         for &fpath in MergedWorldGlobals::all_field_paths() {
+            if filter.is_some_and(|fields| !fields.contains(fpath)) {
+                continue;
+            }
             if let Some(val) = globals.field_value_json(fpath) {
                 let prov = prov_index.lookup(WORLD_GLOBAL_KEY, fpath).cloned();
-                let stale = prov.as_ref().is_some_and(check_source_stale);
+                let stale = prov.as_ref().is_some_and(&mut stale_file);
                 world_globals.push(InspectedField {
                     field_path: fpath.to_string(),
                     value: val,

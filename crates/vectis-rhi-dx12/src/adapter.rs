@@ -110,6 +110,8 @@ pub fn probe_adapter_capabilities(
                 supports_binding_tier_3: false,
                 supports_bindless_root_signature: false,
                 supports_bindless_compute_probe: false,
+                supports_mesh_shaders: false,
+                supports_dxr_1_1: false,
                 probe_error: Some(format!("D3D12CreateDevice failed: {e}")),
             };
         }
@@ -122,6 +124,8 @@ pub fn probe_adapter_capabilities(
                 supports_binding_tier_3: false,
                 supports_bindless_root_signature: false,
                 supports_bindless_compute_probe: false,
+                supports_mesh_shaders: false,
+                supports_dxr_1_1: false,
                 probe_error: Some("D3D12CreateDevice returned null".to_string()),
             };
         }
@@ -174,6 +178,30 @@ pub fn probe_adapter_capabilities(
             (false, None)
         };
 
+    // These optional features are independent. Older runtimes can reject either query.
+    let mut mesh = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    let mut ray = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    let supports_mesh_shaders = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut mesh).cast(),
+                size_of_val(&mesh) as u32,
+            )
+            .is_ok()
+            && mesh.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0
+    };
+    let supports_dxr_1_1 = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut ray).cast(),
+                size_of_val(&ray) as u32,
+            )
+            .is_ok()
+            && ray.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+    };
+
     // Release temporary probe device before running full compute probe if requested.
     drop(device);
 
@@ -207,6 +235,8 @@ pub fn probe_adapter_capabilities(
         supports_binding_tier_3,
         supports_bindless_root_signature,
         supports_bindless_compute_probe,
+        supports_mesh_shaders,
+        supports_dxr_1_1,
         probe_error,
     }
 }

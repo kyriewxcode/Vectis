@@ -1,6 +1,8 @@
 //! 64-bit world coordinates, half-open chunk indexing, camera-relative f32 transforms,
 //! exact f64 AABBs, and Reversed-Z camera projection for DirectX 12.
 
+pub mod camera;
+pub use camera::{Camera, Frustum, Projection};
 use std::fmt;
 use std::ops::{Add, Sub};
 
@@ -180,6 +182,20 @@ impl Aabb64 {
         }
     }
 
+    /// Test one known chunk without allocating every cell of a potentially huge query box.
+    pub fn covers_chunk(&self, c: ChunkCoord, chunk_size: f64) -> bool {
+        let axis = |lo: f64, hi: f64, i: i32| {
+            let index = i as f64;
+            (lo / chunk_size).floor() <= index
+                && if hi <= lo {
+                    (lo / chunk_size).floor() >= index
+                } else {
+                    hi / chunk_size > index
+                }
+        };
+        axis(self.min.x, self.max.x, c.x) && axis(self.min.z, self.max.z, c.z)
+    }
+
     /// Return all chunks whose half-open horizontal bounds `[cx*size, (cx+1)*size)` intersect
     /// this box's horizontal footprint.
     ///
@@ -245,7 +261,7 @@ fn max_edge_chunk(min_val: f64, max_val: f64, chunk_size: f64) -> i32 {
     let floored = raw.floor();
     // Exact boundary on the upper edge does not enter the next half-open chunk `[k*s, (k+1)*s)`.
     if (raw - floored).abs() == 0.0 {
-        (floored as i32) - 1
+        (floored as i32).saturating_sub(1)
     } else {
         floored as i32
     }

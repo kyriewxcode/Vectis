@@ -9,7 +9,12 @@ workspace = true
 
 [dependencies]
 serde_json.workspace = true
+serde.workspace = true
 vectis-math.workspace = true
 vectis-protocol.workspace = true
 vectis-spatial.workspace = true
 vectis-world.workspace = true
+jsonschema = { version = "0.37", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_JobObjects"] }

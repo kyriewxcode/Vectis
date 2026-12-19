@@ -1,0 +1,24 @@
+[package]
+name = "vectis-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
+vectis-math.workspace = true
+vectis-protocol.workspace = true
+vectis-world.workspace = true
+vectis-spatial.workspace = true
+vectis-streaming.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+vectis-baker.workspace = true
+vectis-city.workspace = true

@@ -1,6 +1,18 @@
 //! `vectis` CLI — shared contract frontend over `vectis-baker`, `vectis-world`,
 //! `vectis-supervisor`, and `vectis-worker`.
 
+#[cfg(windows)]
+mod bench;
+mod city;
+#[cfg(windows)]
+mod flight;
+#[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
+mod hud;
+#[cfg(windows)]
+mod viewport;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -10,14 +22,91 @@ use clap::{Parser, Subcommand};
 use vectis_baker::build_world;
 use vectis_math::{ChunkCoord, OrthoCamera};
 use vectis_protocol::{
-    AdapterLuid, AdapterSelection, CaptureViewRequest, DiagnosticChannel, ErrorCode,
-    InspectRequest, PickRequest, ProtocolError, RenderTriangleRequest, RunMode, SessionRunRequest,
-    SpatialQueryKind, SpatialQueryRequest, WorkerPayload, WorkerRequest, WorldBuildRequest,
+    AdapterLuid, AdapterSelection, CaptureViewRequest, DiagnosticChannel, ErrorCode, PickRequest,
+    ProtocolError, RenderTriangleRequest, RunMode, SessionRunRequest, SpatialQueryKind,
+    SpatialQueryRequest, WorkerPayload, WorkerRequest, WorldBuildRequest,
 };
-use vectis_supervisor::{
-    inspect_snapshot, pick_snapshot, query_snapshot_spatial, RunOptions, Supervisor,
-};
+use vectis_supervisor::{pick_snapshot, query_snapshot_spatial, RunOptions, Supervisor};
 use vectis_world::validate_world;
+
+#[derive(Debug, Clone, Copy, clap::Args, serde::Serialize)]
+struct WeatherArgs {
+    /// Enable volumetric clouds and their shadows.
+    #[arg(long)]
+    clouds: bool,
+    /// Cloud cover fraction, in [0,1].
+    #[arg(long, default_value_t = 0.58)]
+    cloud_coverage: f32,
+    /// Animate coverage to this fraction over --cloud-ticks simulation steps.
+    #[arg(long, requires = "clouds")]
+    cloud_target: Option<f32>,
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    cloud_ticks: u64,
+    /// Weather clock in seconds at the start of playback.
+    #[arg(long, default_value_t = 0.)]
+    weather_time: f32,
+    #[arg(long, default_value_t = 42)]
+    weather_seed: u32,
+}
+
+impl WeatherArgs {
+    fn settings(self) -> vectis_protocol::Weather {
+        vectis_protocol::Weather {
+            enabled: self.clouds,
+            coverage: self.cloud_coverage,
+            time_seconds: self.weather_time,
+            seed: self.weather_seed,
+            transition: self
+                .cloud_target
+                .map(|target| vectis_protocol::CloudTransition {
+                    target,
+                    ticks: self.cloud_ticks,
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, clap::Args, serde::Serialize)]
+struct Appearance {
+    /// Draw visible meshlets with amplification and mesh shaders when available.
+    #[arg(long)]
+    mesh_shaders: bool,
+    /// Stream detail pages under a budget. Implies --mesh-shaders.
+    #[arg(long)]
+    virtual_geometry: bool,
+    /// Byte limit for meshlet pages, separate from the indexed scene.
+    #[arg(long, default_value_t = 16 << 20, value_parser = clap::value_parser!(u64).range(1..))]
+    mesh_budget: u64,
+    /// Enable inline ray-traced shadows and reflections where DXR 1.1 is available.
+    #[arg(long)]
+    dxr: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    weather: WeatherArgs,
+    /// Use previous-depth prediction with mandatory current-depth retest.
+    #[arg(long)]
+    hi_z: bool,
+    /// Render four camera-stabilized cascades in a 3072-square depth atlas.
+    #[arg(long)]
+    shadows: bool,
+    /// Use a GPU-integrated single-scattering sky and aerial perspective.
+    #[arg(long)]
+    physical_sky: bool,
+}
+
+impl Appearance {
+    fn options(self) -> vectis_protocol::RenderOptions {
+        vectis_protocol::RenderOptions {
+            mesh_shaders: self.mesh_shaders || self.virtual_geometry,
+            virtual_geometry: self.virtual_geometry,
+            mesh_budget: self.mesh_budget,
+            dxr: self.dxr,
+            hi_z: self.hi_z,
+            shadows: self.shadows,
+            physical_sky: self.physical_sky,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "vectis", version, about = "Vectis AI-First 3D Engine CLI")]
@@ -61,6 +150,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Invoke any vectis_* tool with exactly its MCP arguments. Use --input - for stdin.
+    Tool {
+        name: String,
+        #[arg(long, default_value = "-")]
+        input: PathBuf,
+    },
+    /// Print the shared tool schemas as JSON.
+    Tools,
+    /// Append a batch of views, release state, replay a historical snapshot, or expire it.
+    CameraCapture {
+        #[arg(long)]
+        snapshot_root: PathBuf,
+        #[arg(long, alias = "snapshot-id")]
+        snapshot: String,
+        #[arg(long,default_value="capture",value_parser=["capture","release","replay","expire"])]
+        action: String,
+        #[arg(long)]
+        views_file: Option<PathBuf>,
+        #[arg(long)]
+        replay_build_dir: Option<PathBuf>,
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// Generate or stream a reproducible glTF city.
+    #[command(subcommand)]
+    City(city::City),
     /// Enumerate DXGI adapters and discovered DXC compiler version.
     ListAdapters {
         #[arg(long)]
@@ -95,9 +210,14 @@ enum Commands {
         build_dir: PathBuf,
         #[arg(long)]
         full: bool,
+        /// Compile the world's shader entries and bind their DXIL to the revision.
+        #[arg(long)]
+        compile_shaders: bool,
     },
     /// Execute a deterministic headless session run, capture top-down MRT views, and publish an immutable snapshot.
     Run {
+        #[command(flatten)]
+        appearance: Appearance,
         #[arg(long)]
         build_dir: PathBuf,
         #[arg(long)]
@@ -111,6 +231,16 @@ enum Commands {
         /// Optional semicolon-separated chunk list (e.g. "0,0;1,0").
         #[arg(long)]
         load_chunks: Option<String>,
+        /// JSON StreamConfig. Track length, seed and mode come from this file.
+        #[arg(long, conflicts_with_all = ["load_chunks", "seed", "tick"])]
+        stream_config: Option<PathBuf>,
+        #[arg(long, requires = "stream_config")]
+        replay_log: Option<PathBuf>,
+        /// Publish after this fixed step. Must lie within the trajectory when supplied.
+        #[arg(long)]
+        capture_tick: Option<u64>,
+        #[arg(long)]
+        retention_secs: Option<u64>,
         #[arg(long, default_value_t = 256.0)]
         cam_x: f64,
         #[arg(long, default_value_t = 50.0)]
@@ -125,6 +255,12 @@ enum Commands {
         height: u32,
         #[arg(long)]
         no_capture: bool,
+        /// Comma-separated diagnostic channels, or all.
+        #[arg(long, default_value = "rgb,entity_id", value_delimiter = ',')]
+        channels: Vec<String>,
+        /// JSON array of CaptureViewRequest. Each entry owns its size and channel set.
+        #[arg(long, conflicts_with = "no_capture")]
+        views_file: Option<PathBuf>,
     },
     /// Pick pixel `(x, y)` on a published `(snapshot, view)` back to EntityId & KDL source provenance.
     Pick {
@@ -147,6 +283,9 @@ enum Commands {
         snapshot_root: PathBuf,
         #[arg(long)]
         snapshot: String,
+        /// One query object or an ordered array of query objects.
+        #[arg(long)]
+        queries_file: Option<PathBuf>,
     },
     /// Inspect entities and field provenance on a published snapshot.
     Inspect {
@@ -158,6 +297,12 @@ enum Commands {
         entity: Option<String>,
         #[arg(long)]
         globals: bool,
+        #[arg(long)]
+        chunk: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        fields: Vec<String>,
+        #[arg(long)]
+        compare_snapshot_id: Option<String>,
     },
 }
 
@@ -213,14 +358,78 @@ fn resolve_adapter_selection(
     }
 }
 
+fn read_json(path: &std::path::Path) -> Result<serde_json::Value, ProtocolError> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    if path == std::path::Path::new("-") {
+        std::io::stdin()
+            .read_to_end(&mut data)
+            .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
+    } else {
+        data = std::fs::read(path).map_err(|e| {
+            ProtocolError::new(ErrorCode::IoError, format!("{}: {e}", path.display()))
+        })?;
+    }
+    serde_json::from_slice(&data).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::InvalidArgument,
+            format!("{}: {e}", path.display()),
+        )
+    })
+}
+fn invoke_tool(name: &str, args: serde_json::Value) -> Result<(), ProtocolError> {
+    let supervisor = Supervisor::discover()?;
+    let result = vectis_supervisor::tools::call(
+        &supervisor,
+        supervisor.next_run_id("cli"),
+        name,
+        args,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
+    println!("{result}");
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), ProtocolError> {
     let enable_debug_layer = !cli.no_debug_layer;
+    vectis_protocol::validate_debug_flags(enable_debug_layer, cli.gbv)?;
     let run_opts = RunOptions {
         timeout: Duration::from_secs(cli.timeout_secs),
     };
 
-    // Pure CPU commands that do not need a worker process.
+    use serde_json::json;
     match &cli.command {
+        Some(Commands::Tool { name, input }) => {
+            let name = format!("vectis_{}", name.strip_prefix("vectis_").unwrap_or(name));
+            return invoke_tool(&name, read_json(input)?);
+        }
+        Some(Commands::Tools) => {
+            println!("{}", vectis_supervisor::tools::list_tools());
+            return Ok(());
+        }
+        Some(Commands::CameraCapture {
+            snapshot_root,
+            snapshot,
+            action,
+            views_file,
+            replay_build_dir,
+            revision,
+        }) => {
+            let mut args = json!({"snapshot_root":snapshot_root,"snapshot_id":snapshot,"action":action,
+                "adapter":resolve_adapter_selection(cli.adapter.as_deref(),cli.adapter_luid.as_deref())?,
+                "enable_debug_layer":enable_debug_layer,"enable_gbv":cli.gbv,"timeout_secs":cli.timeout_secs});
+            if let Some(path) = views_file {
+                args["views"] = read_json(path)?;
+            }
+            if let Some(path) = replay_build_dir {
+                args["replay_build_dir"] = json!(path);
+            }
+            if let Some(rev) = revision {
+                args["world_revision"] = json!(rev);
+            }
+            return invoke_tool("vectis_camera_capture", args);
+        }
+        Some(Commands::City(cmd)) => return city::execute(cmd, &cli),
         Some(Commands::Validate { world }) => {
             let report = validate_world(world);
             if cli.json {
@@ -267,12 +476,13 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             world,
             build_dir,
             full,
+            compile_shaders,
         }) => {
             let report = build_world(&WorldBuildRequest {
                 world_file: world.clone(),
                 build_dir: build_dir.clone(),
                 full_rebake: *full,
-                compile_shaders: false,
+                compile_shaders: *compile_shaders,
             })?;
             if cli.json {
                 println!(
@@ -291,6 +501,10 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                 );
                 println!("Rust     : rebuilt={}", report.rust_rebuilt);
                 println!(
+                    "Shaders  : recompiled={} compiled={} reused={}",
+                    report.shaders_recompiled, report.shaders_compiled, report.shaders_reused
+                );
+                println!(
                     "Entities : {} across {} chunk(s)",
                     report.total_entities, report.total_chunks
                 );
@@ -298,6 +512,18 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                 println!(
                     "Meshes   : reused={} written={}",
                     report.shared_meshes_reused, report.shared_meshes_written
+                );
+                println!(
+                    "Geometry : reused={} written={}",
+                    report.geometries_reused, report.geometries_written
+                );
+                println!(
+                    "Materials: reused={} written={}",
+                    report.materials_reused, report.materials_written
+                );
+                println!(
+                    "Textures : reused={} written={}",
+                    report.textures_reused, report.textures_written
                 );
                 println!("Bake ms  : {} ms", report.bake_ms);
             }
@@ -359,7 +585,19 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
         Some(Commands::SpatialQuery {
             snapshot_root,
             snapshot,
+            queries_file,
         }) => {
+            if let Some(path) = queries_file {
+                let mut args = json!({"snapshot_root":snapshot_root,"snapshot_id":snapshot});
+                let queries = read_json(path)?;
+                let key = if queries.is_array() {
+                    "queries"
+                } else {
+                    "query"
+                };
+                args[key] = queries;
+                return invoke_tool("vectis_spatial_query", args);
+            }
             let res = query_snapshot_spatial(&SpatialQueryRequest {
                 snapshot_root: snapshot_root.clone(),
                 snapshot_id: snapshot.clone(),
@@ -395,19 +633,31 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             snapshot,
             entity,
             globals,
+            fields,
+            chunk,
+            compare_snapshot_id,
         }) => {
-            let res = inspect_snapshot(&InspectRequest {
-                snapshot_root: snapshot_root.clone(),
-                snapshot_id: snapshot.clone(),
-                entity_id: entity.clone(),
-                chunk: None,
-                include_world_globals: *globals,
-            })?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
-            );
-            return Ok(());
+            let mut args = json!({"snapshot_root":snapshot_root,"snapshot_id":snapshot,"include_world_globals":globals});
+            if let Some(id) = entity {
+                args["entity_id"] = json!(id);
+            }
+            if let Some(id) = compare_snapshot_id {
+                args["compare_snapshot_id"] = json!(id);
+            }
+            if !fields.is_empty() {
+                args["fields"] = json!(fields);
+            }
+            if let Some(value) = chunk {
+                let list = parse_chunk_list(value)?;
+                if list.len() != 1 {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidArgument,
+                        "specify one x,z chunk",
+                    ));
+                }
+                args["chunk"] = json!(list[0]);
+            }
+            return invoke_tool("vectis_ecs_inspect", args);
         }
         _ => {}
     }
@@ -522,19 +772,22 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             Ok(())
         }
         Some(Commands::Run {
+            appearance,
             build_dir,
             snapshot_root,
             revision,
             seed,
             tick,
             load_chunks,
+            stream_config,
+            replay_log,capture_tick,retention_secs,
             cam_x,
             cam_y,
             cam_z,
             ortho_size,
             width,
             height,
-            no_capture,
+            no_capture,channels,views_file,
         }) => {
             let adapter =
                 resolve_adapter_selection(cli.adapter.as_deref(), cli.adapter_luid.as_deref())?;
@@ -542,7 +795,10 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                 Some(s) => Some(parse_chunk_list(&s)?),
                 None => None,
             };
-            let views = if no_capture {
+            let views = if let Some(path)=views_file{
+                serde_json::from_slice(&std::fs::read(&path).map_err(|e|ProtocolError::new(ErrorCode::IoError,e.to_string()))?)
+                    .map_err(|e|ProtocolError::new(ErrorCode::InvalidArgument,format!("views: {e}")))?
+            } else if no_capture {
                 Vec::new()
             } else {
                 vec![CaptureViewRequest {
@@ -552,13 +808,18 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                     camera: OrthoCamera::top_down(
                         cam_x, cam_y, cam_z, ortho_size, ortho_size, 1.0, 100.0,
                     ),
-                    channels: vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
+                    channels: if channels==["all"]{
+                        use DiagnosticChannel::*;
+                        vec![Rgb,EntityId,Albedo,Normal,Depth,WireframeBounds,OverdrawLod]
+                    }else{channels.iter().map(|name|serde_json::from_value(serde_json::json!(name))
+                        .map_err(|e|ProtocolError::new(ErrorCode::InvalidArgument,format!("channels: {e}"))))
+                        .collect::<Result<_,_>>()?},
                 }]
             };
             let run_id = supervisor.next_run_id("cli-run");
-            let req = WorkerRequest::SessionRun {
-                run_id,
-                request: Box::new(SessionRunRequest {
+            let mut request = Box::new(SessionRunRequest {
+                    weather: appearance.weather.settings(),
+                    rendering: appearance.options(),
                     build_dir,
                     world_revision: revision,
                     snapshot_root,
@@ -575,8 +836,23 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                     spatial_query: Some(SpatialQueryKind::OverlapAll { region: None }),
                     hold_before_publish_ready_file: None,
                     hold_before_publish_ms: 0,
-                }),
-            };
+                });
+            let stream = if let Some(path) = stream_config {
+                let config: vectis_protocol::StreamConfig = serde_json::from_slice(
+                    &std::fs::read(&path).map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("{}: {e}", path.display())))?
+                ).map_err(|e| ProtocolError::new(ErrorCode::InvalidArgument, format!("{}: {e}", path.display())))?;
+                request.target_tick = config.track.len() as u64;
+                request.seed = config.seed;
+                request.mode = config.mode;
+                Some(config)
+            } else { None };
+            if let Some(t)=capture_tick{
+                if t>request.target_tick || (t==0 && stream.is_some()){
+                    return Err(ProtocolError::new(ErrorCode::InvalidArgument,"capture_tick outside simulation range"));
+                }
+                request.target_tick=t;
+            }
+            let req=WorkerRequest::SessionJob{run_id,input:Box::new(vectis_protocol::ReplayInput{session:*request,stream,retention_secs}),replay_log};
             let payload = supervisor.execute(&req, &run_opts)?;
             let WorkerPayload::SessionRun { report } = payload else {
                 return Err(ProtocolError::new(
@@ -611,7 +887,7 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                         sq.hits.len()
                     );
                 }
-                println!("Timings  : {:?}", s.timings_ms);
+                println!("Timings  : {:?}", *s.timings_ms);
             }
             Ok(())
         }
@@ -727,7 +1003,7 @@ fn cmd_list_adapters(
         );
         if let Some(ref caps) = a.capabilities {
             println!(
-                "         Caps: created={} SM={} (6.6={}) Tier={} (T3={}) BindlessRS={} ComputeProbe={}{}",
+                "         Caps: created={} SM={} (6.6={}) Tier={} (T3={}) BindlessRS={} ComputeProbe={} MeshShader={} DXR1.1={}{}",
                 caps.device_created,
                 caps.highest_shader_model,
                 caps.supports_sm_6_6,
@@ -735,6 +1011,8 @@ fn cmd_list_adapters(
                 caps.supports_binding_tier_3,
                 caps.supports_bindless_root_signature,
                 caps.supports_bindless_compute_probe,
+                caps.supports_mesh_shaders,
+                caps.supports_dxr_1_1,
                 caps.probe_error
                     .as_deref()
                     .map(|e| format!(" | err={e}"))

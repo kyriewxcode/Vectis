@@ -1,0 +1,269 @@
+use super::{resolve_adapter_selection, Cli};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use vectis_math::{Camera, DVec3, OrthoCamera};
+use vectis_protocol::{DiagnosticChannel as Ch, SnapshotEntityRecord, WorldBuildRequest};
+use vectis_render::scene::{Library, Sources};
+use vectis_rhi_dx12::city::{FrameResult, Renderer, View, ALL};
+use vectis_world::{load_baked_chunk, load_world_manifest, WorldManifest};
+
+pub fn fresh(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    ensure!(
+        fs::read_dir(path)?.next().is_none(),
+        "output directory must be empty: {}",
+        path.display()
+    );
+    Ok(())
+}
+pub fn bake(world: &Path, dir: &Path) -> Result<WorldManifest> {
+    let build = vectis_baker::build_world(&WorldBuildRequest {
+        world_file: world.to_owned(),
+        build_dir: dir.to_owned(),
+        full_rebake: false,
+        compile_shaders: false,
+    })?;
+    Ok(load_world_manifest(dir, Some(&build.world_revision))?)
+}
+pub fn renderer(cli: &Cli, world: &WorldManifest, dir: &Path, budget: u64) -> Result<Renderer> {
+    let adapter = resolve_adapter_selection(cli.adapter.as_deref(), cli.adapter_luid.as_deref())?;
+    Renderer::new(
+        Library::open(dir, world)?,
+        &adapter,
+        !cli.no_debug_layer,
+        cli.gbv,
+        budget,
+    )
+}
+pub fn records(dir: &Path, world: &WorldManifest) -> Result<Vec<SnapshotEntityRecord>> {
+    let mut entities = Vec::new();
+    for &c in &world.chunks {
+        let chunk = load_baked_chunk(dir, world, c)?.context("missing baked chunk")?;
+        entities.extend(chunk.instances.iter().map(|i| i.to_snapshot_record()));
+    }
+    entities.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+    ensure!(
+        entities.len() == world.entity_chunk_index.len(),
+        "instance count mismatch"
+    );
+    Ok(entities)
+}
+fn setup(cli: &Cli, world: &Path, out: &Path) -> Result<(Renderer, WorldManifest)> {
+    fresh(out)?;
+    let dir = out.join("build");
+    let manifest = bake(world, &dir)?;
+    let mut engine = renderer(cli, &manifest, &dir, 512 << 20)?;
+    engine.update(
+        &records(&dir, &manifest)?,
+        &manifest.chunks,
+        &Sources::default(),
+    )?;
+    Ok((engine, manifest))
+}
+fn save(out: &Path, report: &Value, cli: &Cli) -> Result<()> {
+    fs::write(out.join("report.json"), serde_json::to_vec_pretty(report)?)?;
+    if cli.json {
+        println!("{report}")
+    } else {
+        println!(
+            "{}  {}",
+            report["adapter"]["name"],
+            out.join("report.json").display()
+        )
+    }
+    Ok(())
+}
+
+fn check_pick(frame: &FrameResult, v: &View, entity: &str) -> Result<Value> {
+    let ids = frame.ids()?;
+    let (&short, _) = frame
+        .mapping
+        .iter()
+        .find(|(_, id)| id.as_str() == entity)
+        .context("pick target missing from mapping")?;
+    let i = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, sid)| **sid == short)
+        .min_by_key(|(i, _)| {
+            (i % v.width as usize).abs_diff(v.width as usize / 2)
+                + (i / v.width as usize).abs_diff(v.height as usize / 2)
+        })
+        .map(|(i, _)| i as u32)
+        .context("pick target not present in ID buffer")?;
+    ensure!(
+        frame.gpu.iter().any(|(id, _)| id == entity),
+        "pick was culled"
+    );
+    Ok(json!({"x":i%v.width,"y":i/v.width,"entity_id":entity}))
+}
+
+pub fn verify(cli: &Cli, world: &Path, out: &Path) -> Result<()> {
+    ensure!(!cli.no_debug_layer, "verify-gpu requires the Debug Layer");
+    let (mut r, manifest) = setup(cli, world, out)?;
+    let ortho = View::new(
+        511,
+        319,
+        OrthoCamera::top_down(256., 100., 128., 48., 30., 0.1, 500.),
+    )
+    .all();
+    let angled = View::new(
+        513,
+        321,
+        Camera::look_at(
+            DVec3::new(236., 17., 104.),
+            DVec3::new(252., 5., 128.),
+            48.,
+            513. / 321.,
+        ),
+    )
+    .all();
+    let mut views = Vec::new();
+    let mut first = None;
+    for (id, v) in [("overview", &ortho), ("street", &angled)] {
+        let frame = r.capture(v)?;
+        frame.verify()?;
+        let pick = check_pick(&frame, v, "city_A")?;
+        let mut files = frame.export(v, &out.join(id))?;
+        for path in files.values_mut() {
+            *path = Path::new(id).join(&*path)
+        }
+        ensure!(files.len() == 7, "incomplete diagnostic channels");
+        let rgb = &frame.data[&Ch::Rgb];
+        ensure!(first.as_ref() != Some(rgb), "two identical RGB outputs");
+        first = Some(rgb.clone());
+        let reference = r.capture(&View {
+            reference: true,
+            ..v.clone()
+        })?;
+        ensure!(
+            reference.data[&Ch::EntityId] == frame.data[&Ch::EntityId]
+                && reference.data[&Ch::Rgb] == *rgb,
+            "CPU reference draw differs from indirect rendering"
+        );
+        views.push(
+            json!({"view_id":id,"width":v.width,"height":v.height,"camera":v.camera,
+            "cpu":frame.cpu,"gpu":frame.gpu,"channels":files,"short_id_to_entity":frame.mapping,
+            "pick":pick,"draws":frame.telemetry}),
+        );
+    }
+    let fence = r.verify_retirement(&angled)?;
+    let messages = r.messages();
+    let report = json!({"adapter":r.adapter(),"debug_messages":messages,"snapshot_id":format!("gpu-{}-{}",manifest.world_revision,std::process::id()),
+        "revision":manifest.world_revision,"dred":r.dred(),"views":views,"fence":fence,"memory":r.memory()});
+    save(out, &report, cli)?;
+    ensure!(messages.is_empty(), "DX12 diagnostics: {messages:?}");
+    Ok(())
+}
+
+pub(super) use super::Appearance;
+impl Appearance {
+    pub fn apply(&self, view: &mut View) {
+        view.apply_options(self.options());
+        view.weather = self.weather.settings();
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Capture {
+    #[command(flatten)]
+    appearance: Appearance,
+    /// Sample the same weather clock as the viewport and session at this tick.
+    #[arg(long, default_value_t = 0)]
+    weather_tick: u64,
+    /// Override the world sun azimuth and elevation (degrees) for one diagnostic view.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    sun: Option<Vec<f64>>,
+    #[arg(long)]
+    world: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 1920)]
+    width: u32,
+    #[arg(long, default_value_t = 1080)]
+    height: u32,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1395,74,880",
+        allow_hyphen_values = true
+    )]
+    eye: Vec<f64>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1220,19,1050",
+        allow_hyphen_values = true
+    )]
+    target: Vec<f64>,
+    #[arg(long, default_value_t = 34.)]
+    fov: f32,
+    #[arg(long, default_value_t = 1.)]
+    exposure: f32,
+    #[arg(long, default_value_t = 55.)]
+    lod_pixels: f32,
+    #[arg(long, default_value = "rgb", value_delimiter = ',')]
+    channels: Vec<String>,
+    #[arg(long)]
+    lod_colors: bool,
+    #[arg(long)]
+    reference: bool,
+    #[arg(long)]
+    no_environment: bool,
+}
+pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
+    let xyz = |v: &[f64]| -> Result<_> {
+        ensure!(v.len() == 3, "expected three coordinates");
+        Ok(DVec3::new(v[0], v[1], v[2]))
+    };
+    let camera = Camera::look_at(
+        xyz(&c.eye)?,
+        xyz(&c.target)?,
+        c.fov,
+        c.width as f32 / c.height as f32,
+    );
+    let mut view = View::new(c.width, c.height, camera);
+    view.channels = if c.channels == ["all"] {
+        ALL.into()
+    } else {
+        c.channels
+            .iter()
+            .map(|s| serde_json::from_value(json!(s)))
+            .collect::<Result<_, _>>()?
+    };
+    c.appearance.apply(&mut view);
+    view.weather = view.weather.at_tick(c.weather_tick);
+    if let Some(s) = &c.sun {
+        ensure!(
+            s.len() == 2 && s[0].is_finite() && (-90.0..=90.0).contains(&s[1]),
+            "expected finite azimuth,elevation"
+        );
+        view.sun = Some([s[0], s[1]]);
+    }
+    view.exposure = c.exposure;
+    view.lod_pixels = c.lod_pixels;
+    view.lod_colors = c.lod_colors;
+    view.reference = c.reference;
+    view.environment = !c.no_environment;
+    let (mut r, manifest) = setup(cli, &c.world, &c.out)?;
+    if view.hi_z && !view.reference {
+        r.capture(&view)?.verify()?;
+    }
+    let frame = r.capture(&view)?;
+    frame.verify()?;
+    let files: BTreeMap<_, _> = frame.export(&view, &c.out)?;
+    let messages = r.messages();
+    save(
+        &c.out,
+        &json!({"adapter":r.adapter(),"revision":manifest.world_revision,"channels":files,"camera":camera,
+        "sun":view.sun.unwrap_or(manifest.sun_angle_deg),"appearance":c.appearance,"path":r.render_path(&view),
+        "weather":view.weather,"weather_tick":c.weather_tick,
+        "exposure":view.exposure,"environment":view.environment,"draws":frame.telemetry,"debug_messages":messages,"memory":r.memory()}),
+        cli,
+    )?;
+    ensure!(messages.is_empty(), "DX12 diagnostics: {messages:?}");
+    Ok(())
+}

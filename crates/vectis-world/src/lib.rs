@@ -1,18 +1,50 @@
 //! Layered KDL world parsing, validation, field provenance indexing,
 //! `.vchunk` static instance tables, and deterministic logic hashing.
 
+pub mod assets;
 pub mod format;
+pub mod gltf_import;
 pub mod kdl_parse;
+pub mod residency;
+pub mod stream_index;
 
+pub use assets::{
+    asset_catalog_path, classify_world_asset, compute_bake_format_versions_hash,
+    compute_geometry_hash, compute_import_config_hash, compute_material_hash, compute_texture_hash,
+    home_chunk_for_aabb, load_and_validate_geometry_asset, load_and_validate_material_asset,
+    load_and_validate_texture_asset, load_asset_catalog, shared_geometry_path,
+    shared_material_path, shared_texture_meta_path, shared_texture_pixels_path,
+    transform_local_bounds_to_world, ArtifactRefEntry, AssetBindingRecord, AssetCatalogManifest,
+    GeometryAsset, GeometrySubmesh, LoadedCatalogAsset, LoadedGeometryAsset, LoadedTextureAsset,
+    MaterialAsset, MaterialTextureBinding, SharedAssetCache, SharedAssetCacheStats,
+    TextureArtifactRefEntry, TextureAsset, WorldAssetKind, ASSET_CATALOG_FORMAT_VERSION,
+    GEOMETRY_ARTIFACT_VERSION, MATERIAL_ARTIFACT_VERSION, TEXTURE_ARTIFACT_VERSION,
+    UNIT_BOX_LOCAL_BOUNDS,
+};
 pub use format::{
     chunk_key, compute_logic_hash, load_baked_chunk, load_provenance_index, load_world_manifest,
     BakedChunk, ChunkStaticInstance, CrossChunkRef, DependencyEntry, DeterministicRng,
     LatestRevisionPointer, ProvenanceIndex, SharedMeshAsset, WorldManifest, CHUNK_FORMAT_VERSION,
 };
+pub use gltf_import::{
+    decode_png_bytes_rgba8, decode_png_rgba8, import_gltf_static, import_gltf_static_with_settings,
+    AlphaMode, ColorSpace, DecodedPng, GltfImportSettings, GltfVertex, ImportedGltfAsset,
+    ImportedGltfDependency, ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture,
+    ImportedMaterialTextureRef, ImportedPrimitive, TextureMagFilter, TextureMinFilter,
+    TexturePixelFormat, TextureSamplerDesc, TextureWrap, GLTF_IMPORTER_VERSION,
+    GLTF_VERTEX_STRIDE_BYTES,
+};
 pub use kdl_parse::{
-    load_and_merge_world, sha256_hex, validate_world, validation_report_to_error, LineIndex,
-    MergedEntity, MergedWorld, MergedWorldGlobals, SourceFileDigest, WORLD_GLOBAL_KEY,
+    load_and_merge_world, load_and_merge_world_with_assets, sha256_hex, validate_world,
+    validate_world_with_settings, validation_report_to_error, LineIndex, MergedEntity, MergedWorld,
+    MergedWorldGlobals, ResolvedWorldAsset, SourceFileDigest, WORLD_GLOBAL_KEY,
     WORLD_SCHEMA_VERSION,
+};
+pub use residency::{
+    compute_shared_mesh_bytes, compute_shared_mesh_hash, load_and_validate_shared_mesh,
+    shared_mesh_path, validate_baked_chunk_header, ChunkAcquireReport, ChunkReleaseReport,
+    ChunkResidencyKey, MeshByteUsage, MeshResidencyStats, ResidentMeshInfo, SharedMeshResidency,
+    SHARED_MESH_HASH_DOMAIN, SHARED_MESH_INDEX_STRIDE_BYTES, SHARED_MESH_VERTEX_STRIDE_BYTES,
 };
 
 #[cfg(test)]

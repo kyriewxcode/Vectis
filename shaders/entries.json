@@ -1,0 +1,7 @@
+{
+    "m0_triangle_vs": { "source": "m0/triangle.hlsl", "entry": "vs_main", "target": "vs_6_6" },
+    "m0_triangle_ps": { "source": "m0/triangle.hlsl", "entry": "ps_main", "target": "ps_6_6" },
+    "m0_probe_cs": { "source": "m0/compute_probe.hlsl", "entry": "cs_main", "target": "cs_6_6" },
+    "m1_box_vs": { "source": "m1/box_mrt.hlsl", "entry": "vs_main", "target": "vs_6_6" },
+    "m1_box_ps": { "source": "m1/box_mrt.hlsl", "entry": "ps_main", "target": "ps_6_6" }
+}

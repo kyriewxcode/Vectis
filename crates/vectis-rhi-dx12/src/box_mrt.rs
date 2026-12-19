@@ -190,7 +190,7 @@ fn resolve_m1_shader_dir(override_dir: Option<&Path>) -> Result<PathBuf, Protoco
     ))
 }
 
-fn heap_props(heap_type: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
+pub(crate) fn heap_props(heap_type: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
         Type: heap_type,
         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -200,7 +200,7 @@ fn heap_props(heap_type: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -218,7 +218,7 @@ fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
-fn record_transition(
+pub(crate) fn record_transition(
     cmd_list: &ID3D12GraphicsCommandList,
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -244,7 +244,7 @@ fn record_transition(
     }
 }
 
-fn create_upload_buffer(
+pub(crate) fn create_upload_buffer(
     device: &ID3D12Device,
     bytes: &[u8],
     name: &str,
@@ -281,7 +281,7 @@ fn create_upload_buffer(
     Ok(res)
 }
 
-fn sun_direction_from_angles(azimuth_deg: f64, elevation_deg: f64) -> [f32; 3] {
+pub(crate) fn sun_direction_from_angles(azimuth_deg: f64, elevation_deg: f64) -> [f32; 3] {
     let az = azimuth_deg.to_radians();
     let el = elevation_deg.to_radians();
     let x = (el.cos() * az.cos()) as f32;
@@ -372,8 +372,25 @@ pub fn render_m1_mrt_views(
     scene: &MrtRenderScene<'_>,
     views: &[MrtViewSpec],
 ) -> Result<MrtBatchOutput, ProtocolError> {
+    vectis_protocol::validate_debug_flags(scene.enable_debug_layer, scene.enable_gbv)?;
     let dxc = discover_dxc()?;
     let shader_dir = resolve_m1_shader_dir(scene.shader_dir)?;
+    let hlsl = shader_dir.join("box_mrt.hlsl");
+    let vs = compile_hlsl(&dxc, &hlsl, "vs_main", "vs_6_6", Some(&shader_dir))?;
+    let ps = compile_hlsl(&dxc, &hlsl, "ps_main", "ps_6_6", Some(&shader_dir))?;
+    render_m1_mrt_views_with_dxil(scene, views, dxc, &vs, &ps)
+}
+
+/// Render with the immutable shader pair recorded at bake time. No source files
+/// or local DXC installation are needed when using a compiled world revision.
+pub fn render_m1_mrt_views_with_dxil(
+    scene: &MrtRenderScene<'_>,
+    views: &[MrtViewSpec],
+    dxc: DxcToolInfo,
+    vs_dxil: &[u8],
+    ps_dxil: &[u8],
+) -> Result<MrtBatchOutput, ProtocolError> {
+    vectis_protocol::validate_debug_flags(scene.enable_debug_layer, scene.enable_gbv)?;
     let (adapter, mut adapter_info) = select_adapter(scene.adapter, scene.enable_debug_layer)?;
 
     let caps = probe_adapter_capabilities(&adapter, &adapter_info, None, scene.enable_debug_layer);
@@ -394,10 +411,6 @@ pub fn render_m1_mrt_views(
         scene.enable_debug_layer,
         scene.enable_gbv,
     )?;
-
-    let hlsl = shader_dir.join("box_mrt.hlsl");
-    let vs_dxil = compile_hlsl(&dxc, &hlsl, "vs_main", "vs_6_6", Some(&shader_dir))?;
-    let ps_dxil = compile_hlsl(&dxc, &hlsl, "ps_main", "ps_6_6", Some(&shader_dir))?;
 
     // Root Signature: 4x 32-bit bindless descriptor indices + CBV/SRV/UAV directly indexed.
     let root_param = D3D12_ROOT_PARAMETER1 {

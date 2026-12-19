@@ -64,11 +64,27 @@ pub struct WorldBuildReport {
     pub incremental: bool,
     pub rust_rebuilt: bool,
     pub shaders_recompiled: bool,
+    #[serde(default)]
+    pub shaders_compiled: usize,
+    #[serde(default)]
+    pub shaders_reused: usize,
     pub updated_chunks: Vec<ChunkCoord>,
     pub total_chunks: usize,
     pub total_entities: usize,
     pub shared_meshes_reused: usize,
     pub shared_meshes_written: usize,
+    #[serde(default)]
+    pub geometries_reused: usize,
+    #[serde(default)]
+    pub geometries_written: usize,
+    #[serde(default)]
+    pub materials_reused: usize,
+    #[serde(default)]
+    pub materials_written: usize,
+    #[serde(default)]
+    pub textures_reused: usize,
+    #[serde(default)]
+    pub textures_written: usize,
     pub bake_ms: u64,
 }
 
@@ -104,6 +120,49 @@ pub struct CaptureViewRequest {
     pub channels: Vec<DiagnosticChannel>,
 }
 
+/// Requested quality settings. Actual hardware selection is recorded per view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenderOptions {
+    pub mesh_shaders: bool,
+    pub virtual_geometry: bool,
+    pub mesh_budget: u64,
+    pub dxr: bool,
+    pub hi_z: bool,
+    pub shadows: bool,
+    pub physical_sky: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            mesh_shaders: false,
+            virtual_geometry: false,
+            mesh_budget: 16 << 20,
+            dxr: false,
+            hi_z: false,
+            shadows: false,
+            physical_sky: false,
+        }
+    }
+}
+
+impl RenderOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(self) -> Result<(), crate::ProtocolError> {
+        if self.mesh_budget == 0 {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                "rendering.mesh_budget must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Request for `vectis_session_run` executed inside an isolated `vectis-worker`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionRunRequest {
@@ -119,6 +178,11 @@ pub struct SessionRunRequest {
     pub seed: u64,
     #[serde(default = "default_target_tick")]
     pub target_tick: u64,
+    /// Weather phase at tick zero. Historical captures sample the pinned target_tick.
+    #[serde(default, skip_serializing_if = "crate::Weather::is_default")]
+    pub weather: crate::Weather,
+    #[serde(default, skip_serializing_if = "RenderOptions::is_default")]
+    pub rendering: RenderOptions,
     /// Explicit set of chunks to load for this run (if `None`, loads all chunks in manifest).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_chunks: Option<Vec<ChunkCoord>>,
@@ -158,9 +222,48 @@ fn default_true() -> bool {
     true
 }
 
-/// Phase timing breakdown (in milliseconds) for developer/Agent feedback observability.
+/// Bounds of a crossing instance that is absent from the visible set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpatialDependency {
+    pub entity_id: String,
+    pub home_chunk: ChunkCoord,
+    pub aabb: Aabb64,
+}
+
+/// Keep the existing Rust snapshot literals and timing accessors. On the wire the
+/// optional dependency list is a sibling of timings_ms, never part of its timings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SnapshotDiagnostics {
+    pub timings_ms: PhaseTimingsMs,
+    /// Weather sampled at the published tick, flattened into the snapshot.
+    #[serde(default, skip_serializing_if = "crate::Weather::is_default")]
+    pub weather: crate::Weather,
+    #[serde(default, skip_serializing_if = "RenderOptions::is_default")]
+    pub rendering: RenderOptions,
+    /// None identifies a legacy snapshot without a frozen dependency index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_dependencies: Option<Vec<SpatialDependency>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<crate::FrozenInfo>,
+}
+
+pub type SessionTimingsMs = SnapshotDiagnostics;
+
+impl std::ops::Deref for SnapshotDiagnostics {
+    type Target = PhaseTimingsMs;
+    fn deref(&self) -> &Self::Target {
+        &self.timings_ms
+    }
+}
+
+impl std::ops::DerefMut for SnapshotDiagnostics {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.timings_ms
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct SessionTimingsMs {
+pub struct PhaseTimingsMs {
     pub load_world_ms: u64,
     pub simulate_ms: u64,
     pub render_readback_ms: u64,
@@ -181,6 +284,9 @@ pub struct ViewManifest {
     pub channels: BTreeMap<DiagnosticChannel, PathBuf>,
     /// Dense short ID (`"1"..="N"`) -> persistent `EntityId`. `0` always denotes background.
     pub short_id_to_entity: BTreeMap<String, String>,
+    /// Renderer-selected feature flags and any hardware fallback reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_path: Option<serde_json::Value>,
 }
 
 impl ViewManifest {
@@ -227,7 +333,8 @@ pub struct SnapshotManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dxc: Option<DxcToolInfo>,
     pub debug_layer_messages: Vec<String>,
-    pub timings_ms: SessionTimingsMs,
+    #[serde(flatten)]
+    pub timings_ms: SnapshotDiagnostics,
 }
 
 /// Result returned by `vectis_session_run`.

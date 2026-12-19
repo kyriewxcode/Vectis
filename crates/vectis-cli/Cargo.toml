@@ -15,7 +15,22 @@ path = "src/main.rs"
 clap.workspace = true
 serde_json.workspace = true
 vectis-baker.workspace = true
+vectis-city.workspace = true
+vectis-streaming.workspace = true
 vectis-math.workspace = true
 vectis-protocol.workspace = true
 vectis-supervisor.workspace = true
 vectis-world.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+png.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+vectis-rhi-dx12.workspace = true
+vectis-render.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+egui = { version = "0.38", features = ["default_fonts"] }
+windows.workspace = true

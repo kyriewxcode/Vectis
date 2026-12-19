@@ -72,6 +72,7 @@ impl Dx12Context {
         enable_debug_layer: bool,
         enable_gbv: bool,
     ) -> Result<Self, ProtocolError> {
+        vectis_protocol::validate_debug_flags(enable_debug_layer, enable_gbv)?;
         configure_debug_and_dred(enable_debug_layer, enable_gbv);
 
         let mut device_opt: Option<ID3D12Device> = None;
@@ -210,6 +211,30 @@ impl Dx12Context {
     }
 
     /// Drain all Error, Corruption, and Warning messages from the DX12 Debug Layer InfoQueue.
+    pub fn debug_active(&self) -> bool {
+        self.info_queue.is_some()
+    }
+
+    pub fn wait_until(&self, target: u64, timeout_ms: u32) -> Result<(), ProtocolError> {
+        unsafe {
+            if self.fence.GetCompletedValue() < target {
+                self.fence
+                    .SetEventOnCompletion(target, self.fence_event)
+                    .map_err(|e| self.classify_dx12_error("Fence::SetEventOnCompletion", e))?;
+                let status = WaitForSingleObject(self.fence_event, timeout_ms);
+                if status != WAIT_OBJECT_0 || self.fence.GetCompletedValue() < target {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Dx12Error,
+                        format!("timeout waiting for fence {target}, status {status:?}"),
+                    ));
+                }
+            }
+            self.device
+                .GetDeviceRemovedReason()
+                .map_err(|e| self.classify_dx12_error("frame submission", e))
+        }
+    }
+
     pub fn drain_debug_messages(&self) -> Vec<String> {
         let Some(ref iq) = self.info_queue else {
             return Vec::new();

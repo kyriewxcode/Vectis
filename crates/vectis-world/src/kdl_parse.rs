@@ -12,25 +12,44 @@ use vectis_protocol::{
     ErrorCode, ProtocolError, SourceLocation, WorldValidateReport, WorldValidationIssue,
 };
 
+use crate::assets::{
+    classify_world_asset, home_chunk_for_aabb, transform_local_bounds_to_world, WorldAssetKind,
+    UNIT_BOX_LOCAL_BOUNDS,
+};
+use crate::gltf_import::{import_gltf_static_with_settings, GltfImportSettings, ImportedGltfAsset};
+
 pub const WORLD_SCHEMA_VERSION: u32 = 1;
 pub const WORLD_GLOBAL_KEY: &str = "__world__";
 
 /// Line start byte-offset table for fast `(byte_start, byte_end) -> (line, col)` mapping.
 pub struct LineIndex {
     line_starts: Vec<usize>,
+    /// Extra UTF-8 bytes to discount when converting bytes to scalar columns.
+    continuation_bytes: Vec<usize>,
     len: usize,
 }
 
 impl LineIndex {
     pub fn new(text: &str) -> Self {
         let mut line_starts = vec![0usize];
-        for (idx, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(idx + 1);
+        let mut continuation_bytes = Vec::new();
+        for (idx, ch) in text.char_indices() {
+            let next = idx + ch.len_utf8();
+            if !ch.is_ascii() {
+                continuation_bytes.extend(idx + 1..next);
+            }
+            // KDL v2 treats a CRLF pair as a single newline.
+            match ch {
+                '\r' if text.as_bytes().get(next) == Some(&b'\n') => {}
+                '\r' | '\n' | '\u{85}' | '\u{b}' | '\u{c}' | '\u{2028}' | '\u{2029}' => {
+                    line_starts.push(next);
+                }
+                _ => {}
             }
         }
         Self {
             line_starts,
+            continuation_bytes,
             len: text.len(),
         }
     }
@@ -41,7 +60,10 @@ impl LineIndex {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
-        let col = clamped - self.line_starts[line_idx];
+        let start = self.line_starts[line_idx];
+        let extra = self.continuation_bytes.partition_point(|&i| i <= clamped)
+            - self.continuation_bytes.partition_point(|&i| i < start);
+        let col = clamped - start - extra;
         (line_idx + 1, col + 1)
     }
 
@@ -304,18 +326,24 @@ fn parse_kdl_file(
     match KdlDocument::parse(&text) {
         Ok(doc) => Some((doc, line_index, hash)),
         Err(e) => {
-            issues.push(WorldValidationIssue {
-                code: "KDL_SYNTAX_ERROR".to_string(),
-                message: format!("failed to parse KDL file {}: {e}", file.display()),
-                location: Some(line_index.make_location(
-                    file,
-                    layer_name,
-                    "<syntax>",
-                    0,
-                    text.len().min(1),
-                    &hash,
-                )),
-            });
+            if e.diagnostics.is_empty() {
+                issues.push(WorldValidationIssue {
+                    code: "KDL_SYNTAX_ERROR".to_string(),
+                    message: format!("failed to parse KDL file {}: {e}", file.display()),
+                    location: None,
+                });
+            }
+            for diagnostic in e.diagnostics {
+                let start = diagnostic.span.offset();
+                let end = start + diagnostic.span.len();
+                issues.push(WorldValidationIssue {
+                    code: "KDL_SYNTAX_ERROR".to_string(),
+                    message: format!("failed to parse KDL file {}: {diagnostic}", file.display()),
+                    location: Some(
+                        line_index.make_location(file, layer_name, "<syntax>", start, end, &hash),
+                    ),
+                });
+            }
             None
         }
     }
@@ -784,10 +812,45 @@ fn parse_entity_body(
     partial
 }
 
-/// Validate and merge a `.vworld` file and all referenced `.vlayer` files.
-/// Returns `Ok(MergedWorld)` when zero issues exist, or `Err(WorldValidateReport)` with exact
-/// file/line/column diagnostics.
+/// Resolved effective asset referenced by one or more entities in a validated world.
+#[derive(Debug, Clone)]
+pub enum ResolvedWorldAsset {
+    BuiltinBox,
+    LegacyProxyBox,
+    Gltf(Box<ImportedGltfAsset>),
+}
+
+impl ResolvedWorldAsset {
+    pub fn local_bounds(&self) -> Aabb64 {
+        match self {
+            Self::BuiltinBox | Self::LegacyProxyBox => UNIT_BOX_LOCAL_BOUNDS,
+            Self::Gltf(imported) => imported.local_bounds,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::BuiltinBox => "builtin_box",
+            Self::LegacyProxyBox => "legacy_proxy_box",
+            Self::Gltf(_) => "gltf",
+        }
+    }
+}
+
+/// Validate and merge a `.vworld` file and all referenced `.vlayer` files, validating all
+/// effective entity assets (including local `.gltf`, external `.bin`, materials, and `.png`)
+/// and computing world AABBs and chunk membership from effective asset geometry.
 pub fn load_and_merge_world(world_file: &Path) -> Result<MergedWorld, WorldValidateReport> {
+    load_and_merge_world_with_assets(world_file, &GltfImportSettings::default())
+        .map(|(merged, _)| merged)
+}
+
+/// Validate and merge a `.vworld` project with explicit [`GltfImportSettings`], returning both
+/// the merged world and all resolved effective assets.
+pub fn load_and_merge_world_with_assets(
+    world_file: &Path,
+    import_settings: &GltfImportSettings,
+) -> Result<(MergedWorld, BTreeMap<String, ResolvedWorldAsset>), WorldValidateReport> {
     let mut issues = Vec::new();
     let world_dir = world_file.parent().unwrap_or_else(|| Path::new("."));
 
@@ -1472,6 +1535,91 @@ pub fn load_and_merge_world(world_file: &Path) -> Result<MergedWorld, WorldValid
         }
     }
 
+    // Resolve and validate all effective assets referenced by surviving entities,
+    // then compute world AABB, primary chunk, and intersected chunks from effective geometry.
+    let mut asset_users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (eid, entity) in &entities {
+        asset_users
+            .entry(entity.asset.clone())
+            .or_default()
+            .push(eid.clone());
+    }
+
+    let mut resolved_assets: BTreeMap<String, ResolvedWorldAsset> = BTreeMap::new();
+    for (asset_id, users) in &asset_users {
+        match classify_world_asset(world_dir, asset_id) {
+            Ok(WorldAssetKind::BuiltinBox) => {
+                resolved_assets.insert(asset_id.clone(), ResolvedWorldAsset::BuiltinBox);
+            }
+            Ok(WorldAssetKind::LegacyProxyBox) => {
+                resolved_assets.insert(asset_id.clone(), ResolvedWorldAsset::LegacyProxyBox);
+            }
+            Ok(WorldAssetKind::Gltf(gltf_path)) => {
+                if !gltf_path.is_file() {
+                    for eid in users {
+                        issues.push(WorldValidationIssue {
+                            code: "ASSET_NOT_FOUND".to_string(),
+                            message: format!(
+                                "entity '{eid}' references missing glTF asset '{asset_id}' (resolved: {})",
+                                gltf_path.display()
+                            ),
+                            location: provenance
+                                .get(&(eid.clone(), "asset".to_string()))
+                                .cloned(),
+                        });
+                    }
+                    continue;
+                }
+                match import_gltf_static_with_settings(&gltf_path, import_settings) {
+                    Ok(imported) => {
+                        resolved_assets.insert(
+                            asset_id.clone(),
+                            ResolvedWorldAsset::Gltf(Box::new(imported)),
+                        );
+                    }
+                    Err(err) => {
+                        let code = if err.code == ErrorCode::IoError {
+                            "ASSET_DEPENDENCY_ERROR"
+                        } else {
+                            "GLTF_IMPORT_ERROR"
+                        };
+                        for eid in users {
+                            issues.push(WorldValidationIssue {
+                                code: code.to_string(),
+                                message: format!(
+                                    "entity '{eid}' asset '{asset_id}' failed to import: {}",
+                                    err.message
+                                ),
+                                location: provenance
+                                    .get(&(eid.clone(), "asset".to_string()))
+                                    .cloned(),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                for eid in users {
+                    issues.push(WorldValidationIssue {
+                        code: "UNKNOWN_ASSET".to_string(),
+                        message: format!("entity '{eid}': {reason}"),
+                        location: provenance.get(&(eid.clone(), "asset".to_string())).cloned(),
+                    });
+                }
+            }
+        }
+    }
+
+    for entity in entities.values_mut() {
+        if let Some(resolved) = resolved_assets.get(&entity.asset) {
+            let local_bounds = resolved.local_bounds();
+            entity.aabb =
+                transform_local_bounds_to_world(local_bounds, entity.position, entity.half_extents);
+            entity.home_chunk = home_chunk_for_aabb(&entity.aabb, chunk_size);
+            entity.intersected_chunks = entity.aabb.intersected_chunks(chunk_size);
+        }
+    }
+
     let merged = MergedWorld {
         world_file: world_file.to_path_buf(),
         globals: MergedWorldGlobals {
@@ -1487,7 +1635,7 @@ pub fn load_and_merge_world(world_file: &Path) -> Result<MergedWorld, WorldValid
     };
 
     if issues.is_empty() {
-        Ok(merged)
+        Ok((merged, resolved_assets))
     } else {
         Err(WorldValidateReport {
             valid: false,
@@ -1501,10 +1649,18 @@ pub fn load_and_merge_world(world_file: &Path) -> Result<MergedWorld, WorldValid
     }
 }
 
-/// Validate a `.vworld` + layers and return a structured `WorldValidateReport`.
+/// Validate a `.vworld` + layers and referenced glTF assets and return a structured `WorldValidateReport`.
 pub fn validate_world(world_file: &Path) -> WorldValidateReport {
-    match load_and_merge_world(world_file) {
-        Ok(merged) => WorldValidateReport {
+    validate_world_with_settings(world_file, &GltfImportSettings::default())
+}
+
+/// Validate a `.vworld` + layers and referenced glTF assets with explicit [`GltfImportSettings`].
+pub fn validate_world_with_settings(
+    world_file: &Path,
+    import_settings: &GltfImportSettings,
+) -> WorldValidateReport {
+    match load_and_merge_world_with_assets(world_file, import_settings) {
+        Ok((merged, _)) => WorldValidateReport {
             valid: true,
             world_file: world_file.to_path_buf(),
             schema_version: merged.globals.schema_version,
@@ -1549,4 +1705,36 @@ pub fn validation_report_to_error(report: &WorldValidateReport) -> ProtocolError
         ),
     )
     .with_details(summary)
+}
+
+#[cfg(test)]
+#[test]
+fn m5_diagnostics_kdl_span() {
+    let path = std::env::temp_dir().join(format!("vectis-kdl-span-{}.vworld", std::process::id()));
+    let input = "schema_version 1\r\n// 场景\r\nchunk_size 256.0\r\n/* 城🏙 */ }\r\n";
+    fs::write(&path, input).unwrap();
+    let report = validate_world(&path);
+    fs::remove_file(&path).unwrap();
+    let issue = report
+        .issues
+        .iter()
+        .find(|i| i.code == "KDL_SYNTAX_ERROR")
+        .unwrap();
+    let location = issue.location.as_ref().unwrap();
+    let offset = input.find('}').unwrap();
+    assert_eq!(
+        (location.byte_start, location.byte_end),
+        (offset, offset + 1)
+    );
+    assert_eq!((location.start_line, location.start_col), (4, 10));
+    assert_eq!((location.end_line, location.end_col), (4, 11));
+    assert_eq!(location.source_sha256, sha256_hex(input.as_bytes()));
+    assert_eq!(location.layer, "world");
+
+    let text = "中🦀\r\n乙\u{2028}丙\r末";
+    let index = LineIndex::new(text);
+    assert_eq!(index.line_col("中🦀".len()), (1, 3));
+    assert_eq!(index.line_col(text.find('乙').unwrap()), (2, 1));
+    assert_eq!(index.line_col(text.find('丙').unwrap()), (3, 1));
+    assert_eq!(index.line_col(usize::MAX), (4, 2));
 }

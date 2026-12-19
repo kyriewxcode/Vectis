@@ -17,9 +17,14 @@ serde_json.workspace = true
 vectis-math.workspace = true
 vectis-protocol.workspace = true
 vectis-rhi-dx12.workspace = true
+vectis-render.workspace = true
 vectis-spatial.workspace = true
 vectis-world.workspace = true
+vectis-streaming.workspace = true
+vectis-baker.workspace = true
+
+vectis-supervisor.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
-vectis-baker.workspace = true
-vectis-supervisor.workspace = true
+tempfile.workspace = true

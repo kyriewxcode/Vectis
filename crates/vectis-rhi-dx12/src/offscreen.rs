@@ -5,6 +5,7 @@ use std::io::BufWriter;
 use std::mem::{size_of, ManuallyDrop};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vectis_protocol::{
     AdapterInfo, DxcToolInfo, ErrorCode, PixelProbeResult, ProtocolError, RenderTriangleReport,
@@ -401,11 +402,12 @@ pub fn run_bindless_compute_probe(
 }
 
 /// Render the M0 Bindless SM 6.6 offscreen triangle, read back foreground and background pixels,
-/// optionally write an atomic PNG file, and verify zero DX12 Debug Layer issues.
+/// verify zero DX12 Debug Layer issues, then optionally publish an atomic PNG file.
 pub fn render_m0_triangle(
     run_id: &str,
     req: &RenderTriangleRequest,
 ) -> Result<RenderTriangleReport, ProtocolError> {
+    vectis_protocol::validate_debug_flags(req.enable_debug_layer, req.enable_gbv)?;
     if req.width < 32 || req.height < 32 {
         return Err(ProtocolError::new(
             ErrorCode::InvalidArgument,
@@ -1033,6 +1035,12 @@ pub fn render_m0_triangle(
         )
     };
 
+    // At x = 1/3 of the viewport the broad base covers the lower sample,
+    // while the narrow tip misses its vertical reflection. Both points stay
+    // clear of the edges even at 32 px and when a dimension is odd.
+    let x = req.width / 3;
+    let upper = req.height / 3;
+    let lower = req.height - 1 - upper;
     let probe_specs = [
         (
             "foreground_center",
@@ -1040,6 +1048,8 @@ pub fn render_m0_triangle(
             req.height / 2,
             FOREGROUND_RGBA,
         ),
+        ("foreground_lower_left", x, lower, FOREGROUND_RGBA),
+        ("background_upper_left", x, upper, BACKGROUND_RGBA),
         ("background_top_left", 4, 4, BACKGROUND_RGBA),
         ("background_top_right", req.width - 5, 4, BACKGROUND_RGBA),
         ("background_bottom_left", 4, req.height - 5, BACKGROUND_RGBA),
@@ -1066,15 +1076,28 @@ pub fn render_m0_triangle(
         })
         .collect();
 
-    // 11. Atomically write PNG if requested.
-    if let Some(ref png_path) = req.output_png {
-        write_rgba8_png_atomic(png_path, req.width, req.height, &pixels)?;
-    }
-
     let debug_layer_messages = ctx.drain_debug_messages();
     let all_checks_passed = magic == COMPUTE_PROBE_MAGIC
         && pixel_probes.iter().all(|p| p.matched)
         && debug_layer_messages.is_empty();
+    if !all_checks_passed {
+        let mismatches: Vec<_> = pixel_probes.iter().filter(|p| !p.matched).collect();
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "Offscreen verification failed for {}x{}",
+                req.width, req.height
+            ),
+        )
+        .with_details(format!(
+            "compute=0x{magic:08X}, mismatches={mismatches:?}, debug={debug_layer_messages:?}"
+        )));
+    }
+
+    // 11. A failed verification must leave the last good image untouched.
+    if let Some(ref png_path) = req.output_png {
+        write_rgba8_png_atomic(png_path, req.width, req.height, &pixels)?;
+    }
 
     Ok(RenderTriangleReport {
         run_id: run_id.to_string(),
@@ -1107,41 +1130,30 @@ fn write_rgba8_png_atomic(
         }
     }
 
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    let tmp_name = format!(
-        "{}.tmp.{pid}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("frame.png")
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    {
-        let file = File::create(&tmp_path).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::IoError,
-                format!("failed to create temp PNG {}: {e}", tmp_path.display()),
-            )
-        })?;
-        let writer = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(writer, width, height);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".vectis-{pid}-{seq}.png.tmp"));
+    let file = File::create_new(&tmp_path).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::IoError,
+            format!("failed to create temp PNG {}: {e}", tmp_path.display()),
+        )
+    })?;
+    let publish = || -> Result<(), png::EncodingError> {
+        let mut encoder = png::Encoder::new(BufWriter::new(&file), width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut png_writer = encoder.write_header().map_err(|e| {
-            ProtocolError::new(ErrorCode::IoError, format!("PNG write_header failed: {e}"))
-        })?;
-        png_writer.write_image_data(rgba).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::IoError,
-                format!("PNG write_image_data failed: {e}"),
-            )
-        })?;
-    }
-
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path).map_err(|e| {
+        let mut png_writer = encoder.write_header()?;
+        png_writer.write_image_data(rgba)?;
+        png_writer.finish()?;
+        file.sync_all()?;
+        drop(file);
+        // Same directory and volume. Never unlink the previous result first.
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    };
+    publish().map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         ProtocolError::new(
             ErrorCode::IoError,
@@ -1151,9 +1163,7 @@ fn write_rgba8_png_atomic(
                 path.display()
             ),
         )
-    })?;
-
-    Ok(())
+    })
 }
 
 #[cfg(test)]

@@ -1,20 +1,96 @@
 //! Incremental and full world baker producing content-addressed shared meshes,
+//! separated geometry/material/texture artifacts, versioned asset reference tables,
 //! immutable `.vchunk` static instance tables, provenance indices, and atomically
 //! published `WorldManifest` revisions.
 
+mod lod;
+pub mod meshlet;
+mod shaders;
+pub use shaders::{load_m1_shaders, load_world_shader, M1Shaders};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
-use vectis_math::ChunkCoord;
+use vectis_math::{Aabb64, ChunkCoord};
 use vectis_protocol::{ErrorCode, ProtocolError, WorldBuildReport, WorldBuildRequest};
 use vectis_world::{
-    chunk_key, load_and_merge_world, load_world_manifest, sha256_hex, validation_report_to_error,
-    BakedChunk, ChunkStaticInstance, CrossChunkRef, DependencyEntry, LatestRevisionPointer,
-    MergedWorld, ProvenanceIndex, SharedMeshAsset, WorldManifest, CHUNK_FORMAT_VERSION,
+    chunk_key, compute_bake_format_versions_hash, compute_import_config_hash,
+    compute_shared_mesh_hash, load_and_merge_world_with_assets, load_and_validate_shared_mesh,
+    load_provenance_index, load_world_manifest, sha256_hex, shared_mesh_path,
+    validate_baked_chunk_header, validation_report_to_error, BakedChunk, ChunkStaticInstance,
+    CrossChunkRef, DependencyEntry, LatestRevisionPointer, MergedWorld, ProvenanceIndex,
+    ResolvedWorldAsset, SharedMeshAsset, WorldManifest, ASSET_CATALOG_FORMAT_VERSION,
+    CHUNK_FORMAT_VERSION,
 };
+
+pub use vectis_world::{
+    asset_catalog_path, classify_world_asset, compute_geometry_hash, compute_material_hash,
+    compute_texture_hash, decode_png_bytes_rgba8, decode_png_rgba8, home_chunk_for_aabb,
+    import_gltf_static, import_gltf_static_with_settings, load_and_validate_geometry_asset,
+    load_and_validate_material_asset, load_and_validate_texture_asset, load_asset_catalog,
+    shared_geometry_path, shared_material_path, shared_texture_meta_path,
+    shared_texture_pixels_path, transform_local_bounds_to_world, validate_world,
+    validate_world_with_settings, AlphaMode, ArtifactRefEntry, AssetBindingRecord,
+    AssetCatalogManifest, ColorSpace, DecodedPng, GeometryAsset, GeometrySubmesh,
+    GltfImportSettings, GltfVertex, ImportedGltfAsset, ImportedGltfDependency,
+    ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture, ImportedMaterialTextureRef,
+    ImportedPrimitive, LoadedCatalogAsset, LoadedGeometryAsset, LoadedTextureAsset, MaterialAsset,
+    MaterialTextureBinding, SharedAssetCache, SharedAssetCacheStats, TextureArtifactRefEntry,
+    TextureAsset, TextureMagFilter, TextureMinFilter, TexturePixelFormat, TextureSamplerDesc,
+    TextureWrap, WorldAssetKind, GEOMETRY_ARTIFACT_VERSION, GLTF_IMPORTER_VERSION,
+    GLTF_VERTEX_STRIDE_BYTES, MATERIAL_ARTIFACT_VERSION, TEXTURE_ARTIFACT_VERSION,
+    UNIT_BOX_LOCAL_BOUNDS,
+};
+
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Stages where mid-bake I/O or verification failures can be simulated to verify
+/// atomic publication and preservation of the previously published revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BakeFailStage {
+    WriteSharedGeometry,
+    WriteSharedMaterial,
+    WriteSharedTexture,
+    WriteChunk,
+    WriteProvenance,
+    WriteAssetCatalog,
+    WriteManifest,
+    VerifyArtifacts,
+    PublishLatestPointer,
+}
+
+/// Optional baker configuration extending [`WorldBuildRequest`].
+#[derive(Debug, Clone, Default)]
+pub struct WorldBuildOptions {
+    pub import_settings: GltfImportSettings,
+    pub fail_at: Option<BakeFailStage>,
+}
+
+/// Result of standalone glTF artifact baking (`bake_gltf_artifacts`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BakedGltfArtifactsReport {
+    pub source_gltf: PathBuf,
+    pub import_settings: GltfImportSettings,
+    pub geometry_hash: String,
+    pub shared_mesh_hash: String,
+    pub local_bounds: Aabb64,
+    pub submesh_materials: Vec<String>,
+    pub texture_hashes: Vec<String>,
+    pub geometries_reused: usize,
+    pub geometries_written: usize,
+    pub shared_meshes_reused: usize,
+    pub shared_meshes_written: usize,
+    pub materials_reused: usize,
+    pub materials_written: usize,
+    pub textures_reused: usize,
+    pub textures_written: usize,
+    pub dependencies: Vec<ImportedGltfDependency>,
+}
 
 /// Build the canonical unit box mesh `[-1, 1]^3` (scaled per instance by `half_extents`)
 /// with outward face normals for simple directional shading.
@@ -59,22 +135,7 @@ pub fn build_unit_box_mesh(asset_id: &str) -> SharedMeshAsset {
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"VECTIS_UNIT_BOX_MESH_V1");
-    for v in &vertices {
-        for c in v {
-            hasher.update(c.to_bits().to_le_bytes());
-        }
-    }
-    for i in &indices {
-        hasher.update(i.to_le_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut mesh_hash = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut mesh_hash, "{b:02x}");
-    }
+    let mesh_hash = compute_shared_mesh_hash(&vertices, &indices);
 
     SharedMeshAsset {
         mesh_hash,
@@ -86,24 +147,54 @@ pub fn build_unit_box_mesh(asset_id: &str) -> SharedMeshAsset {
     }
 }
 
+/// Write `bytes` to a unique sibling temporary file, flush & sync it to disk, and
+/// atomically replace `path` via `fs::rename` WITHOUT deleting the previous `path` first.
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), ProtocolError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::IoError,
+                    format!("create dir {} failed: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let temp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp = if let Some(stage) = std::env::var_os("VECTIS_BAKE_STAGING") {
+        let stage = PathBuf::from(stage);
+        fs::create_dir_all(&stage)
+            .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
+        stage.join(temp_name)
+    } else {
+        path.with_file_name(temp_name)
+    };
+    {
+        let mut file = fs::File::create(&tmp).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::IoError,
-                format!("create dir {} failed: {e}", parent.display()),
+                format!("create temp file {} failed: {e}", tmp.display()),
             )
         })?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::IoError,
-            format!("write temp file {} failed: {e}", tmp.display()),
-        )
-    })?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+        file.write_all(bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            ProtocolError::new(
+                ErrorCode::IoError,
+                format!("write temp file {} failed: {e}", tmp.display()),
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            ProtocolError::new(
+                ErrorCode::IoError,
+                format!("sync temp file {} failed: {e}", tmp.display()),
+            )
+        })?;
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -112,6 +203,448 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), ProtocolError> {
             format!("atomic publish {} failed: {e}", path.display()),
         )
     })
+}
+
+fn maybe_fail(fail_at: Option<BakeFailStage>, stage: BakeFailStage) -> Result<(), ProtocolError> {
+    if fail_at == Some(stage) {
+        return Err(ProtocolError::new(
+            ErrorCode::IoError,
+            format!("simulated I/O failure at bake stage {stage:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn file_disk_bytes(path: &Path) -> Result<u64, ProtocolError> {
+    fs::metadata(path).map(|m| m.len()).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::IoError,
+            format!("stat artifact {} failed: {e}", path.display()),
+        )
+    })
+}
+
+#[derive(Default)]
+struct StagedArtifacts {
+    meshes: BTreeMap<String, SharedMeshAsset>,
+    geometries: BTreeMap<String, GeometryAsset>,
+    materials: BTreeMap<String, MaterialAsset>,
+    textures: BTreeMap<String, (TextureAsset, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct ArtifactWriteStats {
+    shared_meshes_reused: usize,
+    shared_meshes_written: usize,
+    geometries_reused: usize,
+    geometries_written: usize,
+    materials_reused: usize,
+    materials_written: usize,
+    textures_reused: usize,
+    textures_written: usize,
+    catalog_geometries: BTreeMap<String, ArtifactRefEntry>,
+    catalog_materials: BTreeMap<String, ArtifactRefEntry>,
+    catalog_textures: BTreeMap<String, TextureArtifactRefEntry>,
+}
+
+fn stage_imported_gltf(
+    imported: &ImportedGltfAsset,
+    import_settings: &GltfImportSettings,
+    staged: &mut StagedArtifacts,
+) -> (String, String, Vec<String>, Vec<String>) {
+    let geom = GeometryAsset::from_imported_geometry(&imported.geometry, import_settings);
+    let geometry_hash = geom.geometry_hash.clone();
+    let shared_mesh = geom.to_shared_mesh_asset(&format!("geometry:{geometry_hash}"));
+    let shared_mesh_hash = shared_mesh.mesh_hash.clone();
+
+    staged
+        .geometries
+        .entry(geometry_hash.clone())
+        .or_insert(geom);
+    staged
+        .meshes
+        .entry(shared_mesh_hash.clone())
+        .or_insert(shared_mesh);
+
+    let mut imported_tex_hashes = Vec::with_capacity(imported.textures.len());
+    for tex in &imported.textures {
+        let tex_asset = TextureAsset::from_imported(tex);
+        let thash = tex_asset.texture_hash.clone();
+        staged
+            .textures
+            .entry(thash.clone())
+            .or_insert_with(|| (tex_asset, tex.rgba8_pixels.clone()));
+        imported_tex_hashes.push(thash);
+    }
+
+    let mut imported_mat_hashes = Vec::with_capacity(imported.materials.len());
+    for mat in &imported.materials {
+        let mat_asset = MaterialAsset::from_imported(mat, &imported_tex_hashes);
+        let mhash = mat_asset.material_hash.clone();
+        staged.materials.entry(mhash.clone()).or_insert(mat_asset);
+        imported_mat_hashes.push(mhash);
+    }
+
+    let mut submesh_materials = Vec::with_capacity(imported.geometry.primitives.len());
+    let mut used_textures = BTreeSet::new();
+    for prim in &imported.geometry.primitives {
+        let mat_hash = imported_mat_hashes[prim.material_slot].clone();
+        if let Some(mat_asset) = staged.materials.get(&mat_hash) {
+            if let Some(ref tb) = mat_asset.base_color_texture {
+                used_textures.insert(tb.texture_hash.clone());
+            }
+        }
+        submesh_materials.push(mat_hash);
+    }
+
+    (
+        geometry_hash,
+        shared_mesh_hash,
+        submesh_materials,
+        used_textures.into_iter().collect(),
+    )
+}
+
+fn write_staged_artifacts(
+    build_dir: &Path,
+    full_rebake: bool,
+    fail_at: Option<BakeFailStage>,
+    staged: &StagedArtifacts,
+) -> Result<ArtifactWriteStats, ProtocolError> {
+    let mut stats = ArtifactWriteStats::default();
+
+    // 1. Textures (`.rgba8` pixel payload + `.vtex` metadata)
+    for (tex_hash, (tex_meta, rgba8_pixels)) in &staged.textures {
+        let meta_path = shared_texture_meta_path(build_dir, tex_hash);
+        let pixels_path = shared_texture_pixels_path(build_dir, tex_hash);
+        let (meta_disk, pixels_disk) =
+            if !full_rebake && meta_path.is_file() && pixels_path.is_file() {
+                stats.textures_reused += 1;
+                (file_disk_bytes(&meta_path)?, file_disk_bytes(&pixels_path)?)
+            } else {
+                maybe_fail(fail_at, BakeFailStage::WriteSharedTexture)?;
+                let meta_bytes = serde_json::to_vec_pretty(tex_meta).map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::BakeFailed,
+                        format!("serialize texture metadata '{tex_hash}' failed: {e}"),
+                    )
+                })?;
+                write_atomic_bytes(&pixels_path, rgba8_pixels)?;
+                write_atomic_bytes(&meta_path, &meta_bytes)?;
+                stats.textures_written += 1;
+                (meta_bytes.len() as u64, rgba8_pixels.len() as u64)
+            };
+
+        stats.catalog_textures.insert(
+            tex_hash.clone(),
+            TextureArtifactRefEntry {
+                metadata_path: PathBuf::from("shared")
+                    .join("textures")
+                    .join(format!("{tex_hash}.vtex")),
+                pixels_path: tex_meta.pixels_file.clone(),
+                sha256: tex_hash.clone(),
+                width: tex_meta.width,
+                height: tex_meta.height,
+                color_space: tex_meta.color_space,
+                pixel_format: tex_meta.pixel_format,
+                source_png_disk_bytes: tex_meta.source_png_disk_bytes,
+                artifact_disk_bytes: meta_disk + pixels_disk,
+                decoded_bytes: tex_meta.decoded_bytes,
+            },
+        );
+    }
+
+    // 2. Materials (`.vmat`)
+    for (mat_hash, mat_asset) in &staged.materials {
+        let mat_path = shared_material_path(build_dir, mat_hash);
+        let disk_bytes = if !full_rebake && mat_path.is_file() {
+            stats.materials_reused += 1;
+            file_disk_bytes(&mat_path)?
+        } else {
+            maybe_fail(fail_at, BakeFailStage::WriteSharedMaterial)?;
+            let bytes = serde_json::to_vec_pretty(mat_asset).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::BakeFailed,
+                    format!("serialize material '{mat_hash}' failed: {e}"),
+                )
+            })?;
+            write_atomic_bytes(&mat_path, &bytes)?;
+            stats.materials_written += 1;
+            bytes.len() as u64
+        };
+        stats.catalog_materials.insert(
+            mat_hash.clone(),
+            ArtifactRefEntry {
+                path: PathBuf::from("shared")
+                    .join("materials")
+                    .join(format!("{mat_hash}.vmat")),
+                sha256: mat_hash.clone(),
+                disk_bytes,
+                decoded_bytes: std::mem::size_of::<MaterialAsset>() as u64,
+            },
+        );
+    }
+
+    // 3. Separated geometry artifacts (`.vgeom`)
+    for (geom_hash, geom_asset) in &staged.geometries {
+        let geom_path = shared_geometry_path(build_dir, geom_hash);
+        let disk_bytes = if !full_rebake && geom_path.is_file() {
+            stats.geometries_reused += 1;
+            file_disk_bytes(&geom_path)?
+        } else {
+            maybe_fail(fail_at, BakeFailStage::WriteSharedGeometry)?;
+            let bytes = serde_json::to_vec_pretty(geom_asset).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::BakeFailed,
+                    format!("serialize geometry '{geom_hash}' failed: {e}"),
+                )
+            })?;
+            write_atomic_bytes(&geom_path, &bytes)?;
+            stats.geometries_written += 1;
+            bytes.len() as u64
+        };
+        stats.catalog_geometries.insert(
+            geom_hash.clone(),
+            ArtifactRefEntry {
+                path: PathBuf::from("shared")
+                    .join("geometries")
+                    .join(format!("{geom_hash}.vgeom")),
+                sha256: geom_hash.clone(),
+                disk_bytes,
+                decoded_bytes: geom_asset.decoded_bytes,
+            },
+        );
+    }
+
+    // 4. Backward-compatible SharedMeshAsset (`.vmesh`)
+    for (mesh_hash, mesh_asset) in &staged.meshes {
+        let mesh_path = shared_mesh_path(build_dir, mesh_hash);
+        if !full_rebake && mesh_path.is_file() {
+            stats.shared_meshes_reused += 1;
+        } else {
+            maybe_fail(fail_at, BakeFailStage::WriteSharedGeometry)?;
+            let bytes = serde_json::to_vec_pretty(mesh_asset).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::BakeFailed,
+                    format!("serialize shared mesh '{mesh_hash}' failed: {e}"),
+                )
+            })?;
+            write_atomic_bytes(&mesh_path, &bytes)?;
+            stats.shared_meshes_written += 1;
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Independently import and bake a single `.gltf` into content-addressed geometry,
+/// shared mesh, material, and texture artifacts under `build_dir`.
+///
+/// Validates the entire `.gltf`, external `.bin`, materials, and external `.png` images
+/// in memory before writing any artifact to disk (so corrupted inputs produce zero
+/// publishable artifacts).
+pub fn bake_gltf_artifacts(
+    gltf_path: &Path,
+    build_dir: &Path,
+    settings: &GltfImportSettings,
+) -> Result<BakedGltfArtifactsReport, ProtocolError> {
+    let imported = import_gltf_static_with_settings(gltf_path, settings)?;
+    let mut staged = StagedArtifacts::default();
+    let (geometry_hash, shared_mesh_hash, submesh_materials, texture_hashes) =
+        stage_imported_gltf(&imported, settings, &mut staged);
+
+    let write_stats = write_staged_artifacts(build_dir, false, None, &staged)?;
+
+    // Strictly verify every referenced artifact on disk before returning success.
+    load_and_validate_geometry_asset(build_dir, &geometry_hash)?;
+    load_and_validate_shared_mesh(build_dir, &shared_mesh_hash)?;
+    for mat_hash in &submesh_materials {
+        load_and_validate_material_asset(build_dir, mat_hash)?;
+    }
+    for tex_hash in &texture_hashes {
+        load_and_validate_texture_asset(build_dir, tex_hash)?;
+    }
+
+    Ok(BakedGltfArtifactsReport {
+        source_gltf: imported.source_gltf,
+        import_settings: imported.import_settings,
+        geometry_hash,
+        shared_mesh_hash,
+        local_bounds: imported.local_bounds,
+        submesh_materials,
+        texture_hashes,
+        geometries_reused: write_stats.geometries_reused,
+        geometries_written: write_stats.geometries_written,
+        shared_meshes_reused: write_stats.shared_meshes_reused,
+        shared_meshes_written: write_stats.shared_meshes_written,
+        materials_reused: write_stats.materials_reused,
+        materials_written: write_stats.materials_written,
+        textures_reused: write_stats.textures_reused,
+        textures_written: write_stats.textures_written,
+        dependencies: imported.dependencies,
+    })
+}
+
+fn verify_revision_before_publish(
+    build_dir: &Path,
+    world_revision: &str,
+) -> Result<(), ProtocolError> {
+    let manifest = load_world_manifest(build_dir, Some(world_revision))?;
+    if manifest.world_revision != world_revision {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "manifest world_revision '{}' does not match expected '{world_revision}'",
+                manifest.world_revision
+            ),
+        ));
+    }
+
+    let prov = load_provenance_index(build_dir, world_revision)?;
+    if prov.world_revision != world_revision {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "provenance world_revision '{}' does not match expected '{world_revision}'",
+                prov.world_revision
+            ),
+        ));
+    }
+
+    let catalog = load_asset_catalog(build_dir, world_revision)?;
+
+    for program in manifest
+        .dependencies
+        .iter()
+        .filter(|d| d.kind == "shader_program")
+    {
+        load_world_shader(build_dir, &manifest, &program.name)?;
+    }
+
+    // Verify all unique shared meshes, geometries, materials, and textures on disk.
+    let mut verified_meshes = BTreeSet::new();
+    for mesh_hash in manifest.shared_meshes.values() {
+        if verified_meshes.insert(mesh_hash.clone()) {
+            load_and_validate_shared_mesh(build_dir, mesh_hash)?;
+        }
+    }
+
+    for geom_hash in catalog.geometries.keys() {
+        load_and_validate_geometry_asset(build_dir, geom_hash)?;
+    }
+    for tex_hash in catalog.textures.keys() {
+        load_and_validate_texture_asset(build_dir, tex_hash)?;
+    }
+    for mat_hash in catalog.materials.keys() {
+        let (mat, _) = load_and_validate_material_asset(build_dir, mat_hash)?;
+        if let Some(ref tb) = mat.base_color_texture {
+            if !catalog.textures.contains_key(&tb.texture_hash) {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    format!(
+                        "material '{mat_hash}' references undeclared texture '{}' in catalog '{world_revision}'",
+                        tb.texture_hash
+                    ),
+                ));
+            }
+        }
+    }
+
+    if catalog.assets.len() != manifest.shared_meshes.len() {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "asset catalog asset count ({}) disagrees with manifest.shared_meshes ({})",
+                catalog.assets.len(),
+                manifest.shared_meshes.len()
+            ),
+        ));
+    }
+
+    for (asset_id, binding) in &catalog.assets {
+        let Some(manifest_mesh_hash) = manifest.shared_meshes.get(asset_id) else {
+            return Err(ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("catalog asset '{asset_id}' missing from WorldManifest.shared_meshes"),
+            ));
+        };
+        if manifest_mesh_hash != &binding.shared_mesh_hash {
+            return Err(ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!(
+                    "catalog asset '{asset_id}' shared_mesh_hash '{}' disagrees with manifest '{manifest_mesh_hash}'",
+                    binding.shared_mesh_hash
+                ),
+            ));
+        }
+        if !catalog.geometries.contains_key(&binding.geometry_hash) {
+            return Err(ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!(
+                    "catalog asset '{asset_id}' references missing geometry '{}'",
+                    binding.geometry_hash
+                ),
+            ));
+        }
+        for mat_hash in &binding.submesh_materials {
+            if !catalog.materials.contains_key(mat_hash) {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    format!("catalog asset '{asset_id}' references missing material '{mat_hash}'"),
+                ));
+            }
+        }
+        for tex_hash in &binding.texture_hashes {
+            if !catalog.textures.contains_key(tex_hash) {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    format!("catalog asset '{asset_id}' references missing texture '{tex_hash}'"),
+                ));
+            }
+        }
+    }
+
+    // Verify all chunks referenced by manifest exist, parse cleanly, and match shared mesh bindings.
+    for &coord in &manifest.chunks {
+        let Some(baked) = vectis_world::load_baked_chunk(build_dir, &manifest, coord)? else {
+            return Err(ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("declared chunk {coord} missing from chunk_files"),
+            ));
+        };
+        validate_baked_chunk_header(&manifest, &baked)?;
+        for inst in &baked.instances {
+            if inst.home_chunk != coord {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    format!(
+                        "chunk {coord} instance '{}' declares mismatched home_chunk {}",
+                        inst.entity_id, inst.home_chunk
+                    ),
+                ));
+            }
+            if manifest.shared_meshes.get(&inst.asset) != Some(&inst.mesh_hash) {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    format!(
+                        "chunk {coord} instance '{}' mesh_hash '{}' disagrees with manifest",
+                        inst.entity_id, inst.mesh_hash
+                    ),
+                ));
+            }
+            if manifest.entity_chunk_index.get(&inst.entity_id) != Some(&coord) {
+                return Err(ProtocolError::new(
+                    ErrorCode::VerificationFailed,
+                    format!(
+                        "chunk {coord} instance '{}' missing or mismatched in entity_chunk_index",
+                        inst.entity_id
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn compute_world_revision(
@@ -144,60 +677,146 @@ fn compute_world_revision(
     short_hex
 }
 
-/// Incrementally or fully bake a KDL `.vworld` + `.vlayer` project into content-addressed
-/// shared meshes, immutable `.vchunk` files, provenance index, and atomically published
-/// `WorldManifest`.
+/// Incrementally or fully bake a KDL `.vworld` + `.vlayer` project (with `builtin:box` and
+/// local glTF 2.0 assets) into content-addressed geometries, shared meshes, materials,
+/// textures, immutable `.vchunk` files, provenance index, versioned asset catalog, and
+/// atomically published `WorldManifest`.
 ///
 /// Editing only `.vworld`/`.vlayer` never triggers Rust compilation (`rust_rebuilt = false`).
 /// On validation or I/O failure, the previously published `latest_revision.json` remains intact.
 pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, ProtocolError> {
+    build_world_with_options(req, &WorldBuildOptions::default())
+}
+
+/// Execute [`build_world`] with explicit [`WorldBuildOptions`] (custom import settings and/or
+/// deterministic failure-stage injection for atomic-publish testing).
+pub fn build_world_with_options(
+    req: &WorldBuildRequest,
+    opts: &WorldBuildOptions,
+) -> Result<WorldBuildReport, ProtocolError> {
+    build_with_publish_guard(req, opts, || Ok(()))
+}
+
+/// Supervised builds decide cancellation immediately before switching the revision pointer.
+pub fn build_with_publish_guard(
+    req: &WorldBuildRequest,
+    opts: &WorldBuildOptions,
+    before_publish: impl FnOnce() -> Result<(), ProtocolError>,
+) -> Result<WorldBuildReport, ProtocolError> {
     let start = Instant::now();
 
-    // 1. Validate & merge KDL world strictly before touching any published outputs.
-    let merged = load_and_merge_world(&req.world_file)
-        .map_err(|report| validation_report_to_error(&report))?;
+    // 1. Validate & merge KDL world and import all effective glTF assets strictly before
+    //    touching any files under `build_dir`.
+    let (merged, resolved_assets) =
+        load_and_merge_world_with_assets(&req.world_file, &opts.import_settings)
+            .map_err(|report| validation_report_to_error(&report))?;
+
+    // Serialize publishers to this cache across CLI/MCP processes. The lock is
+    // released by the OS on worker termination. Never unlink the lock file, as
+    // that would let another publisher acquire a different file while we write.
+    fs::create_dir_all(&req.build_dir).map_err(|e| {
+        ProtocolError::new(ErrorCode::IoError, format!("create build directory: {e}"))
+    })?;
+    let writer = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(req.build_dir.join(".writer.lock"))
+        .map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("open build lock: {e}")))?;
+    writer
+        .lock()
+        .map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("acquire build lock: {e}")))?;
 
     // 2. Load previous published manifest (if present) to compute incremental chunk diffs.
     let prev_manifest = load_world_manifest(&req.build_dir, None).ok();
     let previous_revision = prev_manifest.as_ref().map(|m| m.world_revision.clone());
     let incremental = !req.full_rebake && prev_manifest.is_some();
 
-    // 3. Build / reuse content-addressed shared mesh assets.
-    let shared_mesh_dir = req.build_dir.join("shared").join("meshes");
-    fs::create_dir_all(&shared_mesh_dir).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::IoError,
-            format!("create shared mesh dir failed: {e}"),
-        )
-    })?;
-
+    // 3. Stage content-addressed geometries, shared meshes, materials, and textures.
+    let mut staged = StagedArtifacts::default();
     let mut shared_meshes = BTreeMap::new();
-    let mut shared_meshes_reused = 0usize;
-    let mut shared_meshes_written = 0usize;
+    let mut asset_bindings = BTreeMap::new();
+    let mut gltf_source_deps: BTreeMap<(String, String), DependencyEntry> = BTreeMap::new();
 
-    let unique_assets: BTreeSet<String> =
-        merged.entities.values().map(|e| e.asset.clone()).collect();
+    for (asset_id, resolved) in &resolved_assets {
+        match resolved {
+            ResolvedWorldAsset::BuiltinBox | ResolvedWorldAsset::LegacyProxyBox => {
+                let geom = GeometryAsset::unit_box(&opts.import_settings);
+                let geometry_hash = geom.geometry_hash.clone();
+                let mesh = build_unit_box_mesh("builtin:box");
+                let shared_mesh_hash = mesh.mesh_hash.clone();
+                let mat = MaterialAsset::default_opaque();
+                let mat_hash = mat.material_hash.clone();
 
-    for asset_id in unique_assets {
-        // M1 uses builtin box geometry (or asset-backed box proxy); M2 adds full glTF 2.0 mesh parsing.
-        let mesh = build_unit_box_mesh(&asset_id);
-        let mesh_path = shared_mesh_dir.join(format!("{}.vmesh", mesh.mesh_hash));
-        if mesh_path.is_file() && !req.full_rebake {
-            shared_meshes_reused += 1;
-        } else {
-            let bytes = serde_json::to_vec_pretty(&mesh).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::BakeFailed,
-                    format!("serialize shared mesh failed: {e}"),
-                )
-            })?;
-            write_atomic_bytes(&mesh_path, &bytes)?;
-            shared_meshes_written += 1;
+                staged
+                    .geometries
+                    .entry(geometry_hash.clone())
+                    .or_insert(geom);
+                staged
+                    .meshes
+                    .entry(shared_mesh_hash.clone())
+                    .or_insert(mesh);
+                staged.materials.entry(mat_hash.clone()).or_insert(mat);
+
+                shared_meshes.insert(asset_id.clone(), shared_mesh_hash.clone());
+                asset_bindings.insert(
+                    asset_id.clone(),
+                    AssetBindingRecord {
+                        asset_id: asset_id.clone(),
+                        kind: resolved.kind_name().to_string(),
+                        geometry_hash,
+                        shared_mesh_hash,
+                        local_bounds: UNIT_BOX_LOCAL_BOUNDS,
+                        submesh_materials: vec![mat_hash],
+                        texture_hashes: Vec::new(),
+                    },
+                );
+            }
+            ResolvedWorldAsset::Gltf(imported) => {
+                let (geometry_hash, shared_mesh_hash, submesh_materials, texture_hashes) =
+                    stage_imported_gltf(imported, &opts.import_settings, &mut staged);
+
+                shared_meshes.insert(asset_id.clone(), shared_mesh_hash.clone());
+                asset_bindings.insert(
+                    asset_id.clone(),
+                    AssetBindingRecord {
+                        asset_id: asset_id.clone(),
+                        kind: "gltf".to_string(),
+                        geometry_hash,
+                        shared_mesh_hash,
+                        local_bounds: imported.local_bounds,
+                        submesh_materials,
+                        texture_hashes,
+                    },
+                );
+
+                for dep in &imported.dependencies {
+                    let dep_name = if dep.kind == "gltf" {
+                        asset_id.clone()
+                    } else {
+                        format!("{asset_id}#{}", dep.uri)
+                    };
+                    gltf_source_deps
+                        .entry((dep.kind.clone(), dep_name.clone()))
+                        .or_insert_with(|| DependencyEntry {
+                            kind: dep.kind.clone(),
+                            name: dep_name,
+                            path: dep.path.clone(),
+                            sha256: dep.sha256.clone(),
+                        });
+                }
+            }
         }
-        shared_meshes.insert(asset_id, mesh.mesh_hash);
     }
 
+    let lod_dependencies = lod::bake(req, opts, &asset_bindings, &staged)?;
+    // Write / reuse content-addressed shared artifacts on disk.
+    let artifact_stats =
+        write_staged_artifacts(&req.build_dir, req.full_rebake, opts.fail_at, &staged)?;
+
     // 4. Partition merged entities into per-chunk static instance tables + cross-chunk refs.
+    //    Chunks reference shared resources only (never inline mesh/material/texture payloads).
     let mut chunk_map: BTreeMap<ChunkCoord, BakedChunk> = BTreeMap::new();
     let mut entity_chunk_index: BTreeMap<String, ChunkCoord> = BTreeMap::new();
 
@@ -299,6 +918,7 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
             .is_some_and(|prev_rel| prev_rel == &rel_path && full_path.is_file());
 
         if req.full_rebake || !unchanged_from_prev {
+            maybe_fail(opts.fail_at, BakeFailStage::WriteChunk)?;
             write_atomic_bytes(&full_path, &bytes)?;
             updated_chunks_set.insert(coord);
         }
@@ -317,7 +937,8 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
         }
     }
 
-    // 6. Assemble dependency manifest, provenance index, and versioned WorldManifest.
+    // 6. Assemble complete dependency manifest covering world/layers, external glTF buffers &
+    //    images, import configuration, format versions, and shared content-addressed artifacts.
     let mut dependencies: Vec<DependencyEntry> = merged
         .source_files
         .iter()
@@ -332,6 +953,21 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
             sha256: sf.sha256.clone(),
         })
         .collect();
+    dependencies.extend(gltf_source_deps.into_values());
+    dependencies.extend(lod_dependencies);
+    meshlet::publish(&req.build_dir, &staged.geometries, &mut dependencies)?;
+    dependencies.push(DependencyEntry {
+        kind: "import_config".to_string(),
+        name: "gltf_import_settings".to_string(),
+        path: PathBuf::from("config").join("gltf_import_settings.json"),
+        sha256: compute_import_config_hash(&opts.import_settings),
+    });
+    dependencies.push(DependencyEntry {
+        kind: "format_version".to_string(),
+        name: "vectis_bake_formats".to_string(),
+        path: PathBuf::from("config").join("format_versions.json"),
+        sha256: compute_bake_format_versions_hash(),
+    });
     for (asset_id, mhash) in &shared_meshes {
         dependencies.push(DependencyEntry {
             kind: "shared_mesh".to_string(),
@@ -342,7 +978,36 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
             sha256: mhash.clone(),
         });
     }
-    dependencies.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+    for (ghash, entry) in &artifact_stats.catalog_geometries {
+        dependencies.push(DependencyEntry {
+            kind: "shared_geometry".to_string(),
+            name: ghash.clone(),
+            path: entry.path.clone(),
+            sha256: ghash.clone(),
+        });
+    }
+    for (mhash, entry) in &artifact_stats.catalog_materials {
+        dependencies.push(DependencyEntry {
+            kind: "shared_material".to_string(),
+            name: mhash.clone(),
+            path: entry.path.clone(),
+            sha256: mhash.clone(),
+        });
+    }
+    for (thash, entry) in &artifact_stats.catalog_textures {
+        dependencies.push(DependencyEntry {
+            kind: "shared_texture".to_string(),
+            name: thash.clone(),
+            path: entry.metadata_path.clone(),
+            sha256: thash.clone(),
+        });
+    }
+    let shader_stats = if req.compile_shaders {
+        shaders::bake_shaders(&req.world_file, &req.build_dir, &mut dependencies)?
+    } else {
+        shaders::ShaderStats::default()
+    };
+    dependencies.sort_by(|a, b| (&a.kind, &a.name, &a.path).cmp(&(&b.kind, &b.name, &b.path)));
 
     let world_revision = compute_world_revision(&merged, &dependencies, &chunk_hashes);
     let rev_dir = req.build_dir.join("revisions").join(&world_revision);
@@ -351,6 +1016,7 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
         .join("provenance.json");
     let manifest_path = rev_dir.join("manifest.json");
     let prov_path = rev_dir.join("provenance.json");
+    let catalog_path = asset_catalog_path(&req.build_dir, &world_revision);
 
     let mut prov_entries: BTreeMap<String, BTreeMap<String, vectis_protocol::SourceLocation>> =
         BTreeMap::new();
@@ -363,6 +1029,17 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
     let prov_index = ProvenanceIndex {
         world_revision: world_revision.clone(),
         entries: prov_entries,
+    };
+
+    let asset_catalog = AssetCatalogManifest {
+        format_version: ASSET_CATALOG_FORMAT_VERSION,
+        world_revision: world_revision.clone(),
+        importer_version: opts.import_settings.importer_version,
+        import_settings: opts.import_settings.clone(),
+        assets: asset_bindings,
+        geometries: artifact_stats.catalog_geometries,
+        materials: artifact_stats.catalog_materials,
+        textures: artifact_stats.catalog_textures,
     };
 
     let chunks_sorted: Vec<ChunkCoord> = chunk_map.keys().copied().collect();
@@ -382,7 +1059,8 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
         provenance_file: prov_rel,
     };
 
-    // 7. Write provenance + manifest, then atomically flip `latest_revision.json`.
+    // 7. Write provenance, asset catalog, and manifest atomically into `revisions/<rev>/`.
+    maybe_fail(opts.fail_at, BakeFailStage::WriteProvenance)?;
     let prov_bytes = serde_json::to_vec_pretty(&prov_index).map_err(|e| {
         ProtocolError::new(
             ErrorCode::BakeFailed,
@@ -391,6 +1069,34 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
     })?;
     write_atomic_bytes(&prov_path, &prov_bytes)?;
 
+    maybe_fail(opts.fail_at, BakeFailStage::WriteAssetCatalog)?;
+    let catalog_bytes = serde_json::to_vec_pretty(&asset_catalog).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::BakeFailed,
+            format!("serialize asset catalog failed: {e}"),
+        )
+    })?;
+    write_atomic_bytes(&catalog_path, &catalog_bytes)?;
+
+    let index = vectis_world::stream_index::build_index(&manifest, &chunk_map)?;
+    let index_bytes = serde_json::to_vec(&index).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::BakeFailed,
+            format!("serialize streaming index failed: {e}"),
+        )
+    })?;
+    write_atomic_bytes(&rev_dir.join("streaming.json"), &index_bytes)?;
+    if fs::read(rev_dir.join("streaming.json")).map_err(|e| {
+        ProtocolError::new(ErrorCode::IoError, format!("verify streaming index: {e}"))
+    })? != index_bytes
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            "streaming index changed before publication",
+        ));
+    }
+
+    maybe_fail(opts.fail_at, BakeFailStage::WriteManifest)?;
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
         ProtocolError::new(
             ErrorCode::BakeFailed,
@@ -399,6 +1105,13 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
     })?;
     write_atomic_bytes(&manifest_path, &manifest_bytes)?;
 
+    // 8. Strictly verify EVERY artifact, catalog entry, chunk, and manifest on disk BEFORE
+    //    atomically switching `latest_revision.json`.
+    maybe_fail(opts.fail_at, BakeFailStage::VerifyArtifacts)?;
+    verify_revision_before_publish(&req.build_dir, &world_revision)?;
+
+    // 9. Atomically flip `latest_revision.json` in place without deleting the old pointer first.
+    maybe_fail(opts.fail_at, BakeFailStage::PublishLatestPointer)?;
     let latest_ptr = LatestRevisionPointer {
         world_revision: world_revision.clone(),
     };
@@ -408,6 +1121,7 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
             format!("serialize latest_revision pointer failed: {e}"),
         )
     })?;
+    before_publish()?;
     write_atomic_bytes(&req.build_dir.join("latest_revision.json"), &latest_bytes)?;
 
     Ok(WorldBuildReport {
@@ -416,12 +1130,20 @@ pub fn build_world(req: &WorldBuildRequest) -> Result<WorldBuildReport, Protocol
         build_dir: req.build_dir.clone(),
         incremental,
         rust_rebuilt: false,
-        shaders_recompiled: req.compile_shaders,
+        shaders_recompiled: shader_stats.compiled > 0,
+        shaders_compiled: shader_stats.compiled,
+        shaders_reused: shader_stats.reused,
         updated_chunks: updated_chunks_set.into_iter().collect(),
         total_chunks: chunks_sorted.len(),
         total_entities: merged.entities.len(),
-        shared_meshes_reused,
-        shared_meshes_written,
+        shared_meshes_reused: artifact_stats.shared_meshes_reused,
+        shared_meshes_written: artifact_stats.shared_meshes_written,
+        geometries_reused: artifact_stats.geometries_reused,
+        geometries_written: artifact_stats.geometries_written,
+        materials_reused: artifact_stats.materials_reused,
+        materials_written: artifact_stats.materials_written,
+        textures_reused: artifact_stats.textures_reused,
+        textures_written: artifact_stats.textures_written,
         bake_ms: start.elapsed().as_millis() as u64,
     })
 }

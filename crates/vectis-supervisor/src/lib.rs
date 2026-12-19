@@ -1,4 +1,4 @@
-//! Isolated Worker process supervisor shared by `vectis-cli` and future `vectis-mcp`.
+//! Isolated Worker process supervisor shared by `vectis-cli` and `vectis-mcp`.
 //!
 //! Responsibilities:
 //! - Launch an isolated `vectis-worker` child process per run
@@ -8,14 +8,18 @@
 //! - Never expose unpublished/incomplete outputs when a worker crashes
 //! - Remain healthy after a worker kill so subsequent runs succeed immediately
 
+#[cfg(windows)]
+mod job;
+pub mod publication;
 pub mod snapshot;
+pub mod tools;
 pub use snapshot::{inspect_snapshot, load_snapshot, pick_snapshot, query_snapshot_spatial};
 
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,11 +41,21 @@ impl Default for RunOptions {
     }
 }
 
+/// Created exclusively for one run. Also cleans up failed setup paths.
+struct RunDirectory(PathBuf);
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Handle to a live supervised worker child process (used for async cancellation / kill tests).
 pub struct ActiveWorker {
     run_id: String,
     child: Child,
-    run_dir: PathBuf,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+    run_dir: RunDirectory,
     response_path: PathBuf,
     stderr_log_path: PathBuf,
     cleanup_staging: Option<PathBuf>,
@@ -67,33 +81,59 @@ impl ActiveWorker {
     }
 
     /// Wait for the worker process to terminate (up to `timeout`) and collect its atomic response.
-    pub fn wait_with_timeout(mut self, timeout: Duration) -> Result<WorkerPayload, ProtocolError> {
+    pub fn wait_with_timeout(self, timeout: Duration) -> Result<WorkerPayload, ProtocolError> {
+        self.wait_cancellable(timeout, &AtomicBool::new(false))
+    }
+    pub fn wait_cancellable(
+        mut self,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<WorkerPayload, ProtocolError> {
+        let mut committing = None;
         let start = Instant::now();
         let exit_status = loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                        self.discard_unpublished_artifacts();
-                        let stderr_tail = read_log_tail(&self.stderr_log_path);
-                        let _ = fs::remove_dir_all(&self.run_dir);
+                    let cancel = cancelled.load(Ordering::Acquire);
+                    if (cancel || start.elapsed() >= timeout) && committing.is_none() {
+                        match publication::claim(&self.run_dir.0) {
+                            Ok(true) => {
+                                let _ = self.child.kill();
+                                let _ = self.child.wait();
+                                let reason = if cancel {
+                                    ErrorCode::Cancelled
+                                } else {
+                                    ErrorCode::WorkerTimeout
+                                };
+                                let why = if cancel {
+                                    "cancelled".into()
+                                } else {
+                                    format!("timed out after {} ms", timeout.as_millis())
+                                };
+                                return Err(ProtocolError::new(
+                                    reason,
+                                    format!("worker '{}' {why} before publication", self.run_id),
+                                )
+                                .with_details(read_log_tail(&self.stderr_log_path)));
+                            }
+                            Ok(false) => committing = Some(Instant::now()),
+                            Err(e) => {
+                                return Err(ProtocolError::new(ErrorCode::IoError, e.to_string()))
+                            }
+                        }
+                    }
+                    // Once publication wins we wait for the real atomic worker response.
+                    // A crashed or stalled publisher cannot masquerade as success.
+                    if committing.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
                         return Err(ProtocolError::new(
                             ErrorCode::WorkerTimeout,
-                            format!(
-                                "worker '{}' timed out after {} ms and was terminated",
-                                self.run_id,
-                                timeout.as_millis()
-                            ),
-                        )
-                        .with_details(stderr_tail));
+                            format!("{} stopped responding during publication", self.run_id),
+                        ));
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
-                    self.discard_unpublished_artifacts();
-                    let _ = fs::remove_dir_all(&self.run_dir);
                     return Err(ProtocolError::new(
                         ErrorCode::InternalError,
                         format!("failed to poll worker '{}': {e}", self.run_id),
@@ -106,8 +146,6 @@ impl ActiveWorker {
 
         // Only a published atomic response file counts as valid output.
         if !self.response_path.is_file() {
-            self.discard_unpublished_artifacts();
-            let _ = fs::remove_dir_all(&self.run_dir);
             return Err(ProtocolError::new(
                 ErrorCode::WorkerExited,
                 format!(
@@ -119,13 +157,11 @@ impl ActiveWorker {
         }
 
         let raw = fs::read_to_string(&self.response_path).map_err(|e| {
-            self.discard_unpublished_artifacts();
             ProtocolError::new(
                 ErrorCode::IoError,
                 format!("failed to read worker response: {e}"),
             )
         })?;
-        let _ = fs::remove_dir_all(&self.run_dir);
 
         let resp: WorkerResponse = serde_json::from_str(&raw).map_err(|e| {
             ProtocolError::new(
@@ -135,6 +171,12 @@ impl ActiveWorker {
             .with_details(stderr_tail.clone())
         })?;
 
+        if resp.run_id != self.run_id {
+            return Err(ProtocolError::new(
+                ErrorCode::WorkerExited,
+                "response run_id mismatch",
+            ));
+        }
         if resp.ok {
             resp.payload.ok_or_else(|| {
                 ProtocolError::new(
@@ -164,18 +206,23 @@ impl ActiveWorker {
     }
 }
 
-fn read_log_tail(path: &Path) -> String {
-    match fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => {
-            let trimmed = s.trim();
-            if trimmed.len() > 2048 {
-                trimmed[trimmed.len() - 2048..].to_string()
-            } else {
-                trimmed.to_string()
-            }
+impl Drop for ActiveWorker {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        _ => String::new(),
+        #[cfg(windows)]
+        drop(self.job.take());
+        self.discard_unpublished_artifacts();
     }
+}
+
+fn read_log_tail(path: &Path) -> String {
+    let log = fs::read_to_string(path).unwrap_or_default();
+    let text = log.trim();
+    let start = text.ceil_char_boundary(text.len().saturating_sub(2048));
+    text[start..].to_owned()
 }
 
 /// Long-lived supervisor capable of running sequential isolated `vectis-worker` jobs
@@ -253,25 +300,55 @@ impl Supervisor {
     /// Generate a fresh unique `run_id`.
     pub fn next_run_id(&self, prefix: &str) -> String {
         let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{}-{seq}", std::process::id())
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{prefix}-{clock:x}-{}-{seq}", std::process::id())
     }
 
     /// Spawn an isolated worker process for `request` without blocking on completion.
     pub fn spawn(&self, request: &WorkerRequest) -> Result<ActiveWorker, ProtocolError> {
         let run_id = request.run_id().to_string();
+        vectis_protocol::validate_id(&run_id)?;
+        let base = match request {
+            WorkerRequest::SessionRun { request, .. }
+            | WorkerRequest::StreamRun { request, .. } => Some(request.snapshot_root.clone()),
+            WorkerRequest::SessionJob { input, .. } => Some(input.session.snapshot_root.clone()),
+            WorkerRequest::CameraCapture { request, .. } => {
+                vectis_protocol::validate_id(&request.snapshot_id)?;
+                match request.action {
+                    vectis_protocol::CaptureAction::Capture => Some(
+                        request
+                            .snapshot_root
+                            .join(&request.snapshot_id)
+                            .join("captures"),
+                    ),
+                    vectis_protocol::CaptureAction::Replay => Some(request.snapshot_root.clone()),
+                    _ => None,
+                }
+            }
+            WorkerRequest::Build { request, .. } => Some(request.build_dir.clone()),
+            _ => None,
+        };
         let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
         let run_dir = self.work_root.join(format!(
-            "run_{}_{}_{seq}",
+            "run_{}_{}_{}_{seq}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             std::process::id(),
             sanitize_id(&run_id)
         ));
-        fs::create_dir_all(&run_dir).map_err(|e| {
+        fs::create_dir(&run_dir).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::IoError,
                 format!("failed to create run directory {}: {e}", run_dir.display()),
             )
         })?;
 
+        let directory = RunDirectory(run_dir.clone());
         let request_path = run_dir.join("request.json");
         let response_path = run_dir.join("response.json");
         let stdout_log_path = run_dir.join("worker_stdout.log");
@@ -297,17 +374,33 @@ impl Supervisor {
             ProtocolError::new(ErrorCode::IoError, format!("create stderr log failed: {e}"))
         })?;
 
-        let child = Command::new(&self.worker_exe)
+        let mut cmd = Command::new(&self.worker_exe);
+        cmd.env(publication::JOB_DIR, &run_dir)
+            .env_remove(publication::BUILD_DIR);
+        if let WorkerRequest::Build { request, .. } = request {
+            cmd.env(
+                publication::BUILD_DIR,
+                request.build_dir.join(format!(
+                    ".{}.baking",
+                    run_dir.file_name().unwrap().to_string_lossy()
+                )),
+            );
+        }
+        cmd.stdin(Stdio::null()).env_remove(publication::START_GATE);
+        #[cfg(windows)]
+        cmd.stdin(Stdio::piped())
+            .env(publication::START_GATE, "1")
+            .env("TEMP", &run_dir)
+            .env("TMP", &run_dir);
+        let child = cmd
             .arg("--request")
             .arg(&request_path)
             .arg("--response")
             .arg(&response_path)
-            .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file))
             .spawn()
             .map_err(|e| {
-                let _ = fs::remove_dir_all(&run_dir);
                 ProtocolError::new(
                     ErrorCode::WorkerSpawnFailed,
                     format!("failed to spawn {}: {e}", self.worker_exe.display()),
@@ -318,22 +411,30 @@ impl Supervisor {
             WorkerRequest::HoldForKill {
                 staging_artifact, ..
             } => staging_artifact.clone(),
-            WorkerRequest::SessionRun { run_id, request } => Some(
-                request
-                    .snapshot_root
-                    .join(format!("snap-{run_id}-t{}.staging", request.target_tick)),
-            ),
-            _ => None,
+            WorkerRequest::Build { request, .. } => Some(request.build_dir.join(format!(
+                ".{}.baking",
+                run_dir.file_name().unwrap().to_string_lossy()
+            ))),
+            _ => base.map(|root| publication::stage_path(&root, &run_id, child.id())),
         };
 
-        Ok(ActiveWorker {
+        let active = ActiveWorker {
             run_id,
             child,
-            run_dir,
+            #[cfg(windows)]
+            job: None,
+            run_dir: directory,
             response_path,
             stderr_log_path,
             cleanup_staging,
-        })
+        };
+        #[cfg(windows)]
+        let active = {
+            let mut a = active;
+            a.job = Some(job::attach(&mut a.child)?);
+            a
+        };
+        Ok(active)
     }
 
     /// Execute a request end-to-end inside a fresh isolated worker process.
@@ -447,4 +548,27 @@ fn sanitize_id(id: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn m5_diagnostics_utf8() {
+    let path = env::temp_dir().join(format!("vectis-utf8-{}.log", std::process::id()));
+    for (source, expected) in [
+        ("中".repeat(683), "中".repeat(682)),
+        (format!("🏙{}", "x".repeat(2047)), "x".repeat(2047)),
+        (
+            format!("{}\r\n", "界".repeat(682) + "ok"),
+            "界".repeat(682) + "ok",
+        ),
+        ("a".repeat(4096), "a".repeat(2048)),
+        (" \n".to_owned(), String::new()),
+    ] {
+        fs::write(&path, &source).unwrap();
+        let tail = read_log_tail(&path);
+        assert_eq!(tail, expected);
+        assert!(tail.len() <= 2048 && source.trim().ends_with(&tail));
+    }
+    fs::remove_file(&path).unwrap();
+    assert!(read_log_tail(&path).is_empty());
 }

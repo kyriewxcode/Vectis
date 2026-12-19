@@ -137,79 +137,115 @@ pub fn compile_hlsl(
     target_profile: &str,
     include_dir: Option<&Path>,
 ) -> Result<Vec<u8>, ProtocolError> {
-    if !source_path.is_file() {
-        return Err(ProtocolError::new(
-            ErrorCode::ShaderCompileFailed,
-            format!("HLSL source file does not exist: {}", source_path.display()),
-        ));
+    HlslJob {
+        dxc,
+        source_path,
+        entry_point,
+        target_profile,
+        include_dir,
+        options: &["-HV", "2021", "-WX", "-Zi", "-Qembed_debug"].map(String::from),
     }
+    .compile()
+}
 
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let out_path = env::temp_dir().join(format!(
-        "vectis_dxc_{pid}_{id}_{entry_point}_{target_profile}.dxil"
-    ));
+/// DXC code generation and the dependency pass must use identical options.
+pub struct HlslJob<'a> {
+    pub dxc: &'a DxcToolInfo,
+    pub source_path: &'a Path,
+    pub entry_point: &'a str,
+    pub target_profile: &'a str,
+    pub include_dir: Option<&'a Path>,
+    pub options: &'a [String],
+}
 
-    let mut cmd = Command::new(&dxc.path);
-    cmd.arg("-T")
-        .arg(target_profile)
-        .arg("-E")
-        .arg(entry_point)
-        .arg("-HV")
-        .arg("2021")
-        .arg("-WX")
-        .arg("-Zi")
-        .arg("-Qembed_debug")
-        .arg("-Fo")
-        .arg(&out_path);
-
-    if let Some(inc) = include_dir {
-        cmd.arg("-I").arg(inc);
-    }
-
-    cmd.arg(source_path);
-
-    let output = cmd.output().map_err(|e| {
+impl HlslJob<'_> {
+    fn error(&self, message: &str) -> ProtocolError {
         ProtocolError::new(
             ErrorCode::ShaderCompileFailed,
-            format!("failed to execute dxc.exe: {e}"),
-        )
-    })?;
-
-    if !output.status.success() {
-        let _ = fs::remove_file(&out_path);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(ProtocolError::new(
-            ErrorCode::ShaderCompileFailed,
             format!(
-                "DXC compilation failed for {} ({entry_point} @ {target_profile})",
-                source_path.display()
+                "{message} for {} ({} @ {})",
+                self.source_path.display(),
+                self.entry_point,
+                self.target_profile
             ),
         )
-        .with_details(detail));
     }
 
-    let bytes = fs::read(&out_path).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::IoError,
-            format!("failed to read compiled DXIL {}: {e}", out_path.display()),
-        )
-    })?;
-    let _ = fs::remove_file(&out_path);
-
-    if bytes.is_empty() {
-        return Err(ProtocolError::new(
-            ErrorCode::ShaderCompileFailed,
-            format!(
-                "DXC produced empty DXIL output for {} ({entry_point})",
-                source_path.display()
-            ),
-        ));
+    fn run(&self, out: Option<&Path>) -> Result<Vec<u8>, ProtocolError> {
+        if !self.source_path.is_file() {
+            return Err(self.error("Missing HLSL source"));
+        }
+        let mut cmd = Command::new(&self.dxc.path);
+        cmd.arg("-T")
+            .arg(self.target_profile)
+            .arg("-E")
+            .arg(self.entry_point)
+            .args(self.options);
+        if let Some(inc) = self.include_dir {
+            cmd.arg("-I").arg(inc);
+        }
+        if let Some(path) = out {
+            cmd.arg("-Fo").arg(path);
+        } else {
+            cmd.arg("-M");
+        }
+        let output = cmd.arg(self.source_path).output().map_err(|e| {
+            self.error("Failed to execute DXC")
+                .with_details(e.to_string())
+        })?;
+        if !output.status.success() {
+            let detail = if output.stderr.is_empty() {
+                output.stdout
+            } else {
+                output.stderr
+            };
+            return Err(self
+                .error("DXC compilation failed")
+                .with_details(String::from_utf8_lossy(&detail).trim()));
+        }
+        Ok(output.stdout)
     }
 
-    Ok(bytes)
+    /// Ask DXC for the active include closure, honoring #if, macros and nested
+    /// searches. DXC emits one Makefile prerequisite per continuation line.
+    pub fn dependencies(&self) -> Result<Vec<PathBuf>, ProtocolError> {
+        let output = String::from_utf8(self.run(None)?)
+            .map_err(|_| self.error("Invalid UTF-8 in DXC dependencies"))?;
+        let (_, paths) = output.split_once(": ").ok_or_else(|| {
+            self.error("Invalid DXC dependency output")
+                .with_details(&output)
+        })?;
+        let files: Vec<_> = paths
+            .lines()
+            .map(|line| line.trim().trim_end_matches('\\').trim_end())
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if files.is_empty() {
+            return Err(self.error("DXC returned no dependencies"));
+        }
+        Ok(files)
+    }
+
+    pub fn compile(&self) -> Result<Vec<u8>, ProtocolError> {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let out = env::temp_dir().join(format!("vectis_dxc_{pid}_{id}.dxil"));
+        let result = self.run(Some(&out)).and_then(|_| {
+            fs::read(&out).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::IoError,
+                    format!("failed to read compiled DXIL {}: {e}", out.display()),
+                )
+            })
+        });
+        let _ = fs::remove_file(&out);
+        let bytes = result?;
+        if bytes.is_empty() {
+            return Err(self.error("DXC produced empty DXIL"));
+        }
+        Ok(bytes)
+    }
 }
 
 /// Resolve the `shaders/m0` directory from an explicit override, current working directory,

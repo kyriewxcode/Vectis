@@ -4,8 +4,12 @@
 //! This crate intentionally has zero DX12 or OS-GPU dependencies so tools and CPU
 //! tests can build and run independently.
 
+pub mod history;
+pub use history::*;
 pub mod m1;
 pub use m1::*;
+mod weather;
+pub use weather::{CloudTransition, Weather};
 
 use std::fmt;
 use std::path::PathBuf;
@@ -13,6 +17,19 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub fn validate_debug_flags(
+    enable_debug_layer: bool,
+    enable_gbv: bool,
+) -> Result<(), ProtocolError> {
+    if enable_gbv && !enable_debug_layer {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidArgument,
+            "GPU-based validation requires the Debug Layer (--gbv conflicts with --no-debug-layer)",
+        ));
+    }
+    Ok(())
+}
 
 /// Stable engine error codes shared across CLI, Supervisor, Worker, and MCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +45,7 @@ pub enum ErrorCode {
     IoError,
     WorkerSpawnFailed,
     WorkerTimeout,
+    Cancelled,
     WorkerExited,
     SnapshotExpired,
     RenderStateExpired,
@@ -51,6 +69,7 @@ impl fmt::Display for ErrorCode {
             Self::IoError => "IO_ERROR",
             Self::WorkerSpawnFailed => "WORKER_SPAWN_FAILED",
             Self::WorkerTimeout => "WORKER_TIMEOUT",
+            Self::Cancelled => "CANCELLED",
             Self::WorkerExited => "WORKER_EXITED",
             Self::SnapshotExpired => "SNAPSHOT_EXPIRED",
             Self::RenderStateExpired => "RENDER_STATE_EXPIRED",
@@ -173,6 +192,10 @@ pub struct DeviceCapabilities {
     pub supports_binding_tier_3: bool,
     pub supports_bindless_root_signature: bool,
     pub supports_bindless_compute_probe: bool,
+    #[serde(default)]
+    pub supports_mesh_shaders: bool,
+    #[serde(default)]
+    pub supports_dxr_1_1: bool,
     pub probe_error: Option<String>,
 }
 
@@ -282,6 +305,21 @@ pub struct RenderTriangleReport {
     pub all_checks_passed: bool,
 }
 
+/// One world-space camera sample per fixed 60 Hz tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamConfig {
+    pub mode: RunMode,
+    pub seed: u64,
+    pub track: Vec<[f64; 3]>,
+    pub radius: u32,
+    pub max_chunks: usize,
+    pub cpu_budget: u64,
+    #[serde(default)]
+    pub gpu_budget: u64,
+    pub timeout_ms: u64,
+}
+
 /// Requests sent from `vectis-supervisor` to an isolated `vectis-worker` process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -302,6 +340,25 @@ pub enum WorkerRequest {
         run_id: String,
         request: Box<SessionRunRequest>,
     },
+    Build {
+        run_id: String,
+        request: WorldBuildRequest,
+    },
+    CameraCapture {
+        run_id: String,
+        request: Box<CameraCaptureRequest>,
+    },
+    SessionJob {
+        run_id: String,
+        input: Box<ReplayInput>,
+        replay_log: Option<PathBuf>,
+    },
+    StreamRun {
+        run_id: String,
+        request: Box<SessionRunRequest>,
+        config: Box<StreamConfig>,
+        replay_log: Option<PathBuf>,
+    },
     /// Deterministic testing hook: signals readiness by writing `ready_file`, then
     /// writes an incomplete staging artifact and sleeps so a supervisor test can
     /// forcibly terminate the worker and verify `WORKER_EXITED` + recovery.
@@ -320,6 +377,10 @@ impl WorkerRequest {
             | Self::ListAdapters { run_id, .. }
             | Self::RenderTriangle { run_id, .. }
             | Self::SessionRun { run_id, .. }
+            | Self::Build { run_id, .. }
+            | Self::CameraCapture { run_id, .. }
+            | Self::SessionJob { run_id, .. }
+            | Self::StreamRun { run_id, .. }
             | Self::HoldForKill { run_id, .. } => run_id,
         }
     }
@@ -342,6 +403,12 @@ pub enum WorkerPayload {
     },
     SessionRun {
         report: Box<SessionRunReport>,
+    },
+    Build {
+        report: Box<WorldBuildReport>,
+    },
+    CameraCapture {
+        report: Box<CaptureReport>,
     },
     HoldCompleted {
         worker_pid: u32,

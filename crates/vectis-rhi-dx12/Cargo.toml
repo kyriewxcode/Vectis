@@ -9,8 +9,21 @@ workspace = true
 
 [dependencies]
 png.workspace = true
+vectis-dxc.workspace = true
 vectis-math.workspace = true
 vectis-protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+vectis-render.workspace = true
+vectis-world.workspace = true
+vectis-streaming.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+vectis-baker.workspace = true
+vectis-city.workspace = true

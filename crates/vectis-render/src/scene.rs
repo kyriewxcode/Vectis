@@ -1,0 +1,336 @@
+//! Data shared by the CPU reference and D3D12. Structured records correspond
+//! field-for-field to shaders/city.hlsl. All GPU addresses are camera relative.
+use anyhow::{ensure, Context, Result};
+use bytemuck::{Pod, Zeroable};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use vectis_math::{Camera, ChunkCoord, Frustum};
+use vectis_protocol::SnapshotEntityRecord;
+use vectis_streaming::io::{LoadedChunk, Resource};
+use vectis_world::{
+    load_asset_catalog, AssetCatalogManifest, GeometryAsset, LoadedTextureAsset, MaterialAsset,
+    WorldManifest,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub primitive: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Material {
+    pub factor: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub texture: u32,
+    pub sampler: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct Draw {
+    pub count: u32,
+    pub first: u32,
+    pub base: i32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct Instance {
+    pub position: [f32; 3],
+    pub chunk: u32,
+    pub scale: [f32; 3],
+    pub short_id: u32,
+    pub center: [f32; 3],
+    pub material_offset: u32,
+    pub extent: [f32; 3],
+    pub has_far: u32,
+    pub tint: [f32; 3],
+    pub pad: u32,
+    pub draws: [Draw; 2],
+}
+
+/// Two root constants followed immediately by D3D12_DRAW_INDEXED_ARGUMENTS.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct Command {
+    pub slot: u32,
+    pub lod: u32,
+    pub count: u32,
+    pub instances: u32,
+    pub first: u32,
+    pub base: i32,
+    pub start: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct ViewData {
+    pub rows: [[f32; 4]; 4],
+    pub planes: [[f32; 4]; 6],
+    pub lod: [f32; 4],
+    pub sun: [f32; 4],
+    pub counts: [u32; 4],
+    pub eye: [f32; 4],
+    pub right: [f32; 4],
+    pub up: [f32; 4],
+}
+
+impl Instance {
+    pub fn command(&self, slot: u32, lod: u32) -> Command {
+        let d = self.draws[lod as usize];
+        Command {
+            slot,
+            lod,
+            count: d.count,
+            instances: 1,
+            first: d.first,
+            base: d.base,
+            start: 0,
+        }
+    }
+    pub fn reference(&self, slot: u32, origins: &[[f32; 4]], f: &Frustum) -> Option<Command> {
+        let origin = origins[self.chunk as usize];
+        let center = std::array::from_fn(|i| origin[i] + self.center[i]);
+        f.classify(center, self.extent, self.has_far != 0)
+            .map(|lod| self.command(slot, lod))
+    }
+}
+
+pub struct Library {
+    pub root: PathBuf,
+    pub catalog: AssetCatalogManifest,
+    pub far: BTreeMap<String, String>,
+    /// Stable page-table key per geometry, including the coarse representation.
+    pub mesh_keys: BTreeMap<String, u32>,
+    pub mesh_pages: Vec<Vec<String>>,
+    pub chunks: Vec<ChunkCoord>,
+    pub chunk_size: f64,
+    pub sun: [f64; 2],
+    pub ids: BTreeMap<String, u32>,
+}
+
+impl Library {
+    pub fn open(root: &Path, world: &WorldManifest) -> Result<Self> {
+        let catalog = load_asset_catalog(root, &world.world_revision)?;
+        let mut pages = BTreeMap::<&str, BTreeMap<usize, String>>::new();
+        for dep in world
+            .dependencies
+            .iter()
+            .filter(|d| d.kind == "meshlet_page")
+        {
+            let (geometry, page) = dep
+                .name
+                .split_once('.')
+                .context("invalid meshlet page key")?;
+            ensure!(
+                dep.sha256.len() == 64
+                    && dep.sha256.bytes().all(|x| x.is_ascii_hexdigit())
+                    && dep.path
+                        == Path::new("shared/meshlets").join(format!("{}.vpage", dep.sha256)),
+                "invalid meshlet page digest or path"
+            );
+            ensure!(
+                pages
+                    .entry(geometry)
+                    .or_default()
+                    .insert(page.parse()?, dep.sha256.clone())
+                    .is_none(),
+                "duplicate page in meshlet LOD"
+            );
+        }
+        let mut mesh_keys = BTreeMap::new();
+        let mut mesh_pages = Vec::new();
+        for (geometry, chain) in pages {
+            ensure!(
+                chain.keys().copied().eq(0..chain.len()),
+                "incomplete meshlet LOD"
+            );
+            mesh_keys.insert(geometry.to_owned(), u32::try_from(mesh_pages.len())?);
+            mesh_pages.push(chain.into_values().collect());
+        }
+        let far = world
+            .dependencies
+            .iter()
+            .filter(|d| d.kind == "lod_geometry")
+            .map(|d| (d.name.clone(), d.sha256.clone()))
+            .collect();
+        let mut chunks = world.chunks.clone();
+        chunks.sort();
+        ensure!(
+            world.entity_chunk_index.len() < u32::MAX as usize,
+            "too many IDs"
+        );
+        let ids = world
+            .entity_chunk_index
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), (i + 1) as u32))
+            .collect();
+        Ok(Self {
+            mesh_keys,
+            mesh_pages,
+            root: root.into(),
+            catalog,
+            far,
+            chunks,
+            chunk_size: world.chunk_size,
+            sun: world.sun_angle_deg,
+            ids,
+        })
+    }
+    pub fn origins(&self, camera: &Camera) -> Vec<[f32; 4]> {
+        self.chunks
+            .iter()
+            .map(|c| {
+                let [x, y, z] = c.relative_origin_f32(self.chunk_size, camera.position);
+                [x, y, z, 0.]
+            })
+            .collect()
+    }
+    pub fn instance(
+        &self,
+        e: &SnapshotEntityRecord,
+        material_offset: u32,
+        detail: Draw,
+        far: Option<Draw>,
+    ) -> Result<Instance> {
+        let origin = e.home_chunk.origin(self.chunk_size);
+        let binding = self
+            .catalog
+            .assets
+            .get(&e.asset)
+            .context("missing asset binding")?;
+        ensure!(
+            binding.shared_mesh_hash == e.mesh_hash,
+            "mesh mismatch for {}",
+            e.entity_id
+        );
+        let data = Instance {
+            position: (e.position - origin).to_f32_array(),
+            chunk: self
+                .chunks
+                .binary_search(&e.home_chunk)
+                .ok()
+                .context("unknown home chunk")? as u32,
+            scale: e.half_extents.to_f32_array(),
+            short_id: *self.ids.get(&e.entity_id).context("unregistered entity")?,
+            center: (e.aabb.center() - origin).to_f32_array(),
+            material_offset,
+            extent: e.aabb.half_extents().to_f32_array(),
+            has_far: u32::from(far.is_some()),
+            tint: e.color,
+            pad: 0,
+            draws: [detail, far.unwrap_or(detail)],
+        };
+        ensure!(
+            [
+                data.position,
+                data.scale,
+                data.center,
+                data.extent,
+                data.tint
+            ]
+            .into_iter()
+            .flatten()
+            .all(f32::is_finite)
+                && data.scale.iter().all(|&x| x > 0.),
+            "invalid instance transform {}",
+            e.entity_id
+        );
+        Ok(data)
+    }
+}
+
+/// Borrow resident payloads for the duration of an upload. No long-lived CPU
+/// texture cache in the renderer. The scheduler controls their lifetime.
+#[derive(Default)]
+pub struct Sources<'a> {
+    pub geo: BTreeMap<&'a str, &'a GeometryAsset>,
+    pub tex: BTreeMap<&'a str, &'a LoadedTextureAsset>,
+    pub mat: BTreeMap<&'a str, &'a MaterialAsset>,
+}
+impl<'a> Sources<'a> {
+    pub fn from_chunks(chunks: &'a BTreeMap<ChunkCoord, LoadedChunk>) -> Self {
+        let mut s = Self::default();
+        for chunk in chunks.values() {
+            for r in chunk.resources.values() {
+                match r.as_ref() {
+                    Resource::Geometry(g) => {
+                        s.geo.insert(&g.asset.geometry_hash, &g.asset);
+                    }
+                    Resource::Texture(t) => {
+                        s.tex.insert(&t.metadata.texture_hash, t);
+                    }
+                    Resource::Material(m) => {
+                        s.mat.insert(&m.material_hash, m);
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Preserve indexed reuse inside a primitive. Split any vertices shared across
+/// material boundaries to make the primitive index unambiguous in the shader.
+pub fn mesh_data(g: &GeometryAsset) -> Result<(Vec<Vertex>, Vec<u32>)> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::with_capacity(g.indices.len());
+    for (primitive, range) in g.submeshes.iter().enumerate() {
+        let first = range.first_index as usize;
+        let end = first + range.index_count as usize;
+        ensure!(
+            first == indices.len() && end <= g.indices.len() && range.index_count.is_multiple_of(3),
+            "invalid primitive index range"
+        );
+        let mut remap = BTreeMap::new();
+        for &index in &g.indices[first..end] {
+            let v = g
+                .vertices
+                .get(index as usize)
+                .context("index outside vertex buffer")?;
+            indices.push(*remap.entry(index).or_insert_with(|| {
+                let id = vertices.len() as u32;
+                vertices.push(Vertex {
+                    position: v.position,
+                    normal: v.normal,
+                    uv: v.uv0,
+                    primitive: primitive as u32,
+                });
+                id
+            }));
+        }
+    }
+    ensure!(
+        !indices.is_empty() && indices.len() == g.indices.len(),
+        "uncovered indices"
+    );
+    Ok((vertices, indices))
+}
+
+#[test]
+fn m3_scene_layout() {
+    use std::mem::{offset_of, size_of};
+    assert_eq!(size_of::<Instance>(), 112);
+    assert_eq!(offset_of!(Instance, chunk), 12);
+    assert_eq!(offset_of!(Instance, short_id), 28);
+    assert_eq!(offset_of!(Instance, center), 32);
+    assert_eq!(offset_of!(Instance, extent), 48);
+    assert_eq!(offset_of!(Instance, draws), 80);
+    assert_eq!(size_of::<Vertex>(), 36);
+    assert_eq!(offset_of!(Vertex, primitive), 32);
+    assert_eq!(size_of::<Material>(), 32);
+    assert_eq!(offset_of!(Material, texture), 24);
+    assert_eq!(size_of::<Command>(), 28);
+    assert_eq!(offset_of!(Command, count), 8);
+    assert_eq!(offset_of!(Command, base), 20);
+    assert_eq!(size_of::<ViewData>(), 256);
+    assert_eq!(offset_of!(ViewData, counts), 192);
+}
