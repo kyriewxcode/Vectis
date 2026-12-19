@@ -1,0 +1,21 @@
+//! DirectX 12 Ultimate RHI, Windows SDK DXC discovery, adapter enumeration,
+//! capability probing, DRED diagnostics, and M0 headless offscreen rendering.
+
+#[cfg(windows)]
+pub mod adapter;
+#[cfg(windows)]
+pub mod device;
+#[cfg(windows)]
+pub mod dxc;
+#[cfg(windows)]
+pub mod offscreen;
+
+#[cfg(windows)]
+pub use adapter::{enumerate_adapters, probe_adapter_capabilities, select_adapter};
+#[cfg(windows)]
+pub use dxc::{compile_hlsl, discover_dxc, resolve_m0_shader_dir};
+#[cfg(windows)]
+pub use offscreen::{
+    render_m0_triangle, run_bindless_compute_probe, BACKGROUND_RGBA, COMPUTE_PROBE_MAGIC,
+    FOREGROUND_RGBA,
+};

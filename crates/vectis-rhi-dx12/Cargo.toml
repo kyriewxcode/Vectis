@@ -1,0 +1,15 @@
+[package]
+name = "vectis-rhi-dx12"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+png.workspace = true
+vectis-protocol.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

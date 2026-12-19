@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vectis-protocol",
+    "crates/vectis-rhi-dx12",
+    "crates/vectis-supervisor",
+    "crates/vectis-app",
+    "crates/vectis-cli",
+]
+
+[workspace.package]
+version = "0.1.0-m0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+vectis-protocol = { path = "crates/vectis-protocol" }
+vectis-rhi-dx12 = { path = "crates/vectis-rhi-dx12" }
+vectis-supervisor = { path = "crates/vectis-supervisor" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }

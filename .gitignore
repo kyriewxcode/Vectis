@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Vectis runtime/diagnostic outputs
+/out/
+/artifacts/
+*.png
+*.vchunk
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.pdb
+*.log

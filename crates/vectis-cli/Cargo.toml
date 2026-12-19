@@ -1,0 +1,18 @@
+[package]
+name = "vectis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "vectis"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+vectis-protocol.workspace = true
+vectis-supervisor.workspace = true
