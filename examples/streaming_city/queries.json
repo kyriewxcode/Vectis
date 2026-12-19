@@ -1,0 +1,10 @@
+[
+  {
+    "kind": "overlap_all",
+    "region": {
+      "min": { "x": 250, "y": -1, "z": 126 },
+      "max": { "x": 264, "y": 100, "z": 130 }
+    }
+  },
+  { "kind": "floating", "entity_id": "city_A", "tolerance": 0.01, "support_range": 0.5 }
+]

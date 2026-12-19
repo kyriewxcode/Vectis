@@ -1,0 +1,14 @@
+[
+  {
+    "name": "city",
+    "camera": {
+      "position": { "x": 256.0, "y": 100.0, "z": 128.0 },
+      "forward": { "x": 0.0, "y": -1.0, "z": 0.0 },
+      "up": { "x": 0.0, "y": 0.0, "z": -1.0 },
+      "ortho_width": 32.0, "ortho_height": 32.0,
+      "near_plane": 0.1, "far_plane": 500.0
+    },
+    "width": 512, "height": 512,
+    "channels": ["rgb", "entity_id", "wireframe_bounds"]
+  }
+]
