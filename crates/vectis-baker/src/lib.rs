@@ -3,6 +3,7 @@
 //! immutable `.vchunk` static instance tables, provenance indices, and atomically
 //! published `WorldManifest` revisions.
 
+pub mod cluster_lod;
 mod lod;
 pub mod meshlet;
 mod shaders;
@@ -460,7 +461,7 @@ fn write_staged_artifacts(
         );
     }
 
-    // 3. Separated geometry artifacts (`.vgeom` framed binary v2)
+    // 3. Separated geometry artifacts (`.vgeom` framed binary v2/v3)
     for (geom_hash, geom_asset) in &staged.geometries {
         let geom_path = shared_geometry_path(build_dir, geom_hash);
         let disk_bytes = if !full_rebake && geom_path.is_file() {

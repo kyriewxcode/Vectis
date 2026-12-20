@@ -9,6 +9,7 @@ static const uint V05_FLAG_LOCAL_LIGHTS_ACTIVE = 1u << 4u;
 static const uint V05_IBL_FLAG_SPLIT_SUM = 1u << 0u;
 
 static const float V05_GOLDEN_ANGLE = 2.39996323;
+static const float CSM_BLEND_START = 0.87;
 
 float ignHash(float2 screenPos) {
     return frac(52.9829189 * frac(dot(floor(screenPos), float2(0.06711056, 0.00583715))));
@@ -41,6 +42,24 @@ float2 tileOrigin(uint level) {
     return float2(level & 1u, level >> 1u);
 }
 
+// Sweep the caster towards possible receivers, clipping the interval of
+// distances against the four side planes. An offscreen caster can still
+// shadow visible pixels. SkyPS also draws ground beyond the far clip plane.
+bool shadowCanReachView(float3 center, float3 extent, float guard) {
+    float enter = 0.0, leave = 3.4e38;
+    // Enclose both axes of the filter footprint in world coordinates.
+    float3 padded = extent + 1.415 * guard + 1e-5 * (1.0 + abs(center));
+    [unroll] for (uint i = 0u; i < 4u; ++i) {
+        float4 plane = planes[i];
+        float d = dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), padded);
+        float slope = dot(plane.xyz, sun.xyz);
+        // Ignore nearly parallel planes rather than risk a false rejection.
+        if (slope > 1e-5) leave = min(leave, d / slope);
+        if (slope < -1e-5) enter = max(enter, d / slope);
+    }
+    return enter <= leave + 1e-4 * max(1.0, enter);
+}
+
 [numthreads(64, 1, 1)]
 void SunCull(uint3 id : SV_DispatchThreadID) {
     if (id.x >= counts.x) return;
@@ -52,13 +71,34 @@ void SunCull(uint3 id : SV_DispatchThreadID) {
         dot(inst.extent, abs(lightEast.xyz)),
         dot(inst.extent, abs(lightNorth.xyz))
     );
+    float taps = (v05Diag.z & V05_FLAG_SOFT_SHADOWS) != 0u
+        ? max(2.5, v05SunShadow.w) : 2.0;
     [unroll] for (uint level = 0u; level < 4u; ++level) {
         float4 c = cascades[level];
         if (any((abs(center - c.xy) - size) * c.z > 1.00001)) continue;
+        float guard = (taps + 2.0) * c.w + min(1.45 * c.w, 0.65);
+        if (!shadowCanReachView(p, inst.extent, guard)) continue;
+        // A receiver strictly inside the previous cascade's unblended core
+        // never samples this tile. Keep the full footprint of the coarser
+        // tile's normal offset, blocker/filter taps, bilinear and rounding.
+        if (level > 0u) {
+            float4 inner = cascades[level - 1u];
+            if (all((abs(center - inner.xy) + size + guard) * inner.z < CSM_BLEND_START))
+                continue;
+        }
         uint i;
         stats.InterlockedAdd(0, 1, i);
         // At most four commands per resident slot, one per atlas tile.
+#ifdef VECTIS_PACKED_SCENE
+        // Packed far draws contain only shadow indices. Keep the near tile
+        // exact and limit the world-space root error to a fraction of a
+        // shadow texel. This test is independent of camera visibility/Hi-Z.
+        float rootError = asfloat(inst.farMesh.reserved);
+        bool useFar = level > 0u && clusterLodError > 0.0 && inst.farMesh.count != 0u
+            && rootError > 0.0 && rootError <= min(clusterLodError, 0.75) * c.w;
+#else
         bool useFar = inst.hasFar != 0u && max(size.x, size.y) < 3.0 * c.w;
+#endif
         DrawRange draw = inst.nearMesh;
         if (useFar) draw = inst.farMesh;
         Command outCmd = { slot, (level << 1u) | (uint)useFar, draw.count, 1u, draw.first, draw.base, 0u };
@@ -71,6 +111,7 @@ struct SunVertex {
     float4 edges : SV_ClipDistance0;
     float2 uv0 : TEXCOORD0;
     float2 uv1 : TEXCOORD1;
+    float alpha : COLOR;
     nointerpolation uint mid : MATERIAL;
 };
 
@@ -78,7 +119,7 @@ SunVertex SunVS(uint id : SV_VertexID) {
     Instance inst = instances[drawSlot];
     uint level = drawLod >> 1u;
     uint first = (drawLod & 1u) != 0u ? inst.farMesh.base : inst.nearMesh.base;
-    Vertex v = vertices[first + id];
+    Vertex v = fetchVertex(first + id);
     float3 p = origins[inst.chunk].xyz
         + (inst.position + quatRotate(inst.rotation, v.position * inst.scale));
     float2 xy = lightClip(p, level);
@@ -87,12 +128,13 @@ SunVertex SunVS(uint id : SV_VertexID) {
     o.clip = float4(0.5 * xy + (tileOrigin(level) - 0.5) * float2(1.0, -1.0), lightDepth(p), 1.0);
     o.uv0 = v.uv0;
     o.uv1 = v.uv1;
+    o.alpha = vertexColor(v).a;
     o.mid = bindings[inst.materialOffset + v.primitive];
     return o;
 }
 
 void SunPS(SunVertex i) {
-    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
+    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1, i.alpha);
 }
 
 // Clamped bilinear depth comparison strictly inside [tileMin, tileMax].
@@ -235,9 +277,9 @@ float sunlight(float3 p, float3 n, float2 screenPos) {
     }
     if (chosen >= 4u) return 1.0;
     float visibility = sunlightLevel(p, n, chosen, screenPos, soft);
-    if (edgeM > 0.87) {
+    if (edgeM > CSM_BLEND_START) {
         float next = chosen < 3u ? sunlightLevel(p, n, chosen + 1u, screenPos, soft) : 1.0;
-        visibility = lerp(visibility, next, smoothstep(0.87, 0.985, edgeM));
+        visibility = lerp(visibility, next, smoothstep(CSM_BLEND_START, 0.985, edgeM));
     }
     return visibility;
 }
@@ -296,7 +338,7 @@ SunVertex SpotShadowVS(uint id : SV_VertexID) {
     Instance inst = instances[drawSlot];
     uint s = drawLod >> 1u;
     uint first = (drawLod & 1u) != 0u ? inst.farMesh.base : inst.nearMesh.base;
-    Vertex v = vertices[first + id];
+    Vertex v = fetchVertex(first + id);
     float3 p = origins[inst.chunk].xyz
         + (inst.position + quatRotate(inst.rotation, v.position * inst.scale));
     float4 p4 = float4(p, 1.0);
@@ -323,6 +365,7 @@ SunVertex SpotShadowVS(uint id : SV_VertexID) {
     );
     o.uv0 = v.uv0;
     o.uv1 = v.uv1;
+    o.alpha = vertexColor(v).a;
     o.mid = bindings[inst.materialOffset + v.primitive];
     return o;
 }

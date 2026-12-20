@@ -28,6 +28,9 @@ vectis-supervisor.workspace = true
 vectis-world.workspace = true
 
 [dev-dependencies]
+bytemuck.workspace = true
+half = "2"
+sha2.workspace = true
 tempfile.workspace = true
 png.workspace = true
 

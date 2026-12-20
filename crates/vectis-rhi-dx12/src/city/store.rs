@@ -1,7 +1,10 @@
 //! Static records use fenced ranges in persistent GPU-visible upload heaps.
 //! Sampled textures use individual DEFAULT resources and transient copy sources.
 use super::*;
+pub(super) mod boot;
 use bytemuck::Pod;
+#[path = "full_scene.rs"]
+mod full_scene;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use vectis_render::retire::{Fences, Retirement};
@@ -214,7 +217,16 @@ pub(super) struct Storage {
     pub library: Library,
     dxc: DxcToolInfo,
     arenas: [Arena; 5],
+    packed_geometry: Option<[ID3D12Resource; 2]>,
+    /// Static scenes share one immutable index-only hierarchy across all views.
+    pub(super) packed_lod: Option<mesh::Flight>,
+    pub(super) packed_pages: Option<mesh::packed::Index>,
+    pub(super) render_pack: Option<boot::Pack>,
+    pub(super) mesh_boot: mesh::boot::Prefetch,
     textures: BTreeMap<String, Image>,
+    hd: Option<mips::HdManifest>,
+    pub(super) vt: Option<vt::Runtime>,
+    material_anisotropy: u32,
     samplers: BTreeMap<TextureSamplerDesc, u32>,
     next_sampler: u32,
     pub fxaa_sampler: u32,
@@ -231,9 +243,11 @@ pub(super) struct Storage {
     descriptors: FreeList,
     meshes: BTreeMap<String, Mesh>,
     materials: BTreeMap<String, Range>,
-    mask_materials: HashSet<u32>,
+    material_alpha: HashMap<u32, u32>,
     bindings: BTreeMap<String, Range>,
-    binding_offset_has_mask: BTreeMap<u32, bool>,
+    // Sparse OR of MASK and BLEND flags across all primitives in each binding.
+    binding_alpha: BTreeMap<u32, u32>,
+    pub(super) blend_instances: Vec<(u32, Instance)>,
     // A revision fixes the transform of each persistent ID.
     pub records: BTreeMap<String, (u32, Instance)>,
     pub rotations: BTreeMap<String, [f64; 4]>,
@@ -241,6 +255,8 @@ pub(super) struct Storage {
     pub entities: Vec<SnapshotEntityRecord>,
     pub resident: Vec<ChunkCoord>,
     pub active: ID3D12Resource,
+    /// Version of the published active slots, including same-ID replacements.
+    pub active_revision: u64,
     staged: Vec<Upload>,
     retired: Retirement<Allocation>,
     pub stats: MemoryStats,
@@ -248,8 +264,54 @@ pub(super) struct Storage {
     budget: u64,
     last: Fences,
 }
+pub(super) struct Inputs {
+    pub library: Library,
+    hd: Option<mips::HdManifest>,
+    pack: Option<boot::Pack>,
+    excluded: BTreeSet<String>,
+}
+impl Inputs {
+    pub fn open(library: Library) -> Result<Self> {
+        let mut hd = mips::HdManifest::from_env()?;
+        let mut pack = None;
+        let mut excluded = BTreeSet::new();
+        if let Some(hd) = hd.as_mut().filter(|_| vt::enabled()) {
+            pack = boot::Pack::open(&library);
+            // If any material uses non-repeating sampling, retain the complete
+            // native mip chain for all bindings of that image.
+            for hash in library.catalog.materials.keys() {
+                let owned;
+                let m = if let Some(pack) = &pack {
+                    &pack.materials[hash]
+                } else {
+                    owned = world::load_and_validate_material_asset(&library.root, hash)?.0;
+                    &owned
+                };
+                for (_, b) in m.all_texture_bindings() {
+                    if b.sampler != TextureSamplerDesc::default() {
+                        excluded.insert(b.texture_hash.clone());
+                    }
+                }
+            }
+            hd.preload_tails(&library.catalog, &excluded)?;
+        }
+        Ok(Self {
+            library,
+            hd,
+            pack,
+            excluded,
+        })
+    }
+}
 impl Storage {
-    pub fn new(d: &ID3D12Device, dxc: DxcToolInfo, library: Library, budget: u64) -> Result<Self> {
+    pub fn new(d: &ID3D12Device, dxc: DxcToolInfo, inputs: Inputs, budget: u64) -> Result<Self> {
+        let Inputs {
+            library,
+            hd,
+            pack,
+            excluded,
+        } = inputs;
+        let startup = std::time::Instant::now();
         let count = library.ids.len().max(1) as u64;
         let cat = &library.catalog;
         // Size vertex & index arenas accurately from ArtifactRefEntry counts (V0.4 Bistro scale).
@@ -319,7 +381,15 @@ impl Storage {
             library,
             dxc,
             arenas,
+            packed_geometry: None,
+            packed_lod: None,
+            packed_pages: None,
+            render_pack: pack,
+            mesh_boot: Default::default(),
             textures: BTreeMap::new(),
+            material_anisotropy: if hd.is_some() { 16 } else { 8 },
+            vt: None,
+            hd,
             samplers: BTreeMap::new(),
             next_sampler: 0,
             fxaa_sampler: 0,
@@ -334,7 +404,7 @@ impl Storage {
             texture_heap: Heap::new(
                 d,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                num_tex + lighting::LIGHT_VIEWS + VIEW_EXTRA_SRVS + page_count,
+                num_tex + lighting::LIGHT_VIEWS + VIEW_EXTRA_SRVS + page_count + vt::DESCRIPTORS,
                 true,
                 "scene textures",
             )?,
@@ -348,15 +418,17 @@ impl Storage {
             descriptors: FreeList::new(num_tex),
             meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
-            mask_materials: HashSet::new(),
+            material_alpha: HashMap::new(),
             bindings: BTreeMap::new(),
-            binding_offset_has_mask: BTreeMap::new(),
+            binding_alpha: BTreeMap::new(),
+            blend_instances: Vec::new(),
             records: BTreeMap::new(),
             rotations: BTreeMap::new(),
             collision_debug: Default::default(),
             entities: Vec::new(),
             resident: Vec::new(),
             active,
+            active_revision: 0,
             staged: Vec::new(),
             retired: Retirement::default(),
             stats: MemoryStats {
@@ -368,6 +440,23 @@ impl Storage {
             budget,
             last: Fences::default(),
         };
+        if vt::enabled() && storage.hd.is_some() {
+            if std::env::var_os("VECTIS_STARTUP_LOG").is_some() {
+                eprintln!(
+                    "  DX12 arenas ready ({:.3}s)",
+                    startup.elapsed().as_secs_f64()
+                );
+            }
+            let base = num_tex + lighting::LIGHT_VIEWS + VIEW_EXTRA_SRVS + page_count;
+            let mut runtime = if storage.render_pack.is_some() {
+                vt::Runtime::planned(d, base, num_tex)?
+            } else {
+                vt::Runtime::new(d, &storage.texture_heap, base, num_tex)?
+            };
+            runtime.excluded = excluded;
+            storage.reserve(runtime.atlas_budget_bytes())?;
+            storage.vt = Some(runtime);
+        }
         // Pre-register engine samplers in Appendix A.3 slots 0..3:
         // 0: FXAA linear clamp, 1: equirectangular HDRI, 2: IBL BRDF LUT, 3: IBL cubemap trilinear.
         storage.fxaa_sampler = storage.sampler(
@@ -421,13 +510,18 @@ impl Storage {
             a(INSTANCE),
             addr(&self.active),
             addr(origins),
-            a(VERTEX),
+            self.packed_geometry
+                .as_ref()
+                .map_or_else(|| a(VERTEX), |g| addr(&g[0])),
             a(MATERIAL),
             a(BINDING),
         ]
     }
     pub fn index_view(&self) -> D3D12_INDEX_BUFFER_VIEW {
-        let r = &self.arenas[INDEX].buf;
+        let r = self
+            .packed_geometry
+            .as_ref()
+            .map_or(&self.arenas[INDEX].buf, |g| &g[1]);
         D3D12_INDEX_BUFFER_VIEW {
             BufferLocation: addr(r),
             SizeInBytes: unsafe { r.GetDesc().Width } as u32,
@@ -439,6 +533,29 @@ impl Storage {
             .values()
             .find(|m| m.vb.start == base as u32)
             .map(|m| m.vb.length)
+    }
+    pub(super) fn is_packed_scene(&self) -> bool {
+        self.packed_geometry.is_some()
+    }
+    pub(super) fn has_mesh_hierarchy(&self) -> bool {
+        self.packed_lod.is_some()
+            || self
+                .library
+                .cluster_lods
+                .iter()
+                .any(|nodes| !nodes.is_empty())
+    }
+    pub fn vt_stats(&self, d: &ID3D12Device) -> Option<vt::VtStats> {
+        self.vt.as_ref().map(|vt| {
+            vt.stats(
+                d,
+                self.textures.len(),
+                self.textures
+                    .values()
+                    .map(|i| i.upload.allocation_bytes)
+                    .sum(),
+            )
+        })
     }
     fn reserve(&mut self, n: u64) -> Result<()> {
         ensure!(
@@ -494,7 +611,11 @@ impl Storage {
             AddressV: address(key.wrap_t),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-            MaxAnisotropy: if min && mag && linear_mip { 8 } else { 1 },
+            MaxAnisotropy: if min && mag && linear_mip {
+                self.material_anisotropy
+            } else {
+                1
+            },
             MaxLOD: if has_mip { f32::MAX } else { 0. },
             ..Default::default()
         };
@@ -503,15 +624,12 @@ impl Storage {
         Ok(id)
     }
 
-    pub(super) fn instance_has_alpha_mask(&self, inst: &Instance) -> bool {
-        self.binding_offset_has_mask
-            .get(&inst.material_offset)
-            .copied()
-            .unwrap_or(false)
+    pub(super) fn instance_has_alpha(&self, inst: &Instance) -> bool {
+        self.binding_alpha.contains_key(&inst.material_offset)
     }
 
-    pub(super) fn any_alpha_mask(&self) -> bool {
-        self.binding_offset_has_mask.values().any(|&v| v)
+    pub(super) fn any_alpha(&self) -> bool {
+        !self.binding_alpha.is_empty()
     }
 
     pub(super) fn has_cached_hdri(&self, path: &Path) -> bool {
@@ -705,36 +823,99 @@ impl Storage {
         textures: Vec<(String, ChunkCoord)>,
         sources: &Sources<'_>,
     ) -> Result<()> {
+        let count = textures.len();
+        let trace = count >= 512 && std::env::var_os("VECTIS_STARTUP_LOG").is_some();
+        let start = std::time::Instant::now();
         let mut pending = textures.into_iter();
+        let mut tails = Vec::new().into_iter();
+        let mut next_report = 0;
         while !pending.as_slice().is_empty() {
+            // Read small mip tails in parallel. Keep the descriptor order stable
+            // and bound temporary data even when streaming a whole city block.
+            if let Some(vt) = &self.vt {
+                if tails.len() == 0 {
+                    let entries = pending.as_slice();
+                    let hd = self.hd.as_ref().context("VT requires a BC7 manifest")?;
+                    let catalog = &self.library.catalog.textures;
+                    let excluded = &vt.excluded;
+                    if trace && count - entries.len() >= next_report {
+                        eprintln!(
+                            "  VT mip tails {}/{} ({:.2}s)",
+                            count - entries.len(),
+                            count,
+                            start.elapsed().as_secs_f64()
+                        );
+                        next_report += 1024;
+                    }
+                    tails = vt_source::parallel_read(
+                        &entries[..entries.len().min(512)],
+                        |(hash, _)| {
+                            let meta = catalog.get(hash).context("missing VT catalog entry")?;
+                            ensure!(
+                                meta.sha256 == *hash && meta.width != 0 && meta.height != 0,
+                                "invalid VT binding {hash}"
+                            );
+                            if excluded.contains(hash) {
+                                return Ok(None);
+                            }
+                            hd.read_tail(hash, meta.color_space == world::ColorSpace::Srgb)
+                                .map(Some)
+                        },
+                    )?
+                    .into_iter();
+                }
+            }
             let mut bytes = Vec::new();
             let mut batch = Vec::new();
             let mut total = 0;
             for (hash, chunk) in pending.by_ref() {
                 let owned;
-                let t = if let Some(t) = sources.tex.get(hash.as_str()) {
-                    *t
+                let t = if self.vt.is_some() {
+                    None
+                } else if let Some(t) = sources.tex.get(hash.as_str()) {
+                    Some(*t)
                 } else {
                     owned = world::load_and_validate_texture_asset(&self.library.root, &hash)?;
-                    &owned
+                    Some(&owned)
                 };
-                let m = &t.metadata;
-                ensure!(hash == m.texture_hash, "texture binding mismatch");
-                let format = match m.color_space {
-                    world::ColorSpace::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                    world::ColorSpace::Linear => DXGI_FORMAT_R8G8B8A8_UNORM,
+                let srgb = if let Some(t) = t {
+                    let m = &t.metadata;
+                    ensure!(hash == m.texture_hash, "texture binding mismatch");
+                    ensure!(m.width != 0 && m.height != 0, "empty texture");
+                    m.color_space == world::ColorSpace::Srgb
+                } else {
+                    self.library.catalog.textures[&hash].color_space == world::ColorSpace::Srgb
                 };
-                ensure!(m.width != 0 && m.height != 0, "empty texture");
-                let mut desc = texture_desc(m.width, m.height, format, D3D12_RESOURCE_FLAG_NONE);
-                desc.MipLevels = (m.width.max(m.height).ilog2() + 1) as u16;
-                let texture = allocate(
-                    d,
-                    &desc,
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    &hash,
-                )?;
-                let allocation = size(d, &texture);
+                let (desc, bc7, virtual_image) =
+                    if let Some((image, pixels)) = tails.next().flatten() {
+                        (vt::tail_desc(&image), Some(pixels), Some(image))
+                    } else if let Some(hd) = &self.hd {
+                        let (desc, pixels) = hd.read(&hash, srgb)?;
+                        (desc, Some(pixels), None)
+                    } else {
+                        let m = &t.context("missing RGBA8 texture")?.metadata;
+                        let format = match m.color_space {
+                            world::ColorSpace::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                            world::ColorSpace::Linear => DXGI_FORMAT_R8G8B8A8_UNORM,
+                        };
+                        let mut desc =
+                            texture_desc(m.width, m.height, format, D3D12_RESOURCE_FLAG_NONE);
+                        desc.MipLevels = (m.width.max(m.height).ilog2() + 1) as u16;
+                        (desc, None, None)
+                    };
+                let (texture, allocation) = if let Some(vt) = &mut self.vt {
+                    vt.allocate_tail(d, &desc)?
+                } else {
+                    let texture = allocate(
+                        d,
+                        &desc,
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        &hash,
+                    )?;
+                    let allocation = size(d, &texture);
+                    (texture, allocation)
+                };
                 total += allocation;
                 ensure!(
                     total <= self.budget.saturating_sub(self.stats.bytes),
@@ -742,16 +923,20 @@ impl Storage {
                     self.stats.bytes,
                     self.budget
                 );
-                let data = mips::prepare(
-                    d,
-                    &texture,
-                    &t.rgba8_pixels,
-                    m.color_space == world::ColorSpace::Srgb,
-                    &mut bytes,
-                )?;
-                batch.push((hash, chunk, texture, allocation, data));
+                let data = if let Some(pixels) = bc7 {
+                    mips::bc7(d, &texture, &pixels, &mut bytes)?
+                } else {
+                    mips::prepare(
+                        d,
+                        &texture,
+                        &t.context("missing RGBA8 texture")?.rgba8_pixels,
+                        srgb,
+                        &mut bytes,
+                    )?
+                };
+                batch.push((hash, chunk, texture, allocation, data, virtual_image));
                 // Bound temporary host storage even on a full-world reload.
-                if bytes.len() >= 4 << 20 {
+                if bytes.len() >= 4 << 20 || (self.vt.is_some() && tails.len() == 0) {
                     break;
                 }
             }
@@ -760,8 +945,11 @@ impl Storage {
             self.reserve(total + staging)?;
             self.stats.uploading += staging;
             let mut copies = Vec::with_capacity(batch.len());
-            for (hash, chunk, texture, allocation_bytes, data) in batch {
+            for (hash, chunk, texture, allocation_bytes, data, virtual_image) in batch {
                 let descriptor = self.descriptors.take(1)?.start;
+                if let Some(vt) = &mut self.vt {
+                    vt.bind(descriptor, virtual_image)?;
+                }
                 unsafe {
                     d.CreateShaderResourceView(&texture, None, self.texture_heap.at(descriptor))
                 };
@@ -785,11 +973,16 @@ impl Storage {
                 self.textures.insert(hash, Image { texture, upload });
             }
             self.staged.push(Upload { source, copies });
-            // Flush staged texture uploads incrementally when staging exceeds 32 MiB
-            // so 400+ texture worlds (Bistro) do not double peak VRAM during initial load.
-            if self.stats.uploading >= INCREMENTAL_STAGING_FLUSH_BYTES
-                && !pending.as_slice().is_empty()
+            // Allow one submission for small compressed tails when there is
+            // ample budget. Avoid stalling the first frame on a mid-batch fence.
+            let threshold = if self.render_pack.is_some()
+                && self.budget.saturating_sub(self.stats.bytes) >= 128 << 20
             {
+                96 << 20
+            } else {
+                INCREMENTAL_STAGING_FLUSH_BYTES
+            };
+            if self.stats.uploading >= threshold && !pending.as_slice().is_empty() {
                 if let Some(ctx) = flush_ctx.as_deref_mut() {
                     self.flush_staged_immediate(ctx)?;
                 }
@@ -802,16 +995,24 @@ impl Storage {
         if self.meshes.contains_key(hash) {
             return Ok(());
         }
-        let owned;
-        let g = if let Some(g) = s.geo.get(hash) {
-            *g
-        } else {
-            owned = world::load_and_validate_geometry_asset(&self.library.root, hash)?;
-            &owned.asset
-        };
-        let (vertices, indices) = mesh_data(g)?;
-        let vb = self.arenas[VERTEX].push(&vertices)?;
-        let ib = self.arenas[INDEX].push(&indices)?;
+        let (vb, ib, primitives) =
+            if let Some((v, i, n)) = self.render_pack.as_mut().and_then(|p| p.mesh(hash)) {
+                (self.arenas[VERTEX].push(v)?, self.arenas[INDEX].push(i)?, n)
+            } else {
+                let owned;
+                let g = if let Some(g) = s.geo.get(hash) {
+                    *g
+                } else {
+                    owned = world::load_and_validate_geometry_asset(&self.library.root, hash)?;
+                    &owned.asset
+                };
+                let (vertices, indices) = mesh_data(g)?;
+                (
+                    self.arenas[VERTEX].push(&vertices)?,
+                    self.arenas[INDEX].push(&indices)?,
+                    g.submeshes.len(),
+                )
+            };
         self.stats.geometry_uploads += 1;
         self.stats.upload_bytes +=
             vb.length as u64 * size_of::<Vertex>() as u64 + ib.length as u64 * 4;
@@ -826,7 +1027,7 @@ impl Storage {
                     .get(hash)
                     .copied()
                     .unwrap_or(u32::MAX),
-                primitives: g.submeshes.len(),
+                primitives,
             },
         );
         Ok(())
@@ -837,7 +1038,14 @@ impl Storage {
             return Ok(r.start);
         }
         let owned;
-        let m = if let Some(v) = s.mat.get(hash) {
+        let m = if let Some(m) = self
+            .render_pack
+            .as_ref()
+            .and_then(|p| p.materials.get(hash))
+        {
+            owned = m.clone();
+            &owned
+        } else if let Some(v) = s.mat.get(hash) {
             *v
         } else {
             owned = world::load_and_validate_material_asset(&self.library.root, hash)?.0;
@@ -869,10 +1077,12 @@ impl Storage {
             | ((normal_uv & 3) << 4)
             | ((occ_uv & 3) << 6)
             | ((emissive_uv & 3) << 8);
-        let mut flags = 0u32;
-        if m.alpha_mode == world::AlphaMode::Mask {
-            flags |= MAT_FLAG_ALPHA_MASK;
-        }
+        let alpha = match m.alpha_mode {
+            world::AlphaMode::Opaque => 0,
+            world::AlphaMode::Mask => MAT_FLAG_ALPHA_MASK,
+            world::AlphaMode::Blend => MAT_FLAG_ALPHA_BLEND,
+        };
+        let mut flags = alpha;
         if m.double_sided {
             flags |= MAT_FLAG_DOUBLE_SIDED;
         }
@@ -903,13 +1113,36 @@ impl Storage {
             uv_sets,
             flags,
         }])?;
-        if (flags & MAT_FLAG_ALPHA_MASK) != 0 {
-            self.mask_materials.insert(r.start);
+        if alpha != 0 {
+            self.material_alpha.insert(r.start, alpha);
         }
         self.materials.insert(hash.to_owned(), r);
         self.stats.material_uploads += 1;
         self.stats.upload_bytes += size_of::<Material>() as u64;
         Ok(r.start)
+    }
+
+    fn bind_materials(
+        &mut self,
+        d: &ID3D12Device,
+        asset: &str,
+        hashes: &[String],
+        sources: &Sources<'_>,
+    ) -> Result<()> {
+        let mut slots = Vec::with_capacity(hashes.len());
+        let mut alpha = 0;
+        for hash in hashes {
+            let slot = self.material(d, hash, sources)?;
+            alpha |= self.material_alpha.get(&slot).copied().unwrap_or(0);
+            slots.push(slot);
+        }
+        let r = self.arenas[BINDING].push(&slots)?;
+        self.stats.upload_bytes += r.length as u64 * 4;
+        if alpha != 0 {
+            self.binding_alpha.insert(r.start, alpha);
+        }
+        self.bindings.insert(asset.to_owned(), r);
+        Ok(())
     }
 }
 
@@ -970,6 +1203,9 @@ impl Storage {
                         length: 1,
                     });
                     let bytes = event.allocation_bytes;
+                    if let Some(vt) = &mut self.vt {
+                        vt.retire(event.descriptor, &img.texture);
+                    }
                     drop(img.texture);
                     self.events.push(event);
                     bytes
@@ -1057,14 +1293,14 @@ impl Storage {
             removed.push((INDEX, m.ib));
         }
         for (_, r) in self.materials.extract_if(.., |k, _| !mat.contains(k)) {
-            self.mask_materials.remove(&r.start);
+            self.material_alpha.remove(&r.start);
             removed.push((MATERIAL, r));
         }
         for (_, r) in self
             .bindings
             .extract_if(.., |k, _| !assets.contains_key(k.as_str()))
         {
-            self.binding_offset_has_mask.remove(&r.start);
+            self.binding_alpha.remove(&r.start);
             removed.push((BINDING, r));
         }
         let mut vacated: Vec<_> = self
@@ -1080,6 +1316,9 @@ impl Storage {
         self.collect(&d, completed);
         for hash in geom {
             self.geometry(&hash, sources)?;
+        }
+        if let Some(pack) = &mut self.render_pack {
+            pack.finish_upload();
         }
         self.add_textures(&d, Some(ctx), new_textures, sources)?;
         for &asset in assets.keys() {
@@ -1098,17 +1337,7 @@ impl Storage {
                     "far primitive bindings mismatch"
                 );
             }
-            let mut slots = Vec::new();
-            let mut has_mask = false;
-            for hash in hashes {
-                let slot = self.material(&d, &hash, sources)?;
-                has_mask |= self.mask_materials.contains(&slot);
-                slots.push(slot);
-            }
-            let r = self.arenas[BINDING].push(&slots)?;
-            self.stats.upload_bytes += r.length as u64 * 4;
-            self.binding_offset_has_mask.insert(r.start, has_mask);
-            self.bindings.insert(asset.to_owned(), r);
+            self.bind_materials(&d, asset, &hashes, sources)?;
         }
         // Resolve immutable draw ranges once per asset, not once per instance.
         let mut draws = HashMap::with_capacity(assets.len());
@@ -1165,6 +1394,28 @@ impl Storage {
         Ok(())
     }
 
+    // Track just the candidates when slots change, so each frame only has to
+    // classify and sort these instances, even for a large opaque scene.
+    fn rebuild_blend_instances(&mut self) {
+        self.blend_instances.clear();
+        if self
+            .binding_alpha
+            .values()
+            .any(|a| a & MAT_FLAG_ALPHA_BLEND != 0)
+        {
+            self.blend_instances.extend(
+                self.records
+                    .values()
+                    .filter(|(_, i)| {
+                        self.binding_alpha
+                            .get(&i.material_offset)
+                            .is_some_and(|a| a & MAT_FLAG_ALPHA_BLEND != 0)
+                    })
+                    .copied(),
+            );
+        }
+    }
+
     fn rebuild_active_slots(&mut self, d: &ID3D12Device) -> Result<()> {
         let ids: Vec<_> = self.records.values().map(|&(i, _)| i).collect();
         let active = create_upload_buffer(
@@ -1177,7 +1428,9 @@ impl Storage {
             "active slots",
         )?;
         self.reserve(size(d, &active))?;
+        self.rebuild_blend_instances();
         let old = std::mem::replace(&mut self.active, active);
+        self.active_revision = self.active_revision.wrapping_add(1);
         let bytes = size(d, &old);
         self.stats.uploading += bytes;
         self.retired
@@ -1228,18 +1481,7 @@ impl Storage {
                 "far primitive bindings mismatch"
             );
         }
-        let mut slots = Vec::with_capacity(submesh_materials.len());
-        let mut has_mask = false;
-        for hash in submesh_materials {
-            let slot = self.material(d, &hash, sources)?;
-            has_mask |= self.mask_materials.contains(&slot);
-            slots.push(slot);
-        }
-        let r = self.arenas[BINDING].push(&slots)?;
-        self.stats.upload_bytes += r.length as u64 * 4;
-        self.binding_offset_has_mask.insert(r.start, has_mask);
-        self.bindings.insert(asset.to_owned(), r);
-        Ok(())
+        self.bind_materials(d, asset, &submesh_materials, sources)
     }
 
     /// Fast M15/M16 dynamic-body add/update/remove path: upserts dynamic entities

@@ -1,4 +1,6 @@
 #![cfg(windows)]
+#[path = "support/live_heat.rs"]
+mod live_heat;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use vectis_math::{Camera, DVec3, OrthoCamera};
@@ -804,6 +806,70 @@ fn assert_same_targets(
         assert_eq!(unexpected, None, "first differing byte for {ch:?}");
     }
 }
+#[test]
+fn live_heat_tracks_hiz_rejection_and_late_recovery() {
+    let (_guard, mut r) = empty();
+    let mut v = front();
+    v.hi_z = true;
+    occlusion_pair(&mut r, 252.);
+    let center = ((v.height / 2) * v.width + v.width / 2) as usize;
+    // Two single-sided boxes contribute one front face each on the cold frame.
+    assert_eq!(live_heat::counts(&mut r, &v)[center], 2);
+    assert_eq!(live_heat::counts(&mut r, &v)[center], 1);
+    // B is hidden in history but exposed on this frame. Its front face
+    // must be counted via the late stream, without a frame of delay.
+    occlusion_pair(&mut r, 245.);
+    assert_eq!(live_heat::counts(&mut r, &v)[center], 1);
+    occlusion_pair(&mut r, 252.);
+    v.hi_z = false;
+    assert_eq!(live_heat::counts(&mut r, &v)[center], 2);
+    clean(&r);
+}
+
+#[test]
+fn m4_hiz_clips_all_four_screen_edges_and_recovers() {
+    let (_guard, mut r) = empty();
+    let mut v = front();
+    v.width = 137;
+    v.height = 97;
+    for (x, y) in [(7.7, 0.), (-7.7, 0.), (0., 7.7), (0., -7.7)] {
+        let a = placed(
+            "city_A",
+            DVec3::new(252., 6., 112.),
+            DVec3::new(11., 11., 1.),
+        );
+        let b = placed(
+            "city_B",
+            DVec3::new(252. + x, 6. + y, 128.),
+            DVec3::new(1., 1., 1.),
+        );
+        r.update(
+            &[a, b.clone()],
+            &fixture().manifest.chunks,
+            &Sources::default(),
+        )
+        .unwrap();
+        v.hi_z = false;
+        let reference = r.capture(&v).unwrap();
+        v.hi_z = true;
+        r.capture(&v).unwrap();
+        let hidden = r.capture(&v).unwrap();
+        assert_eq!(
+            hidden.telemetry.occlusion.unwrap().culled,
+            1,
+            "edge {x} {y}"
+        );
+        assert_same_targets(&reference, &hidden);
+        r.update(&[b], &fixture().manifest.chunks, &Sources::default())
+            .unwrap();
+        let exposed = r.capture(&v).unwrap();
+        assert_eq!(exposed.telemetry.occlusion.unwrap().recovered, 1);
+        v.hi_z = false;
+        assert_same_targets(&r.capture(&v).unwrap(), &exposed);
+    }
+    clean(&r);
+}
+
 #[test]
 fn m4_hiz_occluder_moves_retest() {
     let (_guard, mut r) = empty();

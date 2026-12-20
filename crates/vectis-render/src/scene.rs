@@ -2,7 +2,7 @@
 //! field-for-field to shaders/city.hlsl. All GPU addresses are camera relative.
 use anyhow::{ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use vectis_math::{Camera, ChunkCoord, Frustum, Quat};
 use vectis_protocol::{SnapshotEntityRecord, SnapshotManifest, IDENTITY_ROTATION_XYZW};
@@ -16,6 +16,8 @@ use vectis_world::{
 pub const MAT_FLAG_ALPHA_MASK: u32 = 1 << 0;
 /// GPU material flag bit 1: glTF `doubleSided == true` (flip TBN on back faces).
 pub const MAT_FLAG_DOUBLE_SIDED: u32 = 1 << 1;
+/// glTF BLEND surfaces are composited back to front in the HDR color target.
+pub const MAT_FLAG_ALPHA_BLEND: u32 = 1 << 2;
 
 /// GPU local light flag bit 0: spot light (otherwise point light).
 pub const LIGHT_FLAG_SPOT: u32 = 1 << 0;
@@ -49,6 +51,8 @@ pub struct Vertex {
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
     pub primitive: u32,
+    /// Linear COLOR_0, packed RGBA8 with red in the least significant byte.
+    pub color: u32,
 }
 
 #[repr(C)]
@@ -179,11 +183,68 @@ impl Instance {
         }
     }
     pub fn reference(&self, slot: u32, origins: &[[f32; 4]], f: &Frustum) -> Option<Command> {
-        let origin = origins[self.chunk as usize];
-        let center = std::array::from_fn(|i| origin[i] + self.center[i]);
-        f.classify(center, self.extent, self.has_far != 0)
-            .map(|lod| self.command(slot, lod))
+        f.classify(
+            self.relative_center(origins),
+            self.extent,
+            self.has_far != 0,
+        )
+        .map(|lod| self.command(slot, lod))
     }
+
+    fn relative_center(&self, origins: &[[f32; 4]]) -> [f32; 3] {
+        let origin = origins[self.chunk as usize];
+        std::array::from_fn(|i| origin[i] + self.center[i])
+    }
+}
+
+/// Only instances with a BLEND binding enter this list. Keep equal-depth
+/// instances in persistent ID order, independent of streaming slot reuse.
+pub fn blend_commands(
+    instances: &[(u32, Instance)],
+    origins: &[[f32; 4]],
+    f: &Frustum,
+    fallback_meshes: Option<&BTreeSet<u32>>,
+) -> Vec<Command> {
+    let mut visible: Vec<_> = instances
+        .iter()
+        .filter_map(|(slot, inst)| {
+            let center = inst.relative_center(origins);
+            let mut lod = f.classify(center, inst.extent, inst.has_far != 0)?;
+            // Mixed-material assets must use the same geometry as the
+            // opaque pass while a fine meshlet page chain is streaming.
+            if inst.has_far != 0
+                && fallback_meshes.is_some_and(|keys| keys.contains(&inst.draws[0].reserved))
+            {
+                lod = 1;
+            }
+            // The near plane normal is forward for both projection types.
+            let depth = vectis_math::camera::dot3(f.planes[4], center);
+            Some((depth, inst.command(*slot, lod)))
+        })
+        .collect();
+    visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    visible.into_iter().map(|(_, command)| command).collect()
+}
+
+/// One packed meshlet in a replacement group. A group's members have
+/// identical error bounds and all refer to the same parent representative.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClusterNode {
+    /// Index of this replacement group's first meshlet.
+    pub group: u32,
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub error: f32,
+    pub parent: Option<u32>,
+    pub level: u32,
+}
+
+/// Local bounds of one packed page. Count excludes unused slots at the end.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClusterPage {
+    pub center: [f32; 3],
+    pub extent: [f32; 3],
+    pub count: u32,
 }
 
 pub struct Library {
@@ -193,6 +254,10 @@ pub struct Library {
     /// Stable page-table key per geometry, including the coarse representation.
     pub mesh_keys: BTreeMap<String, u32>,
     pub mesh_pages: Vec<Vec<String>>,
+    /// Indexed by the same geometry key as mesh_pages. Empty for flat chains.
+    pub cluster_lods: Vec<Vec<ClusterNode>>,
+    /// Present only for worlds prepared for sparse meshlet streaming.
+    pub cluster_pages: Vec<Vec<ClusterPage>>,
     pub chunks: Vec<ChunkCoord>,
     pub chunk_size: f64,
     pub sun: [f64; 2],
@@ -258,6 +323,8 @@ impl Library {
             .collect();
         Ok(Self {
             mesh_keys,
+            cluster_lods: vec![Vec::new(); mesh_pages.len()],
+            cluster_pages: vec![Vec::new(); mesh_pages.len()],
             mesh_pages,
             root: root.into(),
             catalog,
@@ -455,6 +522,7 @@ pub fn mesh_data(g: &GeometryAsset) -> Result<(Vec<Vertex>, Vec<u32>)> {
                     uv0: v.uv0,
                     uv1: v.uv1,
                     primitive: primitive as u32,
+                    color: u32::from_le_bytes(v.color),
                 });
                 id
             }));
@@ -478,11 +546,12 @@ fn m3_scene_layout() {
     assert_eq!(offset_of!(Instance, draws), 80);
     assert_eq!(offset_of!(Instance, rotation), 112);
     assert_eq!(Instance::default().rotation, [0.0, 0.0, 0.0, 1.0]);
-    assert_eq!(size_of::<Vertex>(), 60);
+    assert_eq!(size_of::<Vertex>(), 64);
     assert_eq!(offset_of!(Vertex, tangent), 24);
     assert_eq!(offset_of!(Vertex, uv0), 40);
     assert_eq!(offset_of!(Vertex, uv1), 48);
     assert_eq!(offset_of!(Vertex, primitive), 56);
+    assert_eq!(offset_of!(Vertex, color), 60);
     assert_eq!(size_of::<Material>(), 96);
     assert_eq!(offset_of!(Material, emissive_and_cutoff), 16);
     assert_eq!(offset_of!(Material, pbr_params), 32);
@@ -501,6 +570,77 @@ fn m3_scene_layout() {
     assert_eq!(offset_of!(GpuLocalLight, color_range), 16);
     assert_eq!(offset_of!(GpuLocalLight, dir_cos_outer), 32);
     assert_eq!(offset_of!(GpuLocalLight, spot_shadow_flags), 48);
+}
+
+#[test]
+fn indexed_material_split_preserves_vertex_rgba() {
+    let mut geometry = GeometryAsset::unit_box(&Default::default());
+    geometry.vertices[0].color = [0x12, 0x34, 0x56, 0x78];
+    let mut second = geometry.submeshes[0].clone();
+    geometry.submeshes[0].index_count = 3;
+    second.first_index = 3;
+    second.index_count -= 3;
+    geometry.submeshes.push(second);
+    let (vertices, indices) = mesh_data(&geometry).unwrap();
+    assert_ne!(indices[0], indices[3]);
+    for (primitive, index) in [indices[0], indices[3]].into_iter().enumerate() {
+        let v = vertices[index as usize];
+        assert_eq!(v.primitive, primitive as u32);
+        assert_eq!(v.color, 0x7856_3412);
+    }
+    assert_eq!(vertices[indices[1] as usize].color, u32::MAX);
+}
+
+#[test]
+fn blend_order_uses_camera_depth_and_keeps_reference_lods() {
+    use vectis_math::{DVec3, Projection};
+    let mut camera = Camera::look_at(DVec3::ZERO, DVec3::UNIT_Z, 90., 1.);
+    let origins = [[0.; 4], [0., 0., 100., 0.]];
+    let instance = |chunk, z| Instance {
+        chunk,
+        center: [0., 0., z],
+        extent: [1.; 3],
+        has_far: 1,
+        draws: [
+            Draw {
+                count: 12,
+                ..Draw::default()
+            },
+            Draw {
+                count: 3,
+                ..Draw::default()
+            },
+        ],
+        ..Instance::default()
+    };
+    let instances = [
+        (2, instance(0, 3.)),
+        (7, instance(1, -10.)),
+        (4, instance(0, 90.)),
+        (5, instance(0, -5.)),
+    ];
+    for projection in [
+        camera.projection,
+        Projection::Ortho {
+            width: 10.,
+            height: 10.,
+        },
+    ] {
+        camera.projection = projection;
+        let f = camera.prepare(512, 55.).unwrap();
+        let draws = blend_commands(&instances, &origins, &f, None);
+        assert_eq!(draws.iter().map(|c| c.slot).collect::<Vec<_>>(), [7, 4, 2]);
+        for draw in draws {
+            let (_, inst) = instances
+                .iter()
+                .find(|(slot, _)| *slot == draw.slot)
+                .unwrap();
+            assert_eq!(Some(draw), inst.reference(draw.slot, &origins, &f));
+        }
+        let fallback = BTreeSet::from([0]);
+        let draws = blend_commands(&instances, &origins, &f, Some(&fallback));
+        assert!(draws.iter().all(|c| c.lod == 1 && c.count == 3));
+    }
 }
 
 #[test]

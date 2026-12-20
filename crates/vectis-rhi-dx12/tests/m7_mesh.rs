@@ -1,10 +1,12 @@
 #![cfg(windows)]
+#[path = "support/live_heat.rs"]
+mod live_heat;
 
 use vectis_math::{Camera, DVec3};
 use vectis_protocol::{AdapterSelection, DiagnosticChannel as Ch, WorldBuildRequest};
 use vectis_render::scene::{Library, Sources};
 use vectis_rhi_dx12::{
-    city::{Renderer, View},
+    city::{DisplayMode, Renderer, View},
     discover_dxc, enumerate_adapters,
 };
 use vectis_world::{load_baked_chunk, load_world_manifest};
@@ -160,9 +162,36 @@ fn m7_mesh_and_m8_pages() {
     let stats = mesh.telemetry.mesh.as_ref().unwrap();
     eprintln!("detailed {stats:?}");
     assert!(stats.meshlets > 16 && stats.culled > 0 && stats.triangles > 0);
+    assert_eq!(stats.occluded_meshlets, 0);
+    assert!(mesh.telemetry.passes.contains_key("mesh_args"));
     assert!(mesh.ids().unwrap() == ids);
     assert!(mesh.data[&Ch::Depth] == base.data[&Ch::Depth]);
     assert!(mesh.data[&Ch::Rgb] == base.data[&Ch::Rgb]);
+    let warm = r.capture(&v).unwrap();
+    let cached = warm.telemetry.mesh.unwrap();
+    assert_eq!(cached.uploads, 0);
+    assert_eq!(cached.resident_bytes, stats.resident_bytes);
+    assert_eq!(cached.triangles, stats.triangles);
+    // Swapping one resident for another must invalidate the cached page
+    // table even though the number of instances hasn't changed.
+    let replacement = &districts[0];
+    r.update(
+        std::slice::from_ref(replacement),
+        &[replacement.home_chunk],
+        &Sources::default(),
+    )
+    .unwrap();
+    let changed = r.capture(&v).unwrap().telemetry.mesh.unwrap();
+    assert!(changed.evictions > 0 && changed.uploads > 0);
+    r.update(
+        std::slice::from_ref(&e),
+        &[e.home_chunk],
+        &Sources::default(),
+    )
+    .unwrap();
+    let restored = r.capture(&v).unwrap();
+    assert!(restored.telemetry.mesh.as_ref().unwrap().reuploads > 0);
+    assert_eq!(restored.ids().unwrap(), ids);
     let msgs = r.messages();
     assert!(msgs.is_empty(), "{msgs:#?}");
     v.virtual_geometry = true;
@@ -170,10 +199,10 @@ fn m7_mesh_and_m8_pages() {
     v.mesh_budget = pinned;
     let coarse = r.capture(&v).unwrap();
     coarse.verify().unwrap();
-    let stats = coarse.telemetry.mesh.as_ref().unwrap();
-    assert_eq!(stats.fallback_instances, 1);
+    let coarse_stats = coarse.telemetry.mesh.as_ref().unwrap();
+    assert_eq!(coarse_stats.fallback_instances, 1);
     assert_eq!(coarse.telemetry.near, 0);
-    assert_eq!(stats.resident_bytes, pinned);
+    assert_eq!(coarse_stats.resident_bytes, pinned);
     assert!(coarse.ids().unwrap().into_iter().any(|x| x != 0));
     let last = r.submitted();
     v.mesh_budget = pinned - 1;
@@ -193,6 +222,13 @@ fn m7_mesh_and_m8_pages() {
     std::fs::write(&first_page, bytes).unwrap();
     let a = r.capture(&v).unwrap();
     assert!(a.ids().unwrap() == ids);
+    let filtered = a.telemetry.mesh.as_ref().unwrap();
+    assert_eq!(filtered.meshlets, stats.meshlets);
+    assert!(filtered.occluded_meshlets > 0, "{filtered:?}");
+    assert_eq!(filtered.culled, stats.culled + filtered.occluded_meshlets);
+    assert!(filtered.triangles < stats.triangles);
+    assert_eq!(a.data[&Ch::Depth], base.data[&Ch::Depth]);
+    assert_eq!(a.data[&Ch::Rgb], base.data[&Ch::Rgb]);
     let mut far = v.clone();
     far.camera = Camera::look_at(
         position + DVec3::new(0., 0., -3000.),
@@ -212,6 +248,79 @@ fn m7_mesh_and_m8_pages() {
     assert!(back.read_bytes > 0);
     assert!(c.ids().unwrap() == ids);
     eprintln!("return {back:?}");
+    // A cluster hidden in one view can become visible immediately. Keep
+    // history alive while the camera moves, then compare every frame with
+    // indexed rendering, including groups that straddle page boundaries.
+    let mut moving = Vec::new();
+    for offset in [4., 2., 0., -2., -4., -6.] {
+        let mut step = v.clone();
+        step.camera = Camera::look_at(
+            position + DVec3::new(offset, 0., -15.),
+            position,
+            43.,
+            319. / 211.,
+        );
+        let actual = r.capture(&step).unwrap();
+        actual.verify().unwrap();
+        assert!(actual.telemetry.occlusion.unwrap().history_valid);
+        step.reference = true;
+        moving.push((step, actual));
+    }
+    for (step, actual) in moving {
+        let indexed = r.capture(&step).unwrap();
+        for ch in [Ch::EntityId, Ch::Depth, Ch::Rgb] {
+            assert!(
+                actual.data[&ch] == indexed.data[&ch],
+                "{ch:?} at {:?}",
+                step.camera
+            );
+        }
+    }
+    // Switching every frame must preserve Hi-Z history and resident pages
+    // without staging any diagnostic pixel buffers for CPU visualization.
+    let mut live = v.clone();
+    live.fxaa = true;
+    live.set_display(DisplayMode::Rgb);
+    for id in 0..3 {
+        r.submit(200 + id, &live).unwrap();
+    }
+    r.drain().unwrap();
+    let modes = [
+        DisplayMode::EntityId,
+        DisplayMode::Albedo,
+        DisplayMode::Normal,
+        DisplayMode::Depth,
+        DisplayMode::Bounds,
+        DisplayMode::Overdraw,
+        DisplayMode::Meshlets,
+        DisplayMode::Lod,
+        DisplayMode::Rgb,
+    ];
+    for (i, mode) in modes.iter().enumerate() {
+        live.set_display(*mode);
+        r.submit(203 + i as u64, &live).unwrap();
+    }
+    let results = r.drain().unwrap();
+    assert_eq!(results.len(), modes.len());
+    for (mode, f) in modes.iter().zip(results) {
+        assert!(f.data.is_empty(), "{mode:?} read back pixels");
+        assert!(f.telemetry.occlusion.unwrap().history_valid, "{mode:?}");
+        let mesh = f.telemetry.mesh.unwrap();
+        assert_eq!(mesh.uploads, 0, "{mode:?} reloaded pages");
+        assert_eq!(mesh.evictions, 0, "{mode:?} dropped pages");
+    }
+    // The single instance stays visible. Only cluster culling can reduce
+    // coverage here. Repeated frames must clear the counter every time.
+    let after = live_heat::counts(&mut r, &live);
+    assert_eq!(after, live_heat::counts(&mut r, &live));
+    live.hi_z = false;
+    live.virtual_geometry = false;
+    let before = live_heat::counts(&mut r, &live);
+    assert!(after.iter().zip(&before).all(|(a, b)| a <= b));
+    assert!(after.iter().zip(&before).any(|(a, b)| a < b));
+    assert!(after.iter().any(|&a| a > 0));
+    // Restore the detailed page chain for the streaming/fence checks below.
+    r.capture(&v).unwrap();
     // Realtime mode uploads no more than four fine pages per step. A frame
     // using a complete chain must keep it alive even if the next view moves away.
     v.capture = false;

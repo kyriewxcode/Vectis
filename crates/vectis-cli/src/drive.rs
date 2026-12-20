@@ -64,7 +64,7 @@ mod inner {
         DriveTickTelemetry, DriveTrackFile,
     };
     use crate::resolve_adapter_selection;
-    use anyhow::{ensure, Context};
+    use anyhow::ensure;
     use egui::{epaint::Primitive, pos2, vec2, Align2, Color32, FontId, Rect};
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -75,12 +75,11 @@ mod inner {
     use vectis_protocol::DiagnosticChannel as Ch;
     use vectis_render::{
         controls::{FixedClock, Pose},
-        diagnostics::visualize,
         scene::{Library, Sources},
     };
     use vectis_rhi_dx12::city::{
         surface::{Batch, HudVertex, Overlay, Surface},
-        FrameResult, Renderer, View,
+        DisplayMode, FrameResult, Renderer, View,
     };
     use vectis_world::{ChunkStaticInstance, WorldManifest};
     use windows::Win32::Foundation::HWND;
@@ -112,7 +111,7 @@ mod inner {
         height: u32,
         show: bool,
         frame_ms: f64,
-        channel: Ch,
+        channel: DisplayMode,
         free_cam: bool,
         replay_active: bool,
         replay_tick: u64,
@@ -219,7 +218,7 @@ mod inner {
                 let accent = Color32::from_rgb(103, 230, 199);
                 let warn = Color32::from_rgb(255, 198, 92);
                 let muted = Color32::from_rgb(163, 184, 199);
-                let bottom = 114.0 + lines.len() as f32 * 18.0;
+                let bottom = 134.0 + lines.len() as f32 * 18.0;
                 painter.rect_filled(
                     Rect::from_min_max(pos2(14.0, 14.0), pos2(608.0, bottom)),
                     8.0,
@@ -258,6 +257,13 @@ mod inner {
                     };
                     text(26.0, 54.0 + 18.0 * i as f32, line.to_owned(), color);
                 }
+                text(
+                    26.0,
+                    bottom - 60.0,
+                    "1 RGB  2 ID  3 Albedo  4 Normal  5 Depth  6 Bounds  7 Heat  8 Mesh  9 LOD"
+                        .into(),
+                    accent,
+                );
                 text(
                     26.0,
                     bottom - 40.0,
@@ -333,23 +339,6 @@ mod inner {
         }
     }
 
-    fn display_data(s: &FrameResult, v: &View, ch: Ch) -> Result<Vec<u8>> {
-        if ch == Ch::EntityId {
-            let mut rgba = Vec::with_capacity(v.width as usize * v.height as usize * 4);
-            for id in s.ids()? {
-                let [a, b, c, _] = id.wrapping_mul(0x9e3779b1).rotate_left(7).to_le_bytes();
-                rgba.extend_from_slice(&[a, b, c, 255]);
-            }
-            Ok(rgba)
-        } else {
-            let f = v
-                .camera
-                .prepare(v.height, v.lod_pixels)
-                .map_err(anyhow::Error::msg)?;
-            visualize(ch, s.data.get(&ch).context("missing viewport channel")?, &f)
-        }
-    }
-
     struct DriveApp<'a> {
         args: &'a DriveArgs,
         manifest: WorldManifest,
@@ -364,7 +353,7 @@ mod inner {
         clock: FixedClock,
         free_cam: bool,
         free_pose: Pose,
-        channel: Ch,
+        channel: DisplayMode,
         wireframe_overlay: bool,
         show_hud: bool,
         focused: bool,
@@ -553,14 +542,12 @@ mod inner {
             if smoke {
                 if self.frame == 10 {
                     self.wireframe_overlay = true;
-                    self.renderer.set_debug_wireframe_overlay(true);
                 } else if self.frame == 15 {
                     self.wireframe_overlay = false;
-                    self.renderer.set_debug_wireframe_overlay(false);
                 } else if self.frame == 20 {
-                    self.channel = Ch::WireframeBounds;
+                    self.channel = DisplayMode::Bounds;
                 } else if self.frame == 22 {
-                    self.channel = Ch::Rgb;
+                    self.channel = DisplayMode::Rgb;
                 }
             }
 
@@ -627,34 +614,33 @@ mod inner {
                 self.sim.follow_cam.camera(alpha, 57.0, aspect)
             };
 
-            let ch = self.channel;
-            self.visited_channels.insert(ch);
             self.frame += 1;
 
             let mut view = View::new(w, h, camera);
             self.args.appearance.apply(&mut view);
             view.weather = view.weather.at_tick(self.clock.tick);
             view.lod_pixels = 32.0;
-            view.channels = [ch].into();
-            view.capture = ch != Ch::Rgb;
-
-            if self.wireframe_overlay || ch == Ch::WireframeBounds {
+            if self.channel == DisplayMode::Meshlets
+                && !self.renderer.render_path(&view).mesh_shaders
+            {
+                self.hint = "Meshlets require --mesh-shaders and baked meshlet pages".into();
+                self.channel = DisplayMode::Rgb;
+            }
+            let ch = self.channel;
+            if let Some(channel) = ch.channel() {
+                self.visited_channels.insert(channel);
+            }
+            view.set_display(ch);
+            let collision =
+                (self.wireframe_overlay && ch == DisplayMode::Rgb) || ch == DisplayMode::Bounds;
+            self.renderer.set_debug_wireframe_overlay(collision);
+            if collision {
                 let dbg = self.sim.build_collision_debug(alpha)?;
                 self.renderer.set_collision_debug(dbg);
             } else {
                 self.renderer.clear_collision_debug();
             }
-
-            let pixels = if view.capture {
-                let res = self.renderer.capture(&view)?;
-                res.verify()?;
-                let data = display_data(&res, &view, ch)?;
-                self.hud.push_frame_result(&res);
-                Some(data)
-            } else {
-                self.renderer.submit(self.frame, &view)?;
-                None
-            };
+            self.renderer.submit(self.frame, &view)?;
 
             for ready in self.renderer.take_ready()? {
                 self.hud.push_frame_result(&ready);
@@ -689,7 +675,7 @@ mod inner {
 
             self.surface.as_mut().unwrap().present(
                 &self.renderer,
-                pixels.as_deref(),
+                None,
                 &mut self.hud.mesh,
                 !smoke,
             )?;
@@ -737,8 +723,6 @@ mod inner {
                 KeyH => self.show_hud = !self.show_hud,
                 F1 => {
                     self.wireframe_overlay = !self.wireframe_overlay;
-                    self.renderer
-                        .set_debug_wireframe_overlay(self.wireframe_overlay);
                     self.hint = if self.wireframe_overlay {
                         "GPU collision wireframe overlay ON (F1 to hide, 6 for full bounds)"
                             .to_string()
@@ -815,14 +799,11 @@ mod inner {
                         }
                     }
                 }
-                Digit1 => self.channel = Ch::Rgb,
-                Digit2 => self.channel = Ch::EntityId,
-                Digit3 => self.channel = Ch::Albedo,
-                Digit4 => self.channel = Ch::Normal,
-                Digit5 => self.channel = Ch::Depth,
-                Digit6 => self.channel = Ch::WireframeBounds,
-                Digit7 => self.channel = Ch::OverdrawLod,
-                _ => {}
+                _ => {
+                    if let Some(digit) = crate::viewport::display_key(key) {
+                        self.channel = crate::viewport::display_mode(digit);
+                    }
+                }
             }
         }
     }
@@ -958,7 +939,7 @@ mod inner {
             clock: FixedClock::new(),
             free_cam: false,
             free_pose: Pose::default(),
-            channel: Ch::Rgb,
+            channel: DisplayMode::Rgb,
             wireframe_overlay: false,
             show_hud: !args.no_hud,
             focused: true,

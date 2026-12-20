@@ -83,7 +83,7 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
     let cat_fault = load_asset_catalog(&build_dir, &r_fault.world_revision).unwrap();
     assert_eq!(cat_fault.format_version, ASSET_CATALOG_FORMAT_VERSION);
     assert_eq!(ASSET_CATALOG_FORMAT_VERSION, 2);
-    assert_eq!(GEOMETRY_ARTIFACT_VERSION, 2);
+    assert_eq!(GEOMETRY_ARTIFACT_VERSION, 3);
     assert_eq!(MATERIAL_ARTIFACT_VERSION, 2);
     assert_eq!(GLTF_IMPORTER_VERSION, 2);
 
@@ -105,6 +105,7 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
     // Verify on-disk formats: VGEO binary, VMSH binary, and VMS2 meshlet pages!
     let vgeo_bytes = fs::read(shared_geometry_path(&build_dir, &geom_hash)).unwrap();
     assert_eq!(&vgeo_bytes[0..4], GEOMETRY_BINARY_MAGIC);
+    assert_eq!(&vgeo_bytes[4..8], &2u32.to_le_bytes());
     let vmsh_bytes = fs::read(shared_mesh_path(&build_dir, &mesh_hash)).unwrap();
     assert_eq!(&vmsh_bytes[0..4], SHARED_MESH_BINARY_MAGIC);
 

@@ -178,7 +178,9 @@ fn rendering() -> Value {
             "soft_shadows": flag(false),
             "sun_angular_radius_deg": {"type":"number","exclusiveMinimum":0,"maximum":45},
             "local_shadows": flag(false),
-            "ibl_mode": def(one(vectis_protocol::IBL_MODES), json!("split_sum"))
+            "ibl_mode": def(one(vectis_protocol::IBL_MODES), json!("split_sum")),
+            "ibl_intensity": {"type":"number","minimum":0,"maximum":64},
+            "rtao_radius": {"type":"number","minimum":0.05,"maximum":100,"description":"DXR ambient occlusion radius in metres. Requires dxr."}
         }),
         &[],
     )

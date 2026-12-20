@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+meshopt = "0.7"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

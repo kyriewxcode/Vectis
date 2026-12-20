@@ -95,8 +95,16 @@ impl Surface {
         };
         let root = renderer.pipelines.root.clone();
         let path = renderer.pipelines.shaders.with_file_name("hud.hlsl");
-        let shader =
-            |entry, profile| crate::compile_hlsl(renderer.dxc(), &path, entry, profile, None);
+        let shader = |entry, profile| {
+            dxil_cache::compile(&vectis_dxc::HlslJob {
+                dxc: renderer.dxc(),
+                source_path: &path,
+                entry_point: entry,
+                target_profile: profile,
+                include_dir: None,
+                options: &["-HV", "2021", "-WX", "-Zi", "-Qembed_debug"].map(String::from),
+            })
+        };
         let pso = graphics(
             d,
             &root,

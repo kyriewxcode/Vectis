@@ -34,22 +34,28 @@ RayDesc surfaceRayBiased(float3 p, float3 n, float3 direction, float limit, floa
     return ray;
 }
 
-// Non-opaque candidate alpha-MASK test for inline DXR 1.1.
+// Non-opaque candidate test for inline DXR 1.1. Blended surfaces are color-only.
 // Only invoked on BLASes where GEOMETRY_FLAG_OPAQUE was cleared (zero cost for opaque BLASes).
 bool dxrCandidateOpaque(uint instSlot, uint primIdx, float2 bc) {
     Instance hit = instances[instSlot];
     DrawRange draw = hit.nearMesh;
     uint first = draw.first + 3u * primIdx;
-    Vertex a = vertices[draw.base + rayIndices[first]];
+    Vertex a = fetchVertex(draw.base + rayIndices[first]);
     Material mat = materials[bindings[hit.materialOffset + a.primitive]];
+    if ((mat.flags & MAT_FLAG_ALPHA_BLEND) != 0u) {
+        return false;
+    }
     if ((mat.flags & MAT_FLAG_ALPHA_MASK) == 0u) {
         return true;
     }
-    float alpha = mat.baseColorFactor.a;
+    Vertex b = fetchVertex(draw.base + rayIndices[first + 1u]);
+    Vertex c = fetchVertex(draw.base + rayIndices[first + 2u]);
+    float3 w = float3(1.0 - bc.x - bc.y, bc.x, bc.y);
+    // Preserve a constant vertex alpha exactly at the MASK cutoff.
+    float va = vertexColor(a).a;
+    float alpha = mat.baseColorFactor.a *
+        (va + bc.x * (vertexColor(b).a - va) + bc.y * (vertexColor(c).a - va));
     if (mat.baseTex != 0xffffffff) {
-        Vertex b = vertices[draw.base + rayIndices[first + 1u]];
-        Vertex c = vertices[draw.base + rayIndices[first + 2u]];
-        float3 w = float3(1.0 - bc.x - bc.y, bc.x, bc.y);
         float2 uv0 = a.uv0 * w.x + b.uv0 * w.y + c.uv0 * w.z;
         float2 uv1 = a.uv1 * w.x + b.uv1 * w.y + c.uv1 * w.z;
         float2 uv = selectUv(mat.uvSets, 0u, uv0, uv1);
@@ -58,6 +64,35 @@ bool dxrCandidateOpaque(uint instSlot, uint primIdx, float2 bc) {
         alpha *= tex.SampleLevel(smp, uv, 0.0).a;
     }
     return alpha >= mat.emissiveAndCutoff.w;
+}
+
+// Cosine-weighted hemisphere around the geometric normal. Use the closest
+// accepted hit for distance falloff, including alpha-tested leaves and fences.
+float rayOcclusion(float3 p, float3 n, float2 pixel, float radius) {
+    float3 tangent = fallbackTangent(n);
+    float3 bitangent = cross(n, tangent);
+    float phi = 2.0 * PI * ignHash(pixel);
+    uint count = (v05Diag.z & V05_FLAG_CAPTURE) != 0u ? 16u : 4u;
+    float blocked = 0.0;
+    [loop]
+    for (uint k = 0; k < count; ++k) {
+        float2 d = vogelDisk(k, count, phi);
+        float3 dir = tangent * d.x + bitangent * d.y + n * sqrt(saturate(1.0 - dot(d, d)));
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(rayScene, RAY_FLAG_NONE, 0xff, surfaceRay(p, n, dir, radius));
+        while (q.Proceed()) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                if (dxrCandidateOpaque(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(),
+                                       q.CandidateTriangleBarycentrics())) {
+                    q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            blocked += 1.0 - smoothstep(0.0, radius, q.CommittedRayT());
+        }
+    }
+    return saturate(1.0 - blocked / float(count));
 }
 
 float raySun(float3 p, float3 n) {
@@ -195,9 +230,9 @@ float rayLocalLight(
 float3 rayEnvironment(float3 ray) {
     if (v04Views.z != 0xffffffff) {
         if ((v05IblParams.w & V05_IBL_FLAG_SPLIT_SUM) != 0u && v05Ibl.w != 0xffffffff) {
-            return sampleEnvCube(ray, 0.0);
+            return sampleEnvCube(ray, 0.0) * rightRay.w;
         }
-        return sampleEnv(ray, 0.0);
+        return sampleEnv(ray, 0.0) * rightRay.w;
     }
     if (ray.y < 0.) return float3(.105, .115, .125) * (.3 + saturate(sun.y));
     if (lighting.y != 0xffffffff) return skyLookup(ray);
@@ -226,9 +261,9 @@ float3 rayReflection(float3 p, float3 n, float3 v, float roughness, float3 dayli
     Instance hit = instances[q.CommittedInstanceID()];
     DrawRange draw = hit.nearMesh;
     uint first = draw.first + 3u * q.CommittedPrimitiveIndex();
-    Vertex a = vertices[draw.base + rayIndices[first]];
-    Vertex b = vertices[draw.base + rayIndices[first + 1u]];
-    Vertex c = vertices[draw.base + rayIndices[first + 2u]];
+    Vertex a = fetchVertex(draw.base + rayIndices[first]);
+    Vertex b = fetchVertex(draw.base + rayIndices[first + 1u]);
+    Vertex c = fetchVertex(draw.base + rayIndices[first + 2u]);
     float2 bc = q.CommittedTriangleBarycentrics();
     float3 w = float3(1. - bc.x - bc.y, bc);
     float3 localNormal = (w.x * a.normal + w.y * b.normal + w.z * c.normal) / hit.scale;
@@ -239,7 +274,8 @@ float3 rayReflection(float3 p, float3 n, float3 v, float roughness, float3 dayli
     Material mat = materials[bindings[hit.materialOffset + a.primitive]];
     float2 uv0 = a.uv0 * w.x + b.uv0 * w.y + c.uv0 * w.z;
     float2 uv1 = a.uv1 * w.x + b.uv1 * w.y + c.uv1 * w.z;
-    float3 color = hit.tint * mat.baseColorFactor.rgb;
+    float3 color = hit.tint * mat.baseColorFactor.rgb *
+        (w.x * vertexColor(a).rgb + w.y * vertexColor(b).rgb + w.z * vertexColor(c).rgb);
     float distance = q.CommittedRayT();
     float mip = log2(1. + distance * (.005 + .06 * roughness));
     if (mat.baseTex != 0xffffffff) {

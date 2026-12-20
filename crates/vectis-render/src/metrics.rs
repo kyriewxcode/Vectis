@@ -4,9 +4,25 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MeshStats {
-    /// Actual amplified mesh workgroups before per-cluster frustum rejection.
+    /// Meshlet candidates after instance culling and LOD/page selection.
     pub meshlets: u32,
+    /// Candidates rejected before launching a mesh workgroup.
     pub culled: u32,
+    /// Subset of culled rejected against the current frame's Hi-Z pyramid.
+    #[serde(default)]
+    pub occluded_meshlets: u32,
+    /// Visible hierarchical meshlets at levels 0..4 and 5+. Excludes fixed roots.
+    #[serde(default)]
+    pub lod_histogram: [u32; 6],
+    /// Streaming LOD view only. Parent decisions that changed to finer/coarser
+    /// for the same instance and group since the previous frame, before Hi-Z.
+    #[serde(default)]
+    pub lod_changes: [u32; 2],
+    #[serde(default)]
+    pub lod_skipped: u32,
+    /// Single-sided triangles rejected by the mesh shader before rasterization.
+    #[serde(default)]
+    pub backfaces: u32,
     pub triangles: u32,
     pub uploads: u32,
     pub evictions: u32,
@@ -16,6 +32,30 @@ pub struct MeshStats {
     pub pending_bytes: u64,
     pub budget: u64,
     pub fallback_instances: u32,
+    /// Per-cluster streaming and hierarchical traversal were active this frame.
+    #[serde(default)]
+    pub streaming: bool,
+    /// Replacement groups visited to select the cut, counted per instance.
+    #[serde(default)]
+    pub traversal_groups: u32,
+    /// All hierarchy groups across visible instances before pruning.
+    #[serde(default)]
+    pub hierarchy_groups: u32,
+    /// Unique pages needed for both guaranteed coverage and the target cut.
+    #[serde(default)]
+    pub requested_pages: u32,
+    /// Subset of requested pages required for guaranteed coverage.
+    #[serde(default)]
+    pub required_pages: u32,
+    /// Requested pages unavailable for the current frame.
+    #[serde(default)]
+    pub missing_pages: u32,
+    /// Replacement groups rendered at a coarser level because detail was absent.
+    #[serde(default)]
+    pub fallback_groups: u32,
+    /// Byte size of the active page table.
+    #[serde(default)]
+    pub page_table_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -177,6 +217,23 @@ impl Stats {
             gpu_peak: rows.iter().map(|r| r.gpu_bytes).max().unwrap_or_default(),
         })
     }
+}
+
+#[test]
+fn legacy_mesh_stats_deserialize_without_streaming() -> Result<()> {
+    let old: MeshStats = serde_json::from_value(serde_json::json!({
+        "meshlets": 32, "culled": 8, "triangles": 120,
+        "uploads": 1, "evictions": 0, "reuploads": 0, "read_bytes": 65536,
+        "resident_bytes": 65536, "pending_bytes": 0, "budget": 65536,
+        "fallback_instances": 2
+    }))?;
+    assert_eq!(old.fallback_instances, 2);
+    assert!(!old.streaming);
+    assert_eq!((old.traversal_groups, old.hierarchy_groups), (0, 0));
+    assert_eq!((old.requested_pages, old.required_pages), (0, 0));
+    assert_eq!((old.missing_pages, old.fallback_groups), (0, 0));
+    assert_eq!(old.page_table_bytes, 0);
+    Ok(())
 }
 
 #[test]

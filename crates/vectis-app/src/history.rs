@@ -225,6 +225,10 @@ fn retain_render(
             &include_bytes!("../../../shaders/mesh.hlsli")[..],
         ),
         (
+            "virtual_texture.hlsli",
+            &include_bytes!("../../../shaders/virtual_texture.hlsli")[..],
+        ),
+        (
             "raytracing.hlsli",
             &include_bytes!("../../../shaders/raytracing.hlsli")[..],
         ),

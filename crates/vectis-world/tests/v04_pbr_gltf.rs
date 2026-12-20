@@ -110,19 +110,11 @@ fn v04_invalid_fixtures_report_exact_file_and_json_fields() {
         err_uv0.message
     );
 
-    // 4. Unsupported alphaMode: BLEND
+    // 4. This previously unsupported fixture now imports with its authored opacity.
     let p_blend = invalid_dir.join("unsupported_alpha_blend.gltf");
-    let err_blend = import_gltf_static(&p_blend).unwrap_err();
-    assert!(
-        err_blend.message.contains("unsupported_alpha_blend.gltf"),
-        "must cite file path: {}",
-        err_blend.message
-    );
-    assert!(
-        err_blend.message.contains("materials[0].alphaMode") && err_blend.message.contains("BLEND"),
-        "must cite alphaMode and BLEND: {}",
-        err_blend.message
-    );
+    let blend = import_gltf_static(&p_blend).unwrap();
+    assert_eq!(blend.materials[0].alpha_mode, AlphaMode::Blend);
+    assert_eq!(blend.materials[0].base_color_factor[3], 0.75);
 
     // 5. texCoord >= 2 rejected with explicit field path
     let tmp = std::env::temp_dir().join(format!("vectis_v04_uv2_{}", std::process::id()));
@@ -204,7 +196,12 @@ fn v04_brick_wall_tangents_mirror_seam_and_edge_cases() {
     // 1. Explicit tangent mirrored brick wall
     let explicit = import_gltf_static(&dir.join("brick_wall_mirrored_tangent.gltf"))
         .expect("import brick_wall_mirrored_tangent");
-    assert_eq!(GLTF_VERTEX_STRIDE_BYTES, 56);
+    assert_eq!(GLTF_VERTEX_STRIDE_BYTES, 60);
+    assert!(explicit
+        .geometry
+        .vertices
+        .iter()
+        .all(|v| v.color == [255; 4]));
     assert!(explicit.geometry.primitives[0].had_tangents);
     assert_eq!(explicit.geometry.vertices.len(), 8);
     for (i, v) in explicit.geometry.vertices.iter().enumerate() {
@@ -502,15 +499,13 @@ fn v04_khronos_official_pbr_conformance_samples() {
         }
     }
 
-    // CompareAlphaCoverage contains BLEND materials -> strictly rejected with file + alphaMode!
+    // CompareAlphaCoverage exercises all three glTF alpha modes.
     let blend_sample =
         khronos_dir.join("CompareAlphaCoverage/CompareAlphaCoverage.vectis_png.gltf");
-    let err = import_gltf_static(&blend_sample).unwrap_err();
-    assert!(
-        err.message.contains("alphaMode") && err.message.contains("BLEND"),
-        "expected BLEND rejection on CompareAlphaCoverage, got: {}",
-        err.message
-    );
+    let coverage = import_gltf_static(&blend_sample).unwrap();
+    for mode in [AlphaMode::Opaque, AlphaMode::Mask, AlphaMode::Blend] {
+        assert!(coverage.materials.iter().any(|mat| mat.alpha_mode == mode));
+    }
 }
 
 #[test]
@@ -720,6 +715,7 @@ fn v04_legacy_v1_catalog_geometry_and_material_readonly_compat() {
         for v in &loaded.asset.vertices {
             assert_eq!(v.tangent, [1.0, 0.0, 0.0, 1.0]);
             assert_eq!(v.uv1, v.uv0);
+            assert_eq!(v.color, [255; 4]);
         }
     }
 

@@ -131,6 +131,29 @@ pub fn probe_adapter_capabilities(
         }
     };
 
+    let mut caps = query_device_capabilities(&device);
+    // Standalone enumeration intentionally isolates the optional live probe.
+    drop(device);
+    if caps.supports_bindless_root_signature {
+        if let Some(dxc_info) = dxc {
+            match run_bindless_compute_probe_on_adapter(
+                adapter,
+                adapter_info.clone(),
+                dxc_info,
+                None,
+                enable_debug_layer,
+            ) {
+                Ok(_) => caps.supports_bindless_compute_probe = true,
+                Err(e) => caps.probe_error = Some(format!("bindless compute probe failed: {e}")),
+            }
+        }
+    }
+    caps
+}
+
+/// Query the actual device used by a renderer. The caller still needs to run
+/// and verify the live bindless dispatch before reporting probe support.
+pub(crate) fn query_device_capabilities(device: &ID3D12Device) -> DeviceCapabilities {
     let mut sm_data = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_6,
     };
@@ -168,9 +191,9 @@ pub fn probe_adapter_capabilities(
     let supports_binding_tier_3 =
         opt_ok && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0;
 
-    let (supports_bindless_root_signature, mut probe_error) =
+    let (supports_bindless_root_signature, probe_error) =
         if supports_sm_6_6 && supports_binding_tier_3 {
-            match verify_bindless_root_signature(&device) {
+            match verify_bindless_root_signature(device) {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
             }
@@ -202,31 +225,6 @@ pub fn probe_adapter_capabilities(
             && ray.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
     };
 
-    // Release temporary probe device before running full compute probe if requested.
-    drop(device);
-
-    let supports_bindless_compute_probe = if supports_bindless_root_signature {
-        if let Some(dxc_info) = dxc {
-            match run_bindless_compute_probe_on_adapter(
-                adapter,
-                adapter_info.clone(),
-                dxc_info,
-                None,
-                enable_debug_layer,
-            ) {
-                Ok(_) => true,
-                Err(e) => {
-                    probe_error = Some(format!("bindless compute probe failed: {e}"));
-                    false
-                }
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
     DeviceCapabilities {
         device_created: true,
         highest_shader_model,
@@ -234,7 +232,7 @@ pub fn probe_adapter_capabilities(
         resource_binding_tier,
         supports_binding_tier_3,
         supports_bindless_root_signature,
-        supports_bindless_compute_probe,
+        supports_bindless_compute_probe: false,
         supports_mesh_shaders,
         supports_dxr_1_1,
         probe_error,

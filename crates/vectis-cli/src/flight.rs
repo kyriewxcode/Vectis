@@ -8,7 +8,7 @@ use vectis_math::{ChunkCoord, DVec3};
 use vectis_protocol::{LocalLightSpec, RunMode, StreamConfig};
 use vectis_render::scene::Sources;
 use vectis_rhi_dx12::city::{Renderer, View};
-use vectis_streaming::scheduler::Scheduler;
+use vectis_streaming::{io::AssetSource, scheduler::Scheduler};
 use vectis_world::WorldManifest;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -37,17 +37,18 @@ pub struct Flight {
     pub sun_angular_radius_deg: Option<f64>,
     pub current: Step,
     pub tick: u64,
+    pub stream_timeout: Duration,
 }
 
 impl Flight {
-    pub fn new(
-        renderer: Renderer,
+    fn scheduler(
+        source: AssetSource,
         dir: &Path,
         w: &WorldManifest,
         whole: bool,
         cpu: u64,
         gpu: u64,
-    ) -> Result<Self> {
+    ) -> Result<Scheduler> {
         let config = StreamConfig {
             mode: RunMode::Bench,
             seed: 42,
@@ -58,8 +59,70 @@ impl Flight {
             gpu_budget: gpu,
             timeout_ms: 20000,
         };
-        let scheduler = Scheduler::new(dir, w, &config, 4).map_err(anyhow::Error::msg)?;
-        Ok(Self {
+        Scheduler::with_asset_source(dir, w, &config, 4, source).map_err(anyhow::Error::msg)
+    }
+    pub fn new(
+        renderer: Renderer,
+        dir: &Path,
+        w: &WorldManifest,
+        whole: bool,
+        cpu: u64,
+        gpu: u64,
+    ) -> Result<Self> {
+        let scheduler =
+            Self::scheduler(renderer.streaming_asset_source(), dir, w, whole, cpu, gpu)?;
+        Ok(Self::from_scheduler(
+            renderer, scheduler, w, whole, cpu, gpu,
+        ))
+    }
+
+    /// Decode only the entity records for a packed startup while DX12 opens.
+    /// The regular transition still decides which cells to publish.
+    pub fn viewport(
+        dir: &Path,
+        w: &WorldManifest,
+        cpu: u64,
+        gpu: u64,
+        eye: DVec3,
+        open: impl FnOnce() -> Result<Renderer>,
+    ) -> Result<Self> {
+        if !std::env::var_os("VECTIS_CITY_CACHE").is_some_and(|p| !p.is_empty() && p != "0") {
+            return Self::new(open()?, dir, w, false, cpu, gpu);
+        }
+        let (renderer, pending) = std::thread::scope(|scope| -> Result<_> {
+            let records = scope.spawn(|| -> Result<_> {
+                let mut s = Self::scheduler(AssetSource::RenderPack, dir, w, false, cpu, gpu)?;
+                let center = ChunkCoord::from_world_pos(eye, w.chunk_size);
+                for &c in &w.chunks {
+                    if center.x.abs_diff(c.x) <= 1 && center.z.abs_diff(c.z) <= 1 {
+                        s.request(c, 1).map_err(anyhow::Error::msg)?;
+                    }
+                }
+                Ok(s)
+            });
+            let renderer = open()?;
+            Ok((
+                renderer,
+                records
+                    .join()
+                    .map_err(|_| anyhow!("initial streaming worker panicked"))?,
+            ))
+        })?;
+        if renderer.streaming_asset_source() != AssetSource::RenderPack {
+            drop(pending);
+            return Self::new(renderer, dir, w, false, cpu, gpu);
+        }
+        Ok(Self::from_scheduler(renderer, pending?, w, false, cpu, gpu))
+    }
+    fn from_scheduler(
+        renderer: Renderer,
+        scheduler: Scheduler,
+        w: &WorldManifest,
+        whole: bool,
+        cpu: u64,
+        gpu: u64,
+    ) -> Self {
+        Self {
             renderer,
             scheduler,
             whole,
@@ -74,7 +137,8 @@ impl Flight {
             sun_angular_radius_deg: w.sun_angular_radius_deg,
             current: Step::default(),
             tick: 0,
-        })
+            stream_timeout: WAIT,
+        }
     }
     /// Populate world-authored V0.5 local lights and default solar angular half-radius on `view`.
     pub fn apply_world_lighting(&self, view: &mut View, use_world_sun_radius: bool) {
@@ -83,15 +147,6 @@ impl Flight {
             if let Some(deg) = self.sun_angular_radius_deg {
                 view.sun_angular_radius_deg = deg as f32;
             }
-        }
-    }
-    pub fn prepare_bounds(&mut self) -> Result<()> {
-        let rotations = self.scheduler.entity_rotations();
-        if rotations.is_empty() {
-            self.renderer.set_debug_entities(self.scheduler.entities())
-        } else {
-            self.renderer
-                .set_debug_entities_with_rotations(self.scheduler.entities(), rotations)
         }
     }
     pub fn cpu_peak(&self) -> u64 {
@@ -134,7 +189,8 @@ impl Flight {
             .collect();
         if !obsolete.is_empty() {
             let start = Instant::now();
-            s.discard(&obsolete, WAIT).map_err(anyhow::Error::msg)?;
+            s.discard(&obsolete, self.stream_timeout)
+                .map_err(anyhow::Error::msg)?;
             wait += start.elapsed();
         }
         let mut changed = false;
@@ -175,7 +231,8 @@ impl Flight {
             .collect();
         if !delayed.is_empty() {
             let start = Instant::now();
-            s.wait_for(&delayed, WAIT).map_err(anyhow::Error::msg)?;
+            s.wait_for(&delayed, self.stream_timeout)
+                .map_err(anyhow::Error::msg)?;
             wait += start.elapsed();
         }
         if !missing.is_empty() {
@@ -187,6 +244,10 @@ impl Flight {
             "resident limit exceeded"
         );
         if changed {
+            if self.last.is_none() && std::env::var_os("VECTIS_STARTUP_LOG").is_some() {
+                eprintln!("  {} cells ready ({:.2}s waiting for disk/decode, {:.1} MiB CPU). Uploading geometry and textures",
+                    s.visible().len(), wait.as_secs_f64(), s.usage().cpu_bytes as f64 / 1048576.);
+            }
             let rotations = s.entity_rotations();
             if rotations.is_empty() {
                 self.renderer.update_streaming(s.visible())?;
@@ -261,7 +322,8 @@ impl Flight {
     pub fn shutdown(&mut self) -> Result<()> {
         self.renderer.drain()?;
         let s = &mut self.scheduler;
-        s.discard(&s.pending(), WAIT).map_err(anyhow::Error::msg)?;
+        s.discard(&s.pending(), self.stream_timeout)
+            .map_err(anyhow::Error::msg)?;
         for k in s.visible().keys().copied().collect::<Vec<_>>() {
             s.evict(k).map_err(anyhow::Error::msg)?;
         }
@@ -284,12 +346,11 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::gpu::TEST_DEVICE as GPU;
     use vectis_math::Camera;
     use vectis_protocol::AdapterSelection;
     use vectis_render::scene::Library;
     use vectis_rhi_dx12::city::View;
-    static GPU: Mutex<()> = Mutex::new(());
     fn small(tag: &str, cpu: u64, gpu: u64) -> Result<(tempfile::TempDir, Flight)> {
         let workspace = tempfile::tempdir()?;
         let dir = workspace.path().join(tag);

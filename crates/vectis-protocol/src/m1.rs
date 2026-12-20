@@ -444,6 +444,12 @@ pub struct RenderOptions {
     /// V0.5 IBL shading mode when `hdri_path` is active (`"split_sum"` default, or `"legacy"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ibl_mode: Option<String>,
+    /// HDRI lighting multiplier, independent of the displayed sky and camera exposure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ibl_intensity: Option<f32>,
+    /// Finite DXR diffuse occlusion ray length in metres. Omit to disable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtao_radius: Option<f32>,
 }
 
 impl Default for RenderOptions {
@@ -466,6 +472,8 @@ impl Default for RenderOptions {
             sun_angular_radius_deg: None,
             local_shadows: None,
             ibl_mode: None,
+            ibl_intensity: None,
+            rtao_radius: None,
         }
     }
 }
@@ -522,6 +530,24 @@ impl RenderOptions {
             self.shading_mode.as_deref(),
             &self.extra_channels,
         )?;
+        if self
+            .ibl_intensity
+            .is_some_and(|v| !(0.0..=64.0).contains(&v))
+        {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                "rendering.ibl_intensity must be in [0, 64]",
+            ));
+        }
+        if self
+            .rtao_radius
+            .is_some_and(|v| !self.dxr || !(0.05..=100.0).contains(&v))
+        {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                "rendering.rtao_radius requires dxr and must be in [0.05, 100] metres",
+            ));
+        }
         validate_render_v05_fields(
             "rendering.",
             self.sun_angular_radius_deg,
@@ -1170,6 +1196,28 @@ mod tests {
         let mut bad_cam = req;
         bad_cam.perspective_camera.as_mut().unwrap().fov_y_deg = 180.0;
         assert!(validate_v04_views(&[bad_cam]).is_err());
+    }
+
+    #[test]
+    fn v055_indirect_controls_are_opt_in_and_bounded() {
+        let mut opts = RenderOptions::default();
+        let default_json = serde_json::to_value(&opts).unwrap();
+        assert!(default_json.get("rtao_radius").is_none());
+        assert!(default_json.get("ibl_intensity").is_none());
+        opts.rtao_radius = Some(3.0);
+        assert!(opts.validate().is_err());
+        opts.dxr = true;
+        opts.ibl_intensity = Some(0.0);
+        opts.validate().unwrap();
+        for bad in [0.0, 101.0, f32::NAN] {
+            opts.rtao_radius = Some(bad);
+            assert!(opts.validate().is_err());
+        }
+        opts.rtao_radius = None;
+        for bad in [-1.0, 65.0, f32::INFINITY] {
+            opts.ibl_intensity = Some(bad);
+            assert!(opts.validate().is_err());
+        }
     }
 
     #[test]

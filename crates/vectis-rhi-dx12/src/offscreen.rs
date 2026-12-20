@@ -226,7 +226,15 @@ pub fn run_bindless_compute_probe(
         "cs_6_6",
         Some(&resolved_dir),
     )?;
+    run_bindless_compute_probe_dxil(ctx, &cs_dxil)
+}
 
+/// The bytecode may come from a validated cache. The result always comes
+/// from an actual dispatch, fence wait and readback on this device.
+pub(crate) fn run_bindless_compute_probe_dxil(
+    ctx: &mut Dx12Context,
+    cs_dxil: &[u8],
+) -> Result<u32, ProtocolError> {
     let root_sig = create_bindless_root_signature(&ctx.device, false, "Vectis::ComputeProbeRS")?;
 
     let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

@@ -1,4 +1,4 @@
-//! Vectis VMS1 meshlet page format, integrity verification, realistic fixture
+//! Vectis meshlet page formats, integrity verification, realistic fixture
 //! generation, and explicit CPU-readable collision sidecar separation.
 //!
 //! Matches `crates/vectis-baker/src/meshlet.rs` and
@@ -10,10 +10,9 @@
 //!   - [12..16]: vertex count `n` (u32, 1..=64)
 //!   - [16..28]: local AABB max (3 x f32)
 //!   - [28..32]: triangle count `t` (u32, 1..=64)
-//!   - [32..32 + 36*64]: up to 64 vertices (pos3, normal3, uv2, primitive u32)
-//!   - [2336..2336 + 4*64]: up to 64 local triangles ([u8; 3] + pad 0)
-//!   - [2592..4092]: zero padding
-//!   - [4092..4096]: `b"VMS1"` magic footer
+//!   - Vertex area starting at 32: 64 × 36 B (VMS1), 60 × 60 B (VMS2) or 59 × 64 B (VMS3)
+//!   - Up to 64 local triangles ([u8; 3] + pad 0), followed by zero padding
+//!   - [4092..4096]: VMS1, VMS2 or VMS3 magic footer
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,6 +27,7 @@ pub const CLUSTER_BYTES: usize = 4_096;
 pub const MAX_CLUSTERS_PER_PAGE: usize = 16;
 pub const CLUSTER_MAGIC: &[u8; 4] = b"VMS1";
 pub const CLUSTER_MAGIC_V2: &[u8; 4] = b"VMS2";
+pub const CLUSTER_MAGIC_V3: &[u8; 4] = b"VMS3";
 
 /// Compute lowercase hex SHA-256 matching `vectis_world::sha256_hex`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -58,7 +58,7 @@ pub struct ValidatedPage {
     pub total_triangles: u32,
 }
 
-/// Validate a raw meshlet page buffer against the exact VMS1 invariants enforced
+/// Validate a raw meshlet page buffer against the exact cluster invariants enforced
 /// in `crates/vectis-rhi-dx12/src/city/mesh.rs`.
 pub fn validate_meshlet_page(expected_sha256: Option<&str>, data: &[u8]) -> Result<ValidatedPage> {
     ensure!(
@@ -83,12 +83,14 @@ pub fn validate_meshlet_page(expected_sha256: Option<&str>, data: &[u8]) -> Resu
 
     for (cluster_idx, record) in data.as_chunks::<CLUSTER_BYTES>().0.iter().enumerate() {
         let footer = &record[4092..4096];
-        let (max_verts, tri_base) = if footer == CLUSTER_MAGIC_V2 {
+        let (max_verts, tri_base) = if footer == CLUSTER_MAGIC_V3 {
+            (59u32, 32 + 64 * 59)
+        } else if footer == CLUSTER_MAGIC_V2 {
             (60u32, 32 + 60 * 60)
         } else if footer == CLUSTER_MAGIC {
             (64u32, 32 + 36 * 64)
         } else {
-            bail!("bad VMS1/VMS2 footer in cluster {cluster_idx}");
+            bail!("bad VMS1/VMS2/VMS3 footer in cluster {cluster_idx}");
         };
         let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
         let n = word(12);
@@ -117,6 +119,28 @@ pub fn validate_meshlet_page(expected_sha256: Option<&str>, data: &[u8]) -> Resu
         total_vertices,
         total_triangles,
     })
+}
+
+#[test]
+fn meshlet_page_layout_limits_follow_each_footer() {
+    for (magic, limit, tri_base) in [
+        (b"VMS1", 64u8, 2336),
+        (b"VMS2", 60, 3632),
+        (b"VMS3", 59, 3808),
+    ] {
+        let mut data = [0; CLUSTER_BYTES];
+        data[4092..].copy_from_slice(magic);
+        data[12] = limit;
+        data[28] = 64;
+        let last_index = tri_base + 4 * 63 + 2;
+        data[last_index] = limit - 1;
+        let valid = validate_meshlet_page(None, &data).unwrap();
+        assert_eq!(valid.total_vertices, u32::from(limit));
+        data[last_index] = limit;
+        assert!(validate_meshlet_page(None, &data).is_err());
+        data[12] += 1;
+        assert!(validate_meshlet_page(None, &data).is_err());
+    }
 }
 
 /// Immutable meshlet page fixture with spatial/chunk metadata for M17 evaluation.
@@ -267,7 +291,7 @@ pub fn generate_synthetic_meshlet_page(
 }
 
 /// Load real baked `.vpage` files from a Vectis `shared/meshlets` directory and
-/// validate every single one against its filename SHA-256 and VMS1 invariants.
+/// validate every single one against its filename SHA-256 and cluster invariants.
 pub fn load_vpage_directory(dir: &Path) -> Result<Vec<MeshletPageFixture>> {
     ensure!(
         dir.is_dir(),

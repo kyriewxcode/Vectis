@@ -5,29 +5,80 @@ use std::collections::VecDeque;
 use vectis_render::controls::{Controls, Hud};
 use vectis_render::metrics::Frame;
 use vectis_rhi_dx12::city::surface::{Batch, HudVertex, Overlay};
+use vectis_rhi_dx12::city::DisplayMode;
 
 #[derive(Default)]
 pub struct Panel {
+    /// Packed core has camera presets and no streamed geometry cells.
+    pub packed: bool,
+    pub vt: Option<[usize; 4]>,
+    pub lod_error: Option<f32>,
     pub model: Hud,
+    // Frame number, end timestamp, and ticks per second on the direct queue.
+    last_completion: Option<(u64, u64, u64)>,
     history: VecDeque<[f32; 2]>,
+    pub gpu_budget: u64,
     pub details: bool,
     pub mesh: Overlay,
     context: egui::Context,
 }
+fn fps_label(ms: f64) -> String {
+    if ms <= 0. {
+        "-- fps".into()
+    } else if ms >= 100. {
+        format!("{:.1} fps", 1000. / ms)
+    } else {
+        format!("{:.0} fps", 1000. / ms)
+    }
+}
+
+fn frame_label(ms: f64) -> String {
+    if ms > 0. {
+        format!("Frame {ms:.2}")
+    } else {
+        "Frame --".into()
+    }
+}
+
 impl Panel {
-    pub fn push(&mut self, row: Frame) {
-        if self.history.len() == 120 {
-            self.history.pop_front();
+    /// Compare consecutive completions, including gaps between submissions.
+    /// CPU simulation dt can be several queued frames ahead of these timestamps.
+    pub fn push_completed(&mut self, mut row: Frame, end: u64) {
+        if let Some((frame, ..)) = self.last_completion {
+            if frame >= row.frame {
+                return;
+            }
         }
-        self.history
-            .push_back([row.frame_ms as f32, row.gpu_ms as f32]);
+        let hz = row.frequency;
+        row.frame_ms = match self.last_completion.replace((row.frame, end, hz)) {
+            Some((prev, tick, freq))
+                if prev + 1 == row.frame && freq == hz && hz > 0 && end > tick =>
+            {
+                (end - tick) as f64 * 1000. / hz as f64
+            }
+            _ => 0.,
+        };
+        self.push(row);
+    }
+
+    fn push(&mut self, row: Frame) {
+        if row.frame_ms > 0. {
+            if self.history.len() == 120 {
+                self.history.pop_front();
+            }
+            self.history
+                .push_back([row.frame_ms as f32, row.gpu_ms as f32]);
+        }
         self.model.push(row);
     }
 
     fn graph(&self, p: &egui::Painter, frame: u64, mode: &str) {
         let mint = Color32::from_rgb(89, 237, 197);
         let blue = Color32::from_rgb(116, 180, 255);
-        let dim = Color32::from_rgb(160, 181, 200);
+        let gold = Color32::from_rgb(255, 190, 107);
+        let violet = Color32::from_rgb(188, 158, 255);
+        let dim = Color32::from_rgb(169, 190, 208);
+        let white = Color32::WHITE;
         let track = Color32::from_rgb(43, 59, 75);
         let label = |x, y, size, color, body: &str| {
             p.text(
@@ -38,88 +89,294 @@ impl Panel {
                 color,
             );
         };
-        p.rect_filled(
-            Rect::from_min_max(pos2(14., 14.), pos2(318., 266.)),
-            10.,
-            Color32::from_rgba_unmultiplied(9, 18, 29, 235),
-        );
-        label(
-            28.,
-            247.,
-            11.,
-            dim,
-            &format!("{mode}    G details    H hide"),
-        );
+        let right = |y, color, body: &str| {
+            p.text(
+                pos2(342., y),
+                Align2::RIGHT_CENTER,
+                body,
+                FontId::monospace(12.),
+                color,
+            );
+        };
+        let block = |x, y, w, h, c| {
+            if w > 0. {
+                p.rect_filled(
+                    Rect::from_min_size(pos2(x, y), vec2(w, h)),
+                    (h * 0.5_f32).min(w * 0.5),
+                    c,
+                );
+            }
+        };
         let Some(f) = self.model.sample(frame) else {
-            label(28., 40., 13., dim, "Waiting for GPU timestamps");
+            label(28., 40., 13., white, "Waiting for GPU timestamps");
             return;
         };
-        label(
-            28.,
-            39.,
-            20.,
-            Color32::WHITE,
-            &format!("{:.0} fps", 1000. / f.frame_ms.max(0.01)),
+        let available = p.clip_rect().height();
+        let count = if available < 530. { 3 } else { 6 };
+        let mut passes: Vec<_> = f.passes.iter().collect();
+        passes.sort_by(|a, b| b.1.total_cmp(a.1));
+        passes.truncate(count);
+        let geometry = 177. + passes.len() as f32 * 19.;
+        let mesh = f.mesh.as_ref();
+        let lod = mesh.filter(|m| m.lod_histogram.iter().any(|&v| v > 0));
+        let memory = geometry + if lod.is_some() { 114. } else { 78. };
+        let bottom = memory
+            + 94.
+            + if mesh.is_some() { 22. } else { 0. }
+            + if self.vt.is_some() { 22. } else { 0. };
+        p.rect_filled(
+            Rect::from_min_max(pos2(14., 14.), pos2(356., bottom)),
+            10.,
+            Color32::from_rgba_unmultiplied(9, 18, 29, 236),
         );
-        label(137., 39., 12., mint, &format!("Frame {:.2}", f.frame_ms));
-        label(230., 39., 12., blue, &format!("GPU {:.2}", f.gpu_ms));
+        label(28., 39., 21., white, &fps_label(f.frame_ms));
+        label(136., 39., 13., mint, &frame_label(f.frame_ms));
+        right(39., blue, &format!("GPU {:.2} ms", f.gpu_ms));
+        let mut times: Vec<_> = self.history.iter().map(|r| r[0]).collect();
+        times.sort_unstable_by(f32::total_cmp);
+        let quantile = |pct: usize| {
+            times
+                .get((times.len() * pct).div_ceil(100).saturating_sub(1))
+                .copied()
+                .unwrap_or_default()
+        };
         let budget = 1000_f32 / 120.;
-        let peak = self
-            .history
-            .iter()
-            .flatten()
-            .copied()
-            .fold(budget * 1.2, f32::max);
-        let y = |ms: f32| 118. - 58. * ms / peak;
+        // Cap isolated spikes so a cold start cannot flatten the entire chart.
+        let peak = (quantile(95) * 1.2)
+            .min(quantile(50) * 3.)
+            .max(budget * 1.25);
+        let y = |ms: f32| 111. - 52. * (ms / peak).min(1.);
         for ms in [0., budget] {
-            p.line_segment([pos2(28., y(ms)), pos2(257., y(ms))], (1., track));
+            p.line_segment([pos2(28., y(ms)), pos2(290., y(ms))], (1., track));
         }
-        label(264., y(budget), 11., dim, "8.3ms");
+        right(y(budget), dim, "8.3 ms");
         for (i, color) in [mint, blue].into_iter().enumerate() {
             let points = self
                 .history
                 .iter()
                 .rev()
                 .enumerate()
-                .map(|(j, t)| pos2(257. - j as f32 * 1.92, y(t[i])))
+                .map(|(j, t)| {
+                    let x = 290. - j as f32 * 2.2;
+                    if t[i] > peak {
+                        p.circle_filled(pos2(x, 58.), 2., gold);
+                    }
+                    pos2(x, y(t[i]))
+                })
                 .collect();
             p.add(egui::Shape::line(points, (1.6, color)));
         }
-        let mut passes: Vec<_> = f.passes.iter().collect();
-        passes.sort_by(|a, b| b.1.total_cmp(a.1));
-        label(28., 136., 11., dim, "GPU PASSES                         ms");
-        for (i, (name, ms)) in passes.iter().take(4).enumerate() {
-            let cy = 156. + i as f32 * 21.;
+        label(
+            28.,
+            129.,
+            12.,
+            dim,
+            &format!("P50 {:.2}    P99 {:.2}", quantile(50), quantile(99)),
+        );
+        right(
+            129.,
+            gold,
+            &format!("Max {:.1} ms", times.last().copied().unwrap_or_default()),
+        );
+        let section = |y, title: &str, value: &str| {
+            block(28., y - 14., 314., 1., track);
+            label(28., y, 11., dim, title);
+            right(y, white, value);
+        };
+        section(
+            157.,
+            "GPU PASSES",
+            &format!("{} total  /  ms", f.passes.len()),
+        );
+        for (i, (name, ms)) in passes.iter().enumerate() {
+            let cy = 177. + i as f32 * 19.;
             label(
                 28.,
                 cy,
                 12.,
-                Color32::WHITE,
-                &name.chars().take(14).collect::<String>(),
+                white,
+                &name.chars().take(17).collect::<String>(),
             );
-            let bar = |w| Rect::from_min_size(pos2(136., cy - 3.), vec2(w, 6.));
-            p.rect_filled(bar(116.), 3., track);
-            let fraction = **ms / passes[0].1.max(0.000001);
-            p.rect_filled(
-                bar(116. * fraction as f32),
-                3.,
+            block(158., cy - 3., 133., 6., track);
+            block(
+                158.,
+                cy - 3.,
+                133. * (**ms / passes[0].1.max(0.000001)) as f32,
+                6.,
                 if i == 0 { mint } else { blue },
             );
-            label(264., cy, 12., Color32::WHITE, &format!("{ms:.2}"));
+            right(cy, white, &format!("{ms:.3}"));
         }
+        let tris = mesh.map_or_else(
+            || f.occlusion.map_or(f.triangles, |o| o.triangles),
+            |m| m.triangles,
+        );
+        section(
+            geometry + 9.,
+            "GEOMETRY",
+            &format!("{:.2} M triangles", tris as f64 / 1e6),
+        );
+        let (kind, total, visible, hiz) = if let Some(m) = mesh {
+            (
+                "meshlets",
+                m.meshlets,
+                m.meshlets.saturating_sub(m.culled),
+                m.occluded_meshlets,
+            )
+        } else {
+            (
+                "instances",
+                f.instances,
+                f.occlusion.map_or(f.visible, |o| o.submitted),
+                f.occlusion.map_or(0, |o| o.culled),
+            )
+        };
+        let rejected = total.saturating_sub(visible + hiz);
+        let stack = |cy, values: &[u32], colors: &[Color32]| {
+            let sum = values.iter().map(|&v| v as f32).sum::<f32>().max(1.);
+            let mut x = 28.;
+            for (&v, &color) in values.iter().zip(colors) {
+                let w = 314. * v as f32 / sum;
+                block(x, cy, (w - 1.).max(0.), 7., color);
+                x += w;
+            }
+        };
+        label(
+            28.,
+            geometry + 29.,
+            12.,
+            white,
+            &format!("{visible} / {total} {kind}"),
+        );
+        right(
+            geometry + 29.,
+            mint,
+            &format!("{:.0}% drawn", 100. * visible as f32 / total.max(1) as f32),
+        );
+        stack(
+            geometry + 42.,
+            &[visible, rejected, hiz],
+            &[mint, blue, violet],
+        );
+        label(28., geometry + 61., 11., mint, "Drawn");
+        label(
+            107.,
+            geometry + 61.,
+            11.,
+            blue,
+            &format!("Frustum {rejected}"),
+        );
+        right(geometry + 61., violet, &format!("Hi-Z {hiz}"));
+        if let Some(m) = lod {
+            let colors = [mint, blue, violet, gold, Color32::LIGHT_RED, dim];
+            stack(geometry + 76., &m.lod_histogram, &colors);
+            for (i, &c) in colors.iter().enumerate() {
+                label(
+                    28. + 54. * i as f32,
+                    geometry + 95.,
+                    11.,
+                    c,
+                    ["LOD 0", "LOD 1", "LOD 2", "LOD 3", "LOD 4", "LOD 5+"][i],
+                );
+            }
+        }
+        section(
+            memory + 9.,
+            "RESIDENCY",
+            &format!("Upload {:.0} KiB", f.upload_bytes as f64 / 1024.),
+        );
+        let meter = |y, name: &str, used: u64, limit: u64, color, unit: &str| {
+            label(28., y, 12., white, name);
+            let ratio = used as f32 / limit.max(1) as f32;
+            block(91., y - 3., 102., 6., track);
+            block(
+                91.,
+                y - 3.,
+                102. * ratio.min(1.),
+                6.,
+                if ratio > 0.9 { gold } else { color },
+            );
+            right(y, white, &format!("{used} / {limit} {unit}"));
+        };
+        let mut row = memory + 31.;
+        meter(
+            row,
+            "Scene",
+            f.gpu_bytes >> 20,
+            self.gpu_budget >> 20,
+            blue,
+            "MiB",
+        );
+        if let Some(m) = mesh {
+            row += 22.;
+            if self.packed && !m.streaming {
+                label(28., row, 12., violet, "LOD table in scene");
+                right(
+                    row,
+                    white,
+                    &format!("{:.1} MiB", m.resident_bytes as f64 / 1048576.),
+                );
+            } else {
+                meter(
+                    row,
+                    "Mesh",
+                    m.resident_bytes >> 20,
+                    m.budget >> 20,
+                    violet,
+                    "MiB",
+                );
+            }
+        }
+        if let Some([slots, resident, _, _]) = self.vt {
+            row += 22.;
+            meter(row, "VT", resident as u64, slots as u64, mint, "pg");
+        }
+        let missing = self.vt.map_or(0, |v| v[3]);
+        let pages = mesh.map_or(0, |m| m.missing_pages);
+        let status = if self.packed {
+            match self.lod_error {
+                Some(e) if mesh.is_some_and(|m| m.streaming) => {
+                    format!("LOD {e:.2} px   Missing Mesh {pages}   VT {missing}")
+                }
+                Some(e) => format!("LOD {e:.2} px    Missing VT {missing}"),
+                None => format!("Indexed    Missing VT {missing}"),
+            }
+        } else {
+            format!("Missing   Mesh {pages}    VT {missing}")
+        };
+        label(
+            28.,
+            row + 21.,
+            12.,
+            if pages > 0 || missing > 0 { gold } else { dim },
+            &status,
+        );
+        block(28., bottom - 33., 314., 1., track);
+        label(
+            28.,
+            bottom - 17.,
+            11.,
+            dim,
+            &format!("{mode}    G details    H hide"),
+        );
+        right(bottom - 17., dim, &format!("#{}", f.frame));
     }
-    pub fn layout(&mut self, c: &Controls, frame: u64) -> Result<()> {
+    pub fn layout(
+        &mut self,
+        c: &Controls,
+        frame: u64,
+        display: DisplayMode,
+        mesh_available: bool,
+    ) -> Result<()> {
         self.mesh.verts.clear();
         self.mesh.batches.clear();
         if !c.hud {
             return Ok(());
         }
         let [width, height] = c.size.map(|n| n as f32);
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, height))),
-            ..Default::default()
-        };
-        let mode = if c.paused {
+        let mode = if self.packed {
+            "CORE"
+        } else if c.paused {
             "PAUSED"
         } else if c.playback {
             "REPLAY"
@@ -130,133 +387,297 @@ impl Panel {
         } else {
             "FLY"
         };
-        let mut lines = Vec::new();
+        type Section = (&'static str, Vec<(&'static str, String)>);
+        let mut sections: Vec<Section> = Vec::new();
+        let mut passes = Vec::new();
+        let sample = self.model.sample(frame);
         if self.details {
-            if let Some(f) = self.model.sample(frame) {
-                lines.push(format!(
-                    "{:>5.0} fps    frame {:>5.2} ms    GPU {:>5.2} ms",
-                    1000. / f.frame_ms,
-                    f.frame_ms,
-                    f.gpu_ms
-                ));
-                lines.push(format!(
-                    "Culling     {:>5} / {:<5}      {:>6} tris",
-                    f.occlusion.map_or(f.visible, |o| o.submitted),
-                    f.instances,
-                    f.mesh.as_ref().map_or_else(
-                        || f.occlusion.map_or(f.triangles, |o| o.triangles),
-                        |m| m.triangles
-                    )
-                ));
-                if let Some(m) = &f.mesh {
-                    lines.push(format!(
-                        "Meshlets   {} / {}     {:>4.1} MiB",
-                        m.meshlets - m.culled,
-                        m.meshlets,
-                        m.resident_bytes as f64 / 1048576.
-                    ));
-                    lines.push(format!(
-                        "Pages    +{} -{}     {} coarse instances",
-                        m.uploads, m.evictions, m.fallback_instances
-                    ));
-                }
-                if let Some(d) = &f.dxr {
-                    lines.push(format!(
-                        "DXR    {} instances     {:>4.1} MiB",
-                        d.instances,
-                        d.resident_bytes as f64 / 1048576.
-                    ));
-                }
+            if let Some(f) = sample {
+                let tris = f.mesh.as_ref().map_or_else(
+                    || f.occlusion.map_or(f.triangles, |o| o.triangles),
+                    |m| m.triangles,
+                );
+                let mut geometry = vec![
+                    (
+                        "Instances",
+                        format!(
+                            "{} / {}",
+                            f.occlusion.map_or(f.visible, |o| o.submitted),
+                            f.instances
+                        ),
+                    ),
+                    ("Triangles", tris.to_string()),
+                ];
                 if let Some(o) = f.occlusion {
-                    lines.push(format!(
-                        "Hi-Z      {:>5} hidden      {:>5} restored",
-                        o.culled, o.recovered
+                    geometry.push((
+                        "Hidden / restored",
+                        format!("{} / {}", o.culled, o.recovered),
                     ));
                 }
-                lines.push(format!(
-                    "Resident    {:>2} cells          ({:>2}, {:>2})",
-                    f.chunks, f.camera[0], f.camera[1]
-                ));
-                lines.push(format!(
-                    "Scene       CPU {:>4.1} MiB     GPU {:>4.1} MiB",
-                    f.cpu_bytes as f64 / 1048576.,
-                    f.gpu_bytes as f64 / 1048576.
-                ));
-                lines.push(format!(
-                    "Transfer  {:>5} KiB up   {:>5} KiB pending",
-                    f.upload_bytes / 1024,
-                    f.retiring_bytes / 1024
-                ));
-                let passes: Vec<_> = f
-                    .passes
-                    .iter()
-                    .map(|(key, value)| format!("{key} {value:.3}"))
-                    .collect();
-                for group in passes.chunks(2) {
-                    lines.push(group.join("    "));
+                if let Some(m) = &f.mesh {
+                    geometry.extend([
+                        (
+                            "Meshlets",
+                            format!("{} / {}", m.meshlets.saturating_sub(m.culled), m.meshlets),
+                        ),
+                        (
+                            "Frustum / Hi-Z",
+                            format!(
+                                "{} / {}",
+                                m.culled.saturating_sub(m.occluded_meshlets),
+                                m.occluded_meshlets
+                            ),
+                        ),
+                        ("Backfaces", m.backfaces.to_string()),
+                    ]);
                 }
-                lines.push(format!(
-                    "Sample {}    Tick {}    Missing {}",
-                    f.frame, f.tick, f.missing
-                ));
-            } else {
-                lines.push("Waiting for GPU timestamps".into());
+                sections.push(("VISIBILITY", geometry));
+                if let Some(m) = &f.mesh {
+                    let mut lod = Vec::new();
+                    if let Some(error) = self.lod_error {
+                        let [a, b, c, d, e, g] = m.lod_histogram;
+                        lod.push(("LOD 0 / 1 / 2", format!("{a} / {b} / {c}")));
+                        lod.push(("LOD 3 / 4 / 5+", format!("{d} / {e} / {g}")));
+                        let auto: u32 = m.lod_histogram.iter().sum();
+                        lod.push((
+                            "Auto / fixed",
+                            format!(
+                                "{} / {}",
+                                auto,
+                                m.meshlets.saturating_sub(m.culled).saturating_sub(auto)
+                            ),
+                        ));
+                        lod.push((
+                            "LOD error",
+                            if error == 0. {
+                                "Locked   0 resume".into()
+                            } else {
+                                format!("{error:.2} px    [ ]   0 lock")
+                            },
+                        ));
+                    }
+                    if self.packed && !m.streaming {
+                        lod.push((
+                            "LOD table in scene",
+                            format!("{:.1} MiB", m.resident_bytes as f64 / 1048576.),
+                        ));
+                    } else if m.streaming && !self.packed {
+                        let [up, down] = m.lod_changes;
+                        lod.push(("Finer / coarser", format!("{up} / {down}")));
+                        lod.push((
+                            "Groups visited",
+                            format!("{} / {}", m.traversal_groups, m.hierarchy_groups),
+                        ));
+                        lod.push(("Coarse groups", m.fallback_groups.to_string()));
+                    }
+                    if !lod.is_empty() {
+                        sections.push(("LEVEL OF DETAIL", lod));
+                    }
+                }
+                if let Some(m) = f.mesh.as_ref().filter(|m| !self.packed || m.streaming) {
+                    let mut pages = vec![
+                        (
+                            "Mesh pool",
+                            format!(
+                                "{:.1} / {} MiB",
+                                m.resident_bytes as f64 / 1048576.,
+                                m.budget >> 20
+                            ),
+                        ),
+                        (
+                            "Loaded / evicted",
+                            format!("+{} / -{}", m.uploads, m.evictions),
+                        ),
+                    ];
+                    if m.streaming {
+                        pages.push((
+                            "Requested / base",
+                            format!("{} / {}", m.requested_pages, m.required_pages),
+                        ));
+                        pages.push(("Missing pages", m.missing_pages.to_string()));
+                        pages.push((
+                            "Page table",
+                            format!("{:.1} KiB", m.page_table_bytes as f64 / 1024.),
+                        ));
+                    } else {
+                        pages.push(("Coarse instances", m.fallback_instances.to_string()));
+                    }
+                    sections.push(("MESH STREAMING", pages));
+                }
+                if let Some([slots, resident, requested, missing]) = self.vt {
+                    sections.push((
+                        "VIRTUAL TEXTURES",
+                        vec![
+                            ("Resident pages", format!("{resident} / {slots}")),
+                            ("Needed / missing", format!("{requested} / {missing}")),
+                        ],
+                    ));
+                }
+                let mut scene = Vec::new();
+                if self.packed {
+                    scene.push((
+                        "GPU / budget",
+                        format!(
+                            "{:.1} / {} MiB",
+                            f.gpu_bytes as f64 / 1048576.,
+                            self.gpu_budget >> 20
+                        ),
+                    ));
+                } else {
+                    scene.push((
+                        "CPU / GPU",
+                        format!(
+                            "{:.1} / {:.1} MiB",
+                            f.cpu_bytes as f64 / 1048576.,
+                            f.gpu_bytes as f64 / 1048576.
+                        ),
+                    ));
+                    scene.push((
+                        "Cells / missing",
+                        format!(
+                            "{} / {}    ({}, {})",
+                            f.chunks, f.missing, f.camera[0], f.camera[1]
+                        ),
+                    ));
+                    scene.push((
+                        "Upload / pending",
+                        format!(
+                            "{} / {} KiB",
+                            f.upload_bytes / 1024,
+                            f.retiring_bytes / 1024
+                        ),
+                    ));
+                }
+                if let Some(d) = f.dxr {
+                    scene.push((
+                        "DXR instances",
+                        format!(
+                            "{}   {:.1} MiB",
+                            d.instances,
+                            d.resident_bytes as f64 / 1048576.
+                        ),
+                    ));
+                }
+                sections.push(("SCENE MEMORY", scene));
+                passes.extend(f.passes.iter());
+                passes.sort_by(|a, b| b.1.total_cmp(a.1));
             }
         }
+        let legend = match display {
+            DisplayMode::TexelDensity => {
+                "Base tx/m   Pink 0   Red <32   Amber <64   Green <256   Blue 256+   Gray no map"
+            }
+            DisplayMode::Lod if self.lod_error.is_some() => {
+                "0 teal  1 blue  2 purple  3 gold  4 orange  5+ pink  Fixed gray"
+            }
+            DisplayMode::Lod => "Gray single   Orange near   Blue far",
+            DisplayMode::Overdraw => {
+                "Before depth    Blue 1   Teal 2   Yellow 3   Orange 4-6   Red 7+"
+            }
+            DisplayMode::Meshlets if self.packed => "Stable meshlet IDs    F9 show LOD levels",
+            DisplayMode::Meshlets => "Stable meshlet IDs    9 show LOD levels",
+            _ => "",
+        };
+        let split = !passes.is_empty();
+        let panel_w = if split { 752. } else { 412. };
+        let left_h = sections
+            .iter()
+            .map(|(_, rows)| 36. + rows.len() as f32 * 20.)
+            .sum::<f32>();
+        let right_h = 40. + passes.len() as f32 * 24.;
+        let footer = 94. + left_h.max(right_h);
+        let bottom = footer + if legend.is_empty() { 80. } else { 102. };
+        let zoom = if self.details {
+            1.24_f32
+                .min(height / (bottom + 16.))
+                .min(width / (panel_w + 32.))
+        } else {
+            1.30_f32.min(height / 563.).min(width / 370.)
+        }
+        .max(0.1);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0., 0.),
+                vec2(width / zoom, height / zoom),
+            )),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(zoom);
         let context = self.context.clone();
-        let mut out = context.run_ui(raw, |ui| {
-            let painter = ui.painter();
-            if !self.details {
-                return self.graph(painter, frame, mode);
-            }
-            let accent = Color32::from_rgb(103, 230, 199);
-            let muted = Color32::from_rgb(163, 184, 199);
-            let bottom = 110. + lines.len() as f32 * 18.;
-            painter.rect_filled(
-                Rect::from_min_max(pos2(14., 14.), pos2(428., bottom)),
-                8.,
-                Color32::from_rgba_unmultiplied(10, 19, 29, 232),
-            );
-            painter.rect_filled(
-                Rect::from_min_size(pos2(26., 27.), vec2(3., 15.)),
-                1.,
-                accent,
-            );
-            let text = |x, y, body: String, color| {
-                painter.text(
-                    pos2(x, y),
-                    Align2::LEFT_TOP,
-                    body,
-                    FontId::monospace(14.),
-                    color,
-                );
+        let mut out=context.run_ui(raw,|ui|{
+            let p=ui.painter();
+            if !self.details{return self.graph(p,frame,mode);}
+            let Some(f)=sample else{return self.graph(p,frame,mode)};
+            let mint=Color32::from_rgb(102,235,199);
+            let blue=Color32::from_rgb(128,191,255);
+            let purple=Color32::from_rgb(197,171,255);
+            let gold=Color32::from_rgb(255,198,123);
+            let dim=Color32::from_rgb(172,194,211);
+            let white=Color32::WHITE;
+            let box_at=|x,y,w,h,r,color|{p.rect_filled(Rect::from_min_size(pos2(x,y),vec2(w,h)),r,color);};
+            let text=|x,y,anchor,sz,color,s:&str|{
+                p.text(pos2(x,y),anchor,s,FontId::monospace(sz),color);
             };
-            text(
-                39.,
-                26.,
-                format!("VECTIS   /   {mode}   /   {:?}", c.channel),
-                accent,
-            );
-            for (i, line) in lines.iter().enumerate() {
-                text(
-                    26.,
-                    54. + 18. * i as f32,
-                    line.to_owned(),
-                    if i < 2 { Color32::WHITE } else { muted },
-                );
+            let left=Align2::LEFT_CENTER;
+            let right=Align2::RIGHT_CENTER;
+            let edge=14.+panel_w;
+            box_at(14.,14.,panel_w,bottom-14.,12.,Color32::from_rgba_unmultiplied(8,16,26,242));
+            text(30.,36.,left,13.,mint,&format!("VECTIS   /   {mode}   /   {display:?}"));
+            if split{
+                let location = if self.packed {
+                    let [x, y, z] = f.position;
+                    format!("XYZ {x:.1} {y:.1} {z:.1}")
+                } else {
+                    format!("Tick {}", f.tick)
+                };
+                text(edge-16.,36.,right,12.,dim,&format!("{} x {}    Frame {}    {location}", c.size[0],c.size[1],f.frame));
             }
-            text(
-                26.,
-                bottom - 40.,
-                "G graph   1-7 channel   P pause   R rec   L play".into(),
-                accent,
-            );
-            text(
-                26.,
-                bottom - 22.,
-                "Drag to look   WASD + QE   H HUD   Esc exit".into(),
-                muted,
-            );
+            text(30.,66.,left,22.,white,&fps_label(f.frame_ms));
+            text(154.,66.,left,15.,mint,&format!("{} ms",frame_label(f.frame_ms)));
+            text(302.,66.,left,15.,blue,&format!("GPU {:.2} ms",f.gpu_ms));
+            let mut y=90.;
+            for (i,(title,rows)) in sections.iter().enumerate(){
+                let color=[mint,purple,blue,gold,mint][i%5];
+                box_at(26.,y,388.,28.+20.*rows.len() as f32,6.,Color32::from_rgb(22,35,49));
+                box_at(37.,y+8.,3.,11.,1.,color);
+                text(48.,y+14.,left,12.,color,title);
+                y+=34.;
+                for (name,value) in rows{
+                    text(38.,y,left,13.,dim,name);
+                    text(402.,y,right,13.,white,value);
+                    y+=20.;
+                }
+                y+=2.;
+            }
+            if let Some((_,max))=passes.first(){
+                box_at(424.,90.,330.,footer-100.,6.,Color32::from_rgb(18,30,44));
+                text(438.,107.,left,13.,blue,&format!("GPU PASSES   /   {}",passes.len()));
+                text(741.,107.,right,12.,dim,"ms");
+                for (i,(name,ms)) in passes.iter().enumerate(){
+                    let cy=135.+i as f32*24.;
+                    let col=if i==0{mint}else{blue};
+                    text(438.,cy,left,13.,if i<3 {white}else{dim},name);
+                    box_at(613.,cy-3.,66.,6.,3.,Color32::from_rgb(41,58,75));
+                    let w=66.*(**ms/max.max(0.000001)) as f32;
+                    if w>0. {box_at(613.,cy-3.,w,6.,3.,col);}
+                    text(741.,cy,right,13.,if i<3 {col}else{white},&format!("{ms:.3}"));
+                }
+            }
+            let keys=if self.packed && mesh_available {"F1 RGB  F2 ID  F3 Albedo  F4 Normal  F5 Depth  F6 Bounds  F7 Heat  F8 Meshlets  F9 LOD  F10 Density"}
+              else if self.packed {"F1 RGB  F2 ID  F3 Albedo  F4 Normal  F5 Depth  F6 Bounds  F7 Heat  F10 Density"}
+              else if mesh_available {"1 RGB   2 ID   3 Albedo   4 Normal   5 Depth   6 Bounds   7 Heat   8 Meshlets   9 LOD"}
+              else {"1 RGB   2 ID   3 Albedo   4 Normal   5 Depth   6 Bounds   7 Heat   9 LOD"};
+            if split{
+                text(30.,footer+12.,left,12.,mint,keys);
+                let navigation = if self.packed { "1-6 Cameras   Drag to look   WASD + QE   Shift fast   Esc exit" }
+                    else { "Drag to look   WASD + QE   P pause   R record   L play   Esc exit" };
+                text(30.,footer+34.,left,12.,dim,navigation);
+                text(30.,footer+56.,left,12.,gold,legend);
+            }
+            text(edge-16.,bottom-20.,right,13.,white,"G graph    H hide");
         });
         for (id, deltas) in out.textures_delta.set.drain() {
             for delta in deltas {
@@ -321,9 +742,140 @@ impl Panel {
 fn hud_real_font_and_mesh() {
     let mut hud = Panel::default();
     let mut c = Controls::new("test".into(), [800, 450]);
-    hud.layout(&c, 1).unwrap();
+    hud.layout(&c, 1, DisplayMode::Rgb, true).unwrap();
     assert!(!hud.mesh.verts.is_empty() && !hud.mesh.image.is_empty() && hud.mesh.dirty);
     c.hud = false;
-    hud.layout(&c, 2).unwrap();
+    hud.layout(&c, 2, DisplayMode::Rgb, true).unwrap();
     assert!(hud.mesh.verts.is_empty());
+}
+
+#[test]
+fn streaming_counters_fit_hud() -> Result<()> {
+    use vectis_render::metrics::{Frame, MeshStats};
+    let mut hud = Panel {
+        details: true,
+        lod_error: Some(2.),
+        ..Default::default()
+    };
+    hud.model.push(Frame {
+        frame: 1,
+        frame_ms: 8.,
+        gpu_ms: 6.,
+        mesh: Some(MeshStats {
+            streaming: true,
+            meshlets: 50_138,
+            culled: 27_293,
+            lod_histogram: [1247, 3726, 375, 0, 0, 0],
+            lod_changes: [12, 24],
+            traversal_groups: 1_234_567,
+            hierarchy_groups: 2_345_678,
+            fallback_groups: 123_456,
+            requested_pages: 123_456,
+            required_pages: 12_345,
+            missing_pages: 111_111,
+            page_table_bytes: 32 << 20,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let controls = Controls::new("test".into(), [1024, 720]);
+    hud.layout(&controls, 1, DisplayMode::Lod, true)?;
+    // Include the panel's one-pixel antialiasing fringe.
+    assert!(hud
+        .mesh
+        .verts
+        .iter()
+        .all(|v| (v.pos[0] + 1.) * 512. <= 429.));
+    Ok(())
+}
+
+#[test]
+fn hud_uses_same_queue_as_gpu_passes_even_when_cpu_runs_ahead() {
+    let mut hud = Panel::default();
+    let mut sample = |id, tick, frequency| {
+        hud.push_completed(
+            Frame {
+                frame: id,
+                frequency,
+                frame_ms: 8.04,
+                gpu_ms: 556.68,
+                ..Default::default()
+            },
+            tick,
+        );
+        hud.model.sample(id).unwrap().frame_ms
+    };
+    let hz = 1_000_000_000;
+    assert_eq!(fps_label(sample(1, hz, hz)), "-- fps");
+    let slow = sample(2, hz + 556_680_000, hz);
+    assert!((slow - 556.68).abs() < 1e-6);
+    assert_eq!(fps_label(slow), "1.8 fps");
+    assert_eq!(sample(3, 3 * hz, hz), 1443.32); // includes idle time
+    assert_eq!(sample(5, 4 * hz, hz), 0.);
+    assert_eq!(sample(6, hz, hz), 0.);
+    assert_eq!(sample(7, hz + 100, 0), 0.);
+    assert_eq!(sample(8, hz + 200, hz), 0.);
+    assert_eq!(hud.history.len(), 2);
+}
+
+#[test]
+fn packed_camera_panels_toggle_with_vt() -> Result<()> {
+    let mut hud = Panel::default();
+    hud.packed = true;
+    hud.gpu_budget = 6550 << 20;
+    hud.vt = Some([14400, 1408, 1408, 0]);
+    hud.lod_error = Some(2.);
+    hud.push(Frame {
+        frame: 1,
+        frame_ms: 16.,
+        gpu_ms: 12.,
+        position: [337.59, 6.09, 320.57],
+        mesh: Some(vectis_render::metrics::MeshStats {
+            streaming: true,
+            budget: 1024 << 20,
+            requested_pages: 977,
+            resident_bytes: 977 << 16,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut c = Controls::new("core".into(), [1920, 1080]);
+    for details in [true, false] {
+        hud.details = details;
+        c.hud = true;
+        hud.layout(&c, 1, DisplayMode::Overdraw, true)?;
+        assert!(!hud.mesh.verts.is_empty());
+        c.hud = false;
+        hud.layout(&c, 1, DisplayMode::Overdraw, true)?;
+        assert!(hud.mesh.verts.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn profiler_switches_layouts_across_window_sizes() -> Result<()> {
+    let mut hud = Panel::default();
+    hud.push(Frame {
+        frame: 1,
+        frame_ms: 6.,
+        gpu_ms: 3.,
+        passes: (0..25)
+            .map(|i| (format!("pass_{i}"), i as f64 / 100.))
+            .collect(),
+        ..Default::default()
+    });
+    for size in [[1920, 1080], [800, 450], [1280, 720]] {
+        let controls = Controls::new("test".into(), size);
+        for details in [false, true, false] {
+            hud.details = details;
+            hud.layout(&controls, 1, DisplayMode::Rgb, true)?;
+            assert!(!hud.mesh.verts.is_empty());
+            assert!(hud
+                .mesh
+                .verts
+                .iter()
+                .all(|v| v.pos.iter().all(|n| n.abs() <= 1.)));
+        }
+    }
+    Ok(())
 }

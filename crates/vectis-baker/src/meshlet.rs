@@ -1,7 +1,7 @@
-//! Material-separated, winding-preserving `VMS2` meshlets. Each independently hashed 64 KiB page
-//! holds up to sixteen 4 KiB cluster records. Each cluster holds up to 60 60-byte GPU vertices
-//! (`position[3], normal[3], tangent[4], uv0[2], uv1[2], primitive`) and 64 triangles:
-//! `32 + 60*60 + 64*4 = 3888 <= 4092` bytes, with `b"VMS2"` magic footer at `[4092..4096]`.
+//! Material-separated, winding-preserving meshlets. A 64 KiB page holds up to sixteen 4 KiB
+//! clusters, each with a 32-byte header, vertex array, 64 local triangles and magic at 4092.
+//! VMS2 stores 60 vertices of 60 bytes. VMS3 appends RGBA8 after the primitive slot,
+//! fitting 59 vertices of 64 bytes in the same cluster.
 use super::*;
 
 pub const CLUSTER_BYTES: usize = 4096;
@@ -11,9 +11,16 @@ pub const CLUSTER_MAX_VERTS: usize = 60;
 pub const CLUSTER_MAX_TRIS: usize = 64;
 pub const CLUSTER_VERTEX_STRIDE: usize = 60;
 pub const CLUSTER_MAGIC: &[u8; 4] = b"VMS2";
+pub const COLORED_CLUSTER_MAX_VERTS: usize = 59;
+pub const COLORED_CLUSTER_VERTEX_STRIDE: usize = 64;
+pub const COLORED_CLUSTER_MAGIC: &[u8; 4] = b"VMS3";
 
 const _: () = assert!(
     32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS + 4 * CLUSTER_MAX_TRIS <= CLUSTER_BYTES - 4
+);
+const _: () = assert!(
+    32 + COLORED_CLUSTER_VERTEX_STRIDE * COLORED_CLUSTER_MAX_VERTS + 4 * CLUSTER_MAX_TRIS
+        <= CLUSTER_BYTES - 4
 );
 
 fn invalid(message: &str) -> ProtocolError {
@@ -22,11 +29,20 @@ fn invalid(message: &str) -> ProtocolError {
 
 #[derive(Default)]
 struct Cluster {
+    colored: bool,
     vertices: Vec<u32>,
     triangles: Vec<[u8; 3]>,
 }
 
 impl Cluster {
+    fn max_verts(&self) -> usize {
+        if self.colored {
+            COLORED_CLUSTER_MAX_VERTS
+        } else {
+            CLUSTER_MAX_VERTS
+        }
+    }
+
     fn push(&mut self, tri: &[u32]) -> bool {
         let n = self.vertices.len();
         let mut local = [0; 3];
@@ -38,7 +54,7 @@ impl Cluster {
                 (self.vertices.len() - 1) as u8
             };
         }
-        if self.vertices.len() > CLUSTER_MAX_VERTS || self.triangles.len() == CLUSTER_MAX_TRIS {
+        if self.vertices.len() > self.max_verts() || self.triangles.len() == CLUSTER_MAX_TRIS {
             self.vertices.truncate(n);
             return false;
         }
@@ -84,14 +100,22 @@ impl Cluster {
                     .flat_map(f32::to_le_bytes),
             );
             record.extend(primitive.to_le_bytes());
+            if self.colored {
+                record.extend(v.color);
+            }
         }
-        record.resize(32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS, 0);
+        let (stride, magic) = if self.colored {
+            (COLORED_CLUSTER_VERTEX_STRIDE, COLORED_CLUSTER_MAGIC)
+        } else {
+            (CLUSTER_VERTEX_STRIDE, CLUSTER_MAGIC)
+        };
+        record.resize(32 + stride * self.max_verts(), 0);
         for [a, b, c] in self.triangles.drain(..) {
             record.extend([a, b, c, 0]);
         }
         // Format tag lives beyond the vertex and triangle arrays.
         record.resize(CLUSTER_BYTES - 4, 0);
-        record.extend(*CLUSTER_MAGIC);
+        record.extend(*magic);
         if out.last().is_none_or(|page| page.len() == PAGE_BYTES) {
             out.push(Vec::new());
         }
@@ -100,11 +124,34 @@ impl Cluster {
     }
 }
 
+/// Append a cluster whose exact membership was decided by the hierarchy builder.
+pub(crate) fn emit_lod_cluster(
+    g: &GeometryAsset,
+    colored: bool,
+    primitive: u32,
+    indices: &[u32],
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), ProtocolError> {
+    let mut cluster = Cluster {
+        colored,
+        ..Cluster::default()
+    };
+    for tri in indices.as_chunks::<3>().0 {
+        if !cluster.push(tri) {
+            return Err(invalid("LOD cluster exceeds VMS capacity"));
+        }
+    }
+    cluster.emit(g, primitive, out)
+}
+
 /// Produce one page chain per geometry, shared across all materials and instances.
 /// Primitive indices are local material-binding slots, never baked texture IDs.
 pub fn encode(g: &GeometryAsset) -> Result<Vec<Vec<u8>>, ProtocolError> {
     let mut pages = Vec::new();
-    let mut cluster = Cluster::default();
+    let mut cluster = Cluster {
+        colored: g.vertices.iter().any(|v| v.color != [255; 4]),
+        ..Cluster::default()
+    };
     let mut first = 0;
     for (p, sub) in g.submeshes.iter().enumerate() {
         let end = first + sub.index_count as usize;
@@ -133,7 +180,7 @@ pub fn encode(g: &GeometryAsset) -> Result<Vec<Vec<u8>>, ProtocolError> {
     Ok(pages)
 }
 
-/// Statistics from publishing `VMS2` meshlet pages for a build revision.
+/// Statistics from publishing meshlet pages for a build revision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeshletPublishStats {
     pub geometries_reused: usize,
@@ -247,6 +294,40 @@ mod tests {
     fn word(buf: &[u8], i: usize) -> u32 {
         u32::from_le_bytes(buf[i..i + 4].try_into().unwrap())
     }
+    #[test]
+    fn colored_clusters_roundtrip_59_vertices_without_changing_vms2() {
+        let mut g = GeometryAsset::unit_box(&Default::default());
+        let legacy = encode(&g).unwrap();
+        assert_eq!(
+            sha256_hex(&legacy[0]),
+            "051cad881b7448be264d59ddfd617ca1b5556527889b31aaceb5fb3af374b360"
+        );
+        g.vertices.resize(60, g.vertices[0]);
+        for (i, v) in g.vertices.iter_mut().enumerate() {
+            v.color = [i as u8, 12, 34, 56];
+        }
+        g.indices = (0..57).chain([0, 57, 58, 58, 59, 0]).collect();
+        g.submeshes[0].index_count = g.indices.len() as u32;
+        let pages = encode(&g).unwrap();
+        assert_eq!(pages[0].len(), 2 * CLUSTER_BYTES);
+        assert_eq!(word(&pages[0], 12), 59);
+        let mut decoded = Vec::new();
+        for record in pages[0].as_chunks::<CLUSTER_BYTES>().0 {
+            assert_eq!(&record[4092..], b"VMS3");
+            for t in 0..word(record, 28) as usize {
+                let base = 3808 + t * 4;
+                for &idx in &record[base..base + 3] {
+                    let p = 32 + idx as usize * 64;
+                    assert_eq!(word(record, p + 56), 0);
+                    let rgba = &record[p + 60..p + 64];
+                    assert_eq!(&rgba[1..], &[12, 34, 56]);
+                    decoded.push(u32::from(rgba[0]));
+                }
+            }
+        }
+        assert_eq!(decoded, g.indices);
+    }
+
     #[test]
     fn m6_meshlet_roundtrip() {
         let mut g = GeometryAsset::unit_box(&Default::default());

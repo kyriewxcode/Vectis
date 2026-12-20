@@ -88,7 +88,7 @@ struct MeshGeomKey {
     first: u32,
     count: u32,
     vertices: u32,
-    has_mask: bool,
+    has_alpha: bool,
 }
 
 /// Immutable object-space BLAS pack reused across frames while resident
@@ -246,9 +246,9 @@ impl Cache {
         let mut needed = BTreeMap::<i32, MeshGeomKey>::new();
         for (_, inst) in s.records.values() {
             let draw = inst.draws[0];
-            let inst_mask = s.instance_has_alpha_mask(inst);
+            let has_alpha = s.instance_has_alpha(inst);
             if let Some(entry) = needed.get_mut(&draw.base) {
-                entry.has_mask |= inst_mask;
+                entry.has_alpha |= has_alpha;
                 continue;
             }
             let count = s
@@ -265,7 +265,7 @@ impl Cache {
                     first: draw.first,
                     count: draw.count,
                     vertices: count,
-                    has_mask: inst_mask,
+                    has_alpha,
                 },
             );
         }
@@ -306,9 +306,8 @@ impl Cache {
                 // BLAS builder. GENERIC_READ includes NON_PIXEL_SHADER_RESOURCE.
                 let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
                     Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                    // Clear GEOMETRY_FLAG_OPAQUE ONLY on BLAS meshes referenced by alpha-MASK
-                    // materials so purely opaque BLASes keep zero-overhead hardware traversal.
-                    Flags: if geom_key.has_mask {
+                    // MASK needs a coverage test. BLEND must not block secondary rays.
+                    Flags: if geom_key.has_alpha {
                         D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
                     } else {
                         D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE

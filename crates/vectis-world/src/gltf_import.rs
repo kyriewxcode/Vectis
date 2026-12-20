@@ -1,4 +1,4 @@
-//! Standalone static glTF 2.0 geometry, opaque metallic-roughness material,
+//! Standalone static glTF 2.0 geometry, metallic-roughness material,
 //! and external PNG texture importer with strict validation and source-attributed errors.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,8 +63,7 @@ impl Default for GltfImportSettings {
     }
 }
 
-/// Static vertex emitted by the glTF importer
-/// (`position + normal + tangent + uv0 + uv1`, 56 bytes unpacked).
+/// Static vertex emitted by the glTF importer.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GltfVertex {
@@ -75,12 +74,19 @@ pub struct GltfVertex {
     pub tangent: [f32; 4],
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
+    /// Linear RGBA8 UNORM multiplier from COLOR_0. Older JSON assets omit it.
+    #[serde(default = "white_vertex_color")]
+    pub color: [u8; 4],
 }
 
-/// Byte stride of one [`GltfVertex`] payload in CPU/GPU buffers (`56` bytes).
+fn white_vertex_color() -> [u8; 4] {
+    [255; 4]
+}
+
+/// Byte stride of one decoded [`GltfVertex`] in memory.
 pub const GLTF_VERTEX_STRIDE_BYTES: usize = std::mem::size_of::<GltfVertex>();
 
-const _: () = assert!(GLTF_VERTEX_STRIDE_BYTES == 56);
+const _: () = assert!(GLTF_VERTEX_STRIDE_BYTES == 60);
 
 /// Color space distinction for material factors and texture pixel data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -98,12 +104,13 @@ pub enum TexturePixelFormat {
     Rgba8UnormLinear,
 }
 
-/// Supported glTF material alpha modes (V0.4 supports `OPAQUE` and `MASK`; `BLEND` is rejected).
+/// Supported glTF material alpha modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlphaMode {
     Opaque,
     Mask,
+    Blend,
 }
 
 /// Texture magnification filter decoded from glTF sampler.
@@ -1880,7 +1887,7 @@ impl<'a> GltfImportContext<'a> {
             return Err(gltf_err(
                 source_gltf,
                 format!(
-                    "accessors[{acc_idx}] integer UV componentType {} must have normalized=true",
+                    "accessors[{acc_idx}] integer attribute componentType {} must have normalized=true",
                     acc.component_type
                 ),
             ));
@@ -2226,6 +2233,78 @@ impl<'a> GltfImportContext<'a> {
             out.push([canon_f32(u), canon_f32(v)]);
         }
         Ok(out)
+    }
+
+    fn read_colors(
+        &mut self,
+        acc_idx: usize,
+        vertex_count: usize,
+    ) -> Result<Vec<[u8; 4]>, ProtocolError> {
+        let source = self.source_gltf;
+        let (expected_type, channels) = match self
+            .raw
+            .accessors
+            .get(acc_idx)
+            .map(|a| a.accessor_type.as_str())
+        {
+            Some("VEC3") => ("VEC3", 3),
+            Some("VEC4") => ("VEC4", 4),
+            _ => {
+                return Err(gltf_err(
+                    source,
+                    format!("COLOR_0 requires a VEC3 or VEC4 accessor at accessors[{acc_idx}]"),
+                ))
+            }
+        };
+        let slice = self.resolve_accessor(&AccessorValidationSpec {
+            acc_idx,
+            expected_type,
+            allowed_components: &[
+                COMPONENT_UNSIGNED_BYTE,
+                COMPONENT_UNSIGNED_SHORT,
+                COMPONENT_FLOAT,
+            ],
+            is_index: false,
+            allow_normalized: true,
+        })?;
+        if slice.count != vertex_count {
+            return Err(gltf_err(
+                source,
+                format!(
+                    "COLOR_0 count ({}) != POSITION count ({vertex_count})",
+                    slice.count
+                ),
+            ));
+        }
+        let mut colors = Vec::with_capacity(vertex_count);
+        for (i, element) in slice.bytes.chunks(slice.stride).enumerate() {
+            let mut color = white_vertex_color();
+            match slice.component_type {
+                COMPONENT_UNSIGNED_BYTE => color[..channels].copy_from_slice(&element[..channels]),
+                COMPONENT_UNSIGNED_SHORT => {
+                    for (dst, &bytes) in
+                        color[..channels].iter_mut().zip(element.as_chunks::<2>().0)
+                    {
+                        // Round UNORM16 to the nearest UNORM8 value (65535 = 255 * 257).
+                        *dst = ((u32::from(u16::from_le_bytes(bytes)) + 128) / 257) as u8;
+                    }
+                }
+                COMPONENT_FLOAT => {
+                    for (dst, &bytes) in
+                        color[..channels].iter_mut().zip(element.as_chunks::<4>().0)
+                    {
+                        let c = f32::from_le_bytes(bytes);
+                        if !(0.0..=1.0).contains(&c) {
+                            return Err(gltf_err(source, format!("COLOR_0 accessors[{acc_idx}] vertex {i} component {c} must be in [0, 1]")));
+                        }
+                        *dst = (c * 255.0).round() as u8;
+                    }
+                }
+                _ => unreachable!("validated COLOR_0 component type"),
+            }
+            colors.push(color);
+        }
+        Ok(colors)
     }
 
     fn read_indices(
@@ -2678,11 +2757,12 @@ impl<'a> GltfImportContext<'a> {
                 let alpha_mode = match raw_mat.alpha_mode.as_deref() {
                     None | Some("OPAQUE") => AlphaMode::Opaque,
                     Some("MASK") => AlphaMode::Mask,
+                    Some("BLEND") => AlphaMode::Blend,
                     Some(other) => {
                         return Err(gltf_err(
                             source_gltf,
                             format!(
-                                "materials[{idx}].alphaMode '{other}' is not supported (supported: OPAQUE, MASK)"
+                                "materials[{idx}].alphaMode '{other}' is not supported (supported: OPAQUE, MASK, BLEND)"
                             ),
                         ));
                     }
@@ -2701,7 +2781,7 @@ impl<'a> GltfImportContext<'a> {
                         if alpha_mode == AlphaMode::Mask {
                             canon_f32(cutoff as f32)
                         } else {
-                            // glTF 2.0: alphaCutoff is ignored for OPAQUE; canonicalize for stable hashing.
+                            // glTF 2.0 ignores alphaCutoff for OPAQUE and BLEND.
                             0.5_f32
                         }
                     }
@@ -3105,7 +3185,8 @@ impl<'a> GltfImportContext<'a> {
 
             for attr_key in prim.attributes.keys() {
                 match attr_key.as_str() {
-                    "POSITION" | "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" => {}
+                    "POSITION" | "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" | "COLOR_0" => {
+                    }
                     other => {
                         return Err(gltf_err(
                             source_gltf,
@@ -3191,6 +3272,13 @@ impl<'a> GltfImportContext<'a> {
             } else {
                 None
             };
+
+            let colors = prim
+                .attributes
+                .get("COLOR_0")
+                .map(|&idx| self.read_colors(idx, vcount))
+                .transpose()?;
+            let color_at = |i: usize| colors.as_ref().map_or([255; 4], |c| c[i]);
 
             let indices = if let Some(idx_acc) = prim.indices {
                 self.read_indices(idx_acc, vcount)?
@@ -3308,6 +3396,7 @@ impl<'a> GltfImportContext<'a> {
                         tangent,
                         uv0,
                         uv1,
+                        color: color_at(i),
                     });
                 }
 
@@ -3385,6 +3474,7 @@ impl<'a> GltfImportContext<'a> {
                             tangent,
                             uv0,
                             uv1,
+                            color: color_at(vi),
                         });
                     }
                     prim_indices.push(base);
@@ -3427,6 +3517,7 @@ impl<'a> GltfImportContext<'a> {
                         tangent,
                         uv0,
                         uv1,
+                        color: color_at(i),
                     });
                 }
                 prim_indices = Vec::with_capacity(indices.len());

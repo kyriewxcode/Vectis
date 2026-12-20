@@ -134,6 +134,68 @@ fn write_textured_wedge_gltf(
 }
 
 #[test]
+fn colored_geometry_and_blend_are_cached_independently() {
+    let root = temp_test_dir("vertex_colors");
+    let path = root.join("wedge.gltf");
+    let bin = root.join("wedge.bin");
+    let offset = write_wedge_bin(&bin);
+    let mut bytes = fs::read(&bin).unwrap();
+    bytes.extend([255; 6 * 4]);
+    fs::write(&bin, &bytes).unwrap();
+    let doc = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "COLOR_0": 2}, "material": 0}]}],
+        "materials": [{"alphaMode": "BLEND"}],
+        "buffers": [{"uri": "wedge.bin", "byteLength": bytes.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 192, "byteStride": 32},
+            {"buffer": 0, "byteOffset": offset, "byteLength": 24}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3"},
+            {"bufferView": 0, "byteOffset": 12, "componentType": 5126, "count": 6, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": 6, "type": "VEC4", "normalized": true}
+        ]
+    });
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let build = root.join("build");
+    let bake = || bake_gltf_artifacts(&path, &build, &Default::default()).unwrap();
+    let white = bake();
+    let original = load_and_validate_geometry_asset(&build, &white.geometry_hash).unwrap();
+    assert_eq!(original.asset.format_version, 2);
+    let (mat, _) = load_and_validate_material_asset(&build, &white.submesh_materials[0]).unwrap();
+    assert_eq!(mat.alpha_mode, AlphaMode::Blend);
+
+    bytes[offset..offset + 4].copy_from_slice(&[9, 29, 59, 128]);
+    fs::write(&bin, &bytes).unwrap();
+    let colored = bake();
+    assert_ne!(white.geometry_hash, colored.geometry_hash);
+    assert_eq!(white.shared_mesh_hash, colored.shared_mesh_hash);
+    assert_eq!(white.submesh_materials, colored.submesh_materials);
+    assert_eq!(colored.geometries_written, 1);
+    assert_eq!(bake().geometries_reused, 1);
+    let loaded = load_and_validate_geometry_asset(&build, &colored.geometry_hash).unwrap();
+    assert_eq!(loaded.asset.format_version, 3);
+    assert_eq!(loaded.asset.vertices[0].color, [9, 29, 59, 128]);
+    assert_eq!(loaded.asset.vertices[1].color, [255; 4]);
+    assert_eq!(loaded.decoded_bytes, original.decoded_bytes);
+
+    bytes[offset + 3] += 1;
+    fs::write(&bin, &bytes).unwrap();
+    assert_ne!(bake().geometry_hash, colored.geometry_hash);
+    let cache = shared_geometry_path(&build, &colored.geometry_hash);
+    let mut raw = fs::read(&cache).unwrap();
+    let header_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    raw[12 + header_len + 56] ^= 1;
+    fs::write(&cache, &raw).unwrap();
+    assert!(load_and_validate_geometry_asset(&build, &colored.geometry_hash).is_err());
+    raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert!(vectis_world::decode_geometry_bytes(&raw, "mismatched.vgeom").is_err());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn m2_materials_dedup() {
     let root = temp_test_dir("dedup");
     let src_dir = root.join("src");
@@ -346,14 +408,14 @@ entity "e_red_alias" {
     // Explicitly unsupported material/texture features must fail with clear errors.
     let unsupported_cases = [
         (
-            "blend_alpha.gltf",
+            "invalid_alpha.gltf",
             json!({
                 "asset": { "version": "2.0" },
                 "scene": 0,
                 "scenes": [{ "nodes": [0] }],
                 "nodes": [{ "mesh": 0 }],
                 "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
-                "materials": [{ "alphaMode": "BLEND" }],
+                "materials": [{ "alphaMode": "ADDITIVE" }],
                 "buffers": [{ "uri": "wedge.bin", "byteLength": bin_len }],
                 "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 192, "byteStride": 32 }],
                 "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3" }]

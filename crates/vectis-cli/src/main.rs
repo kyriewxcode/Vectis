@@ -7,6 +7,8 @@ mod bench;
 mod bench_drive;
 mod city;
 #[cfg(windows)]
+mod cluster_cache;
+#[cfg(windows)]
 mod demo_v03;
 #[cfg(windows)]
 mod drive;
@@ -130,6 +132,12 @@ struct Appearance {
     /// V0.5 IBL shading mode when `--hdri` is active (`split_sum` default or `legacy`).
     #[arg(long, value_parser = ["split_sum", "legacy"])]
     ibl_mode: Option<String>,
+    /// Scale HDRI lighting only, leaving sky and exposure unchanged (0..64, default 1).
+    #[arg(long)]
+    ibl_intensity: Option<f32>,
+    /// Enable ray-traced ambient occlusion with this radius in metres (0.05..100, requires --dxr).
+    #[arg(long, requires = "dxr")]
+    rtao_radius: Option<f32>,
 }
 
 impl Appearance {
@@ -168,6 +176,8 @@ impl Appearance {
             sun_angular_radius_deg: self.sun_angular_radius.map(f64::from),
             local_shadows: self.local_shadows.then_some(true),
             ibl_mode: self.ibl_mode.clone(),
+            ibl_intensity: self.ibl_intensity,
+            rtao_radius: self.rtao_radius,
         }
     }
 }

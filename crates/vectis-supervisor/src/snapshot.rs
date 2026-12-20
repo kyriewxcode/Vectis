@@ -483,7 +483,17 @@ fn alpha_mode_str(mode: AlphaMode) -> &'static str {
     match mode {
         AlphaMode::Opaque => "OPAQUE",
         AlphaMode::Mask => "MASK",
+        AlphaMode::Blend => "BLEND",
     }
+}
+
+fn interpolate_vertex_color(colors: [[u8; 4]; 3], weights: [f64; 3]) -> [f32; 4] {
+    std::array::from_fn(|i| {
+        ((weights[0] * f64::from(colors[0][i])
+            + weights[1] * f64::from(colors[1][i])
+            + weights[2] * f64::from(colors[2][i]))
+            / 255.0) as f32
+    })
 }
 
 /// Per-pick asset cache shared between M23 material provenance and M28 shadow raycasting
@@ -614,6 +624,7 @@ fn resolve_material_provenance(
         triangle_index: u32,
         uv0: [f32; 2],
         uv1: [f32; 2],
+        color: [f32; 4],
         local_normal: DVec3,
         local_tangent: [f64; 4],
         is_front_face: bool,
@@ -649,6 +660,10 @@ fn resolve_material_provenance(
                 mat.base_color_texture.clone(),
             )
         };
+        // The blended color pass leaves the opaque depth and ID buffers intact.
+        if alpha_mode == AlphaMode::Blend {
+            continue;
+        }
         if alpha_mode == AlphaMode::Mask {
             if let Some(ref bc_tex) = base_color_tex {
                 cache.load_texture(&bc_tex.texture_hash)?;
@@ -729,9 +744,10 @@ fn resolve_material_provenance(
                     as f32,
             ];
 
+            let color = interpolate_vertex_color([v0.color, v1.color, v2.color], [b0, b1, b2]);
             // Respect glTF 2.0 MASK alpha cutoff (`alpha < alphaCutoff` discarded, `>=` kept).
             if alpha_mode == AlphaMode::Mask {
-                let mut alpha = base_alpha_factor;
+                let mut alpha = base_alpha_factor * color[3];
                 if let Some(ref bc_tex) = base_color_tex {
                     let tex = &cache.textures[&bc_tex.texture_hash];
                     let sample_uv = if bc_tex.uv_set == 1 { uv1 } else { uv0 };
@@ -786,6 +802,7 @@ fn resolve_material_provenance(
                 triangle_index: (first_index / 3) + (tri_local as u32),
                 uv0,
                 uv1,
+                color,
                 local_normal,
                 local_tangent,
                 is_front_face: det > 0.0,
@@ -816,11 +833,9 @@ fn resolve_material_provenance(
                 .map(|b| b.texture_hash.as_str());
 
     let mut textures = Vec::new();
-    let mut base_rgb = [
-        f64::from(mat.base_color_factor[0]) * f64::from(entity.color[0]),
-        f64::from(mat.base_color_factor[1]) * f64::from(entity.color[1]),
-        f64::from(mat.base_color_factor[2]) * f64::from(entity.color[2]),
-    ];
+    let mut base_rgb = std::array::from_fn(|i| {
+        f64::from(mat.base_color_factor[i]) * f64::from(entity.color[i]) * f64::from(hit.color[i])
+    });
     let mut metallic = f64::from(mat.metallic_factor);
     let mut roughness = f64::from(mat.roughness_factor);
     let mut normal_map_sample: Option<[f64; 3]> = None;
@@ -1173,6 +1188,9 @@ impl<'a> SceneShadowRaycaster<'a> {
                         } else {
                             (AlphaMode::Opaque, 0.5, 1.0, None)
                         };
+                    if alpha_mode == AlphaMode::Blend {
+                        continue;
+                    }
                     if alpha_mode == AlphaMode::Mask {
                         if let Some(ref bc_tex) = base_color_tex {
                             self.cache.load_texture(&bc_tex.texture_hash)?;
@@ -1251,7 +1269,11 @@ impl<'a> SceneShadowRaycaster<'a> {
                                     + b2 * f64::from(v2.uv1[1]))
                                     as f32,
                             ];
-                            let mut alpha = base_alpha_factor;
+                            let color = interpolate_vertex_color(
+                                [v0.color, v1.color, v2.color],
+                                [b0, b1, b2],
+                            );
+                            let mut alpha = base_alpha_factor * color[3];
                             if let Some(ref bc_tex) = base_color_tex {
                                 let tex = &self.cache.textures[&bc_tex.texture_hash];
                                 let sample_uv = if bc_tex.uv_set == 1 { uv1 } else { uv0 };
@@ -2077,6 +2099,16 @@ mod tests {
             .join("../..")
             .canonicalize()
             .expect("canonicalize repo root")
+    }
+
+    #[test]
+    fn pick_interpolates_linear_color_and_alpha_before_mask_cutoff() {
+        let colors = [[255, 0, 0, 0], [0, 255, 0, 255], [0, 0, 255, 255]];
+        assert_eq!(
+            interpolate_vertex_color(colors, [0.4, 0.1, 0.5]),
+            [0.4, 0.1, 0.5, 0.6]
+        );
+        assert_eq!(alpha_mode_str(AlphaMode::Blend), "BLEND");
     }
 
     /// Minimal self-contained baker helper inside `vectis-supervisor` unit tests (avoids extra

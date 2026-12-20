@@ -101,7 +101,12 @@ impl Occlusion {
             pyramid: [self.depth_srv, LEVELS, 0, 0],
         })
     }
-    pub fn declare(graph: &mut Graph, outputs: &mut Vec<Access>, copy: &mut Vec<Access>) {
+    pub fn declare(
+        graph: &mut Graph,
+        outputs: &mut Vec<Access>,
+        copy: &mut Vec<Access>,
+        hierarchy: bool,
+    ) {
         graph.import("hiz_old", Common);
         graph.pass(
             "hiz_reset",
@@ -122,7 +127,14 @@ impl Occlusion {
             "hiz_depth",
             [
                 Read("early_count", Indirect),
-                Read("early_draws", Indirect),
+                Read(
+                    if hierarchy {
+                        "mesh_early"
+                    } else {
+                        "early_draws"
+                    },
+                    Indirect,
+                ),
                 Write("occluder_depth", Depth),
             ],
         );
@@ -215,8 +227,12 @@ impl Targets {
                     let dsv = self.dsv.at(DEPTH_SLOT);
                     list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
                     list.OMSetRenderTargets(0, None, false, Some(&dsv));
-                    list.SetPipelineState(&ps.depth);
-                    self.draw_stream(list, p, "early_draws", "early_count");
+                    if self.hierarchy {
+                        self.mesh_depth(list, p, true)?;
+                    } else {
+                        list.SetPipelineState(&ps.depth);
+                        self.draw_stream(list, p, "early_draws", "early_count");
+                    }
                     list.OMSetRenderTargets(0, None, false, None);
                 }
                 "hiz_reduce" => {

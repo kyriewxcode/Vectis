@@ -15,7 +15,7 @@ vectis-math.workspace = true
 vectis-protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_Memory"] }
 anyhow.workspace = true
 bytemuck.workspace = true
 vectis-render.workspace = true

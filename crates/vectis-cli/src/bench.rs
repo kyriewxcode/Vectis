@@ -446,6 +446,7 @@ fn rendering_stats(rows: &[Frame]) -> Value {
     json!({
         "meshlets":pages.clone().map(|m|u64::from(m.meshlets)).sum::<u64>(),
         "culled_meshlets":pages.clone().map(|m|u64::from(m.culled)).sum::<u64>(),
+        "occluded_meshlets":pages.clone().map(|m|u64::from(m.occluded_meshlets)).sum::<u64>(),
         "rendered_triangles":triangles,
         "page_uploads":pages.clone().map(|m|u64::from(m.uploads)).sum::<u64>(),
         "page_evictions":pages.clone().map(|m|u64::from(m.evictions)).sum::<u64>(),

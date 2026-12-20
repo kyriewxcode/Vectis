@@ -14,6 +14,7 @@ pub(super) struct Targets {
     pub height: u32,
     pub mask: u64,
     pub mesh: Option<mesh::Cache>,
+    pub hierarchy: bool,
     mesh_budget: u64,
     virtual_geometry: bool,
     pub capture: bool,
@@ -23,6 +24,7 @@ pub(super) struct Targets {
     pub hdr_fp32: bool,
     pub ao_in_ambient: bool,
     pub fxaa: bool,
+    live: bool,
     pub shading_mode: ShadingMode,
     pub hdr_srv: u32,
     pub fxaa_src_srv: u32,
@@ -52,6 +54,7 @@ impl Targets {
             && self.channels == v.channels
             && self.extra_channels == v.extra_channels
             && self.fxaa == v.fxaa
+            && self.live == v.display.is_some()
             && self.shading_mode == v.shading_mode
             && self.capture == v.capture
             && self.lighting == Lighting::from_view(v)
@@ -89,8 +92,9 @@ impl Targets {
             )?,
         );
         resources.insert("stats", uav(d, 32, "stats")?);
+        let hierarchy = view.mesh_shaders && scene.has_mesh_hierarchy();
         if view.mesh_shaders {
-            resources.insert("mesh_stats", uav(d, 16, "mesh_stats")?);
+            resources.insert("mesh_stats", uav(d, 48, "mesh_stats")?);
             graph.pass("reset", [Write("stats", Uav), Write("mesh_stats", Uav)]);
         } else {
             graph.pass("reset", [Write("stats", Uav)]);
@@ -118,7 +122,7 @@ impl Targets {
         let mut copy = vec![Read("stats", Source)];
         let hiz = if Occlusion::enabled(view) {
             let h = Occlusion::allocate(d, scene, &dsv, view, max_commands, &mut resources)?;
-            Occlusion::declare(&mut graph, &mut outputs, &mut copy);
+            Occlusion::declare(&mut graph, &mut outputs, &mut copy, hierarchy);
             Some(h)
         } else {
             outputs.extend(dependencies);
@@ -128,10 +132,25 @@ impl Targets {
             copy.push(Read("commands", Source));
         }
         if view.mesh_shaders {
-            for usage in &mut outputs {
-                if let Read(_, state @ Indirect) = usage {
-                    *state = Shader;
+            // Preserve the original indexed stream for diagnostics and Hi-Z depth.
+            let mut inputs = Vec::new();
+            for &(draws, count, args) in mesh::streams(hiz.is_some()) {
+                outputs.retain(|a| *a != Read(draws, Indirect));
+                resources.insert(
+                    args,
+                    uav(d, u64::from(max_commands) * mesh::ARG_STRIDE as u64, args)?,
+                );
+                let uses = [Read(draws, Shader), Read(count, Shader), Write(args, Uav)];
+                if hierarchy && args == "mesh_early" {
+                    graph.pass("mesh_args_early", uses);
+                } else {
+                    inputs.extend(uses);
                 }
+                outputs.push(Read(args, Indirect));
+            }
+            graph.pass("mesh_args", inputs);
+            if hiz.is_some() {
+                outputs.push(Read("hiz_new", Uav));
             }
             outputs.push(Update("mesh_stats"));
             copy.push(Read("mesh_stats", Source));
@@ -302,6 +321,15 @@ impl Targets {
             graph.pass("clear_diag", clear_access);
         }
 
+        // All live modes keep the same targets. On key 7, the main draw
+        // writes fragments instead of color, through its normal visible streams.
+        if view.display.is_some() || view.channels.contains(&Channel::OverdrawLod) {
+            resources.insert("fragments", uav(d, w as u64 * h as u64 * 4, "fragments")?);
+            graph.pass("clear_heat", [Write("fragments", Uav)]);
+            if view.display.is_some() {
+                outputs.push(Update("fragments"));
+            }
+        }
         let has_depth =
             opaque_rtv_count > 0 || view.channels.contains(&Channel::Depth) || wants_diag_uav;
         if has_depth {
@@ -329,9 +357,21 @@ impl Targets {
                 d.CreateDepthStencilView(&depth, Some(&ro_dsv), dsv.at(3));
             }
             resources.insert("depth", depth);
-            if wants_diag_uav {
+            if wants_diag_uav || (vt::enabled() && opaque_rtv_count > 0) {
                 let mut depth_access = Vec::new();
-                if hiz.is_some() {
+                if hierarchy {
+                    if hiz.is_some() {
+                        // The first Hi-Z phase used this very mesh cut, depth
+                        // shader, mask and viewport. Only late draws remain.
+                        depth_access.push(Read("occluder_depth", Source));
+                    }
+                    for &(_, count, args) in mesh::streams(hiz.is_some()) {
+                        if args == "mesh_early" {
+                            continue;
+                        }
+                        depth_access.extend([Read(count, Indirect), Read(args, Indirect)]);
+                    }
+                } else if hiz.is_some() {
                     depth_access.extend([
                         Read("early_count", Indirect),
                         Read("early_draws", Indirect),
@@ -353,6 +393,18 @@ impl Targets {
             graph.pass("opaque", outputs);
         }
 
+        // Native snapshots keep the historical, visibility-independent indexed
+        // diagnostic so the same capture is comparable across rendering paths.
+        if view.channels.contains(&Channel::OverdrawLod) {
+            graph.pass(
+                "overdraw",
+                dependencies.into_iter().chain([Update("fragments")]),
+            );
+            if view.capture {
+                copy.push(Read("fragments", Source));
+            }
+        }
+        let heat_read = view.display.is_some().then_some(Read("fragments", Uav));
         let mut rgb_rtv_slot = None;
         let mut tonemap_rtv_slot = None;
         if view.channels.contains(&Channel::Rgb) {
@@ -382,7 +434,9 @@ impl Targets {
                         Read("tonemap_rgb", Shader),
                         Read("depth", DepthRead),
                         Write("rgb", Target),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(heat_read),
                 );
             } else {
                 graph.pass(
@@ -391,22 +445,13 @@ impl Targets {
                         Read("hdr", Shader),
                         Read("depth", DepthRead),
                         Write("rgb", Target),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(heat_read),
                 );
             }
         }
 
-        if view.channels.contains(&Channel::OverdrawLod) {
-            resources.insert("fragments", uav(d, w as u64 * h as u64 * 4, "fragments")?);
-            graph.pass("clear_heat", [Write("fragments", Uav)]);
-            graph.pass(
-                "overdraw",
-                dependencies.into_iter().chain([Update("fragments")]),
-            );
-            if view.capture {
-                copy.push(Read("fragments", Source));
-            }
-        }
         graph.pass("resolve", copy);
         for &k in resources.keys() {
             graph.export(k, Common);
@@ -414,6 +459,7 @@ impl Targets {
         let plan = graph.compile()?;
         Ok(Self {
             mesh: view.mesh_shaders.then(mesh::Cache::default),
+            hierarchy,
             mesh_budget: view.mesh_budget,
             virtual_geometry: view.virtual_geometry,
             plan,
@@ -427,10 +473,11 @@ impl Targets {
             hdr_fp32,
             ao_in_ambient,
             fxaa: view.fxaa,
+            live: view.display.is_some(),
             shading_mode: view.shading_mode,
             hdr_srv,
             fxaa_src_srv,
-            wants_diag_uav,
+            wants_diag_uav: wants_diag_uav || (vt::enabled() && opaque_rtv_count > 0),
             local_direct_uav,
             shadow_mask_uav,
             core_targets,
@@ -497,11 +544,22 @@ impl Targets {
         let pso = p.diag_depth.as_ref().context("diag_depth pipeline")?;
         unsafe {
             let ds = self.dsv.at(0);
-            list.ClearDepthStencilView(ds, D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
+            if self.hierarchy && self.hiz.is_some() {
+                let depth = &self.resources["depth"];
+                let write = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+                record_transition(list, depth, write, dst);
+                list.CopyResource(depth, &self.resources["occluder_depth"]);
+                record_transition(list, depth, dst, write);
+            } else {
+                list.ClearDepthStencilView(ds, D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
+            }
             list.OMSetRenderTargets(0, None, false, Some(&ds));
             list.SetPipelineState(pso);
         }
-        if self.hiz.is_some() {
+        if self.hierarchy {
+            self.mesh_depth(list, p, false)?;
+        } else if self.hiz.is_some() {
             self.draw_stream(list, p, "early_draws", "early_count");
             self.draw_stream(list, p, "late_draws", "late_count");
         } else {
@@ -518,8 +576,14 @@ impl Targets {
         list: &ID3D12GraphicsCommandList,
         p: &Pipelines,
         reference: Option<&[Command]>,
-        environment: bool,
+        view: &View,
+        transparent: &[Command],
     ) -> Result<()> {
+        if view.display == Some(DisplayMode::Overdraw) {
+            return self.count_visible(list, p, reference);
+        }
+        let environment =
+            view.environment && view.display.is_none_or(|mode| mode == DisplayMode::Rgb);
         let zero = [0.0f32; 4];
         unsafe {
             for i in 0..self.opaque_rtv_count {
@@ -554,8 +618,29 @@ impl Targets {
             }
             list.SetPipelineState(&p.opaque[&self.mask]);
         }
+        self.draw_visible(list, p, reference)?;
+        if !transparent.is_empty() {
+            // Rebind just HDR, leaving all diagnostic attachments untouched.
+            // Meshlet and Hi-Z streams have no ordering guarantee, so use
+            // the same sorted indexed draws for every color path.
+            let depth = self.dsv.at(if self.wants_diag_uav { 3 } else { 0 });
+            unsafe {
+                list.OMSetRenderTargets(1, Some(&self.rtv.at(0)), true, Some(&depth));
+                list.SetPipelineState(&p.blend[&(self.hdr_fp32, view.dxr)]);
+            }
+            self.draw(list, p, Some(transparent));
+        }
+        Ok(())
+    }
+
+    fn draw_visible(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        reference: Option<&[Command]>,
+    ) -> Result<()> {
         if self.mesh.is_some() {
-            self.dispatch_mesh(list)?;
+            self.dispatch_mesh(list, p)?;
         } else if self.hiz.is_some() {
             self.draw_stream(list, p, "early_draws", "early_count");
             self.draw_stream(list, p, "late_draws", "late_count");
@@ -595,6 +680,41 @@ impl Targets {
             list.OMSetRenderTargets(1, Some(&rt), true, None);
             list.SetPipelineState(pso);
             list.DrawInstanced(3, 1, 0, 0);
+        }
+        Ok(())
+    }
+
+    pub fn display_overlay(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        v: &View,
+        active: u32,
+    ) -> Result<()> {
+        let Some(mode @ (DisplayMode::Bounds | DisplayMode::Overdraw)) = v.display else {
+            return Ok(());
+        };
+        let rgb = self
+            .rtv
+            .at(self.rgb_rtv_slot.context("missing viewport RTV")?);
+        unsafe {
+            if mode == DisplayMode::Bounds {
+                let depth = self.dsv.at(3);
+                list.OMSetRenderTargets(1, Some(&rgb), true, Some(&depth));
+                list.SetPipelineState(p.bounds.as_ref().context("missing bounds PSO")?);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+                list.DrawInstanced(24, active, 0, 0);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            } else {
+                list.OMSetRenderTargets(1, Some(&rgb), true, None);
+                list.SetGraphicsRootUnorderedAccessView(10, addr(&self.resources["fragments"]));
+                list.SetPipelineState(
+                    p.heat_display
+                        .as_ref()
+                        .context("missing heat display PSO")?,
+                );
+                list.DrawInstanced(3, 1, 0, 0);
+            }
         }
         Ok(())
     }
@@ -641,17 +761,37 @@ impl Targets {
         Ok(())
     }
 
-    pub fn overdraw(
+    fn count_visible(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        reference: Option<&[Command]>,
+    ) -> Result<()> {
+        let count = if self.mesh.is_some() {
+            p.mesh_count.get(&self.hiz.is_some())
+        } else {
+            p.count.as_ref()
+        }
+        .context("missing live overdraw pipeline")?;
+        self.bind_count(list, count);
+        self.draw_visible(list, p, reference)
+    }
+
+    fn bind_count(&self, list: &ID3D12GraphicsCommandList, count: &ID3D12PipelineState) {
+        unsafe {
+            list.OMSetRenderTargets(0, None, false, None);
+            list.SetPipelineState(count);
+            list.SetGraphicsRootUnorderedAccessView(10, addr(&self.resources["fragments"]));
+        }
+    }
+
+    pub fn capture_overdraw(
         &self,
         list: &ID3D12GraphicsCommandList,
         p: &Pipelines,
         reference: Option<&[Command]>,
     ) {
-        unsafe {
-            list.OMSetRenderTargets(0, None, false, None);
-            list.SetPipelineState(p.count.as_ref().expect("overdraw PSO"));
-            list.SetGraphicsRootUnorderedAccessView(10, addr(&self.resources["fragments"]));
-        }
+        self.bind_count(list, p.count.as_ref().expect("overdraw PSO"));
         self.draw(list, p, reference);
     }
 }

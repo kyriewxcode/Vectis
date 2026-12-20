@@ -9,7 +9,7 @@ struct Instance {
     DrawRange nearMesh, farMesh;
     float4 rotation;
 };
-// 60-byte GPU vertex matching vectis-render::scene::Vertex and VMS2 meshlet clusters.
+// 64-byte GPU vertex matching vectis-render::scene::Vertex and VMS3 meshlet clusters.
 struct Vertex {
     float3 position;
     float3 normal;
@@ -17,10 +17,15 @@ struct Vertex {
     float2 uv0;
     float2 uv1;
     uint primitive;
+    uint color;
 };
+float4 vertexColor(Vertex v) {
+    return float4((v.color >> uint4(0, 8, 16, 24)) & 255u) / 255.0;
+}
 // 96-byte 16-byte-aligned glTF 2.0 PBR material matching vectis-render::scene::Material.
 static const uint MAT_FLAG_ALPHA_MASK = 1u;
 static const uint MAT_FLAG_DOUBLE_SIDED = 2u;
+static const uint MAT_FLAG_ALPHA_BLEND = 4u;
 struct Material {
     float4 baseColorFactor;
     float4 emissiveAndCutoff; // xyz = emissiveFactor * emissiveStrength, w = alphaCutoff
@@ -39,7 +44,7 @@ struct Command {
 cbuffer View : register(b0) {
     float4 rows[4], planes[6], lodConfig, sun;
     uint4 counts; // active, command capacity, width, height
-    float4 eye, rightRay, upRay;
+    float4 eye, rightRay, upRay; // rightRay.w = HDRI lighting gain, upRay.w = RTAO radius (m)
     uint4 lighting; // shadow atlas SRV, sky SRV, sky UAV, shadow tile size
     float4 lightEast, lightNorth, cascades[4];
     uint4 cloudGrid; // transfer SRV / UAV, lattice SRV / UAV
@@ -47,7 +52,7 @@ cbuffer View : register(b0) {
     uint4 hiz; // occluder depth SRV and pyramid level count
     uint4 weather;
     uint4 v04Views; // hdr SRV, fxaaSrc SRV, env SRV, env sampler
-    uint4 v04Flags; // shadingMode (0=pbr, 1=pure_texture), fxaa sampler, envMaxMip, dxrHasMask
+    uint4 v04Flags; // shadingMode (0=pbr, 1=pure_texture), fxaa sampler, envMaxMip, dxrHasAlpha
     uint4 v05Lights;      // [localLightsSrv, clusterSrv, clusterUav, activeLightCount]
     float4 v05Cluster;    // [tileSizePx(32), tilesX, tilesY, slicesZ(16)]
     float4 v05ClusterZ;   // [near, far, logScale/invRange, logBias]
@@ -56,12 +61,24 @@ cbuffer View : register(b0) {
     uint4 v05LocalShadow; // [spotAtlasSrv, spotMatsSrv, spotShadowCount, tileSize(512)]
     uint4 v05Ibl;         // [irradianceSrv, prefilteredSrv, brdfLutSrv, envCubeSrv]
     uint4 v05IblParams;   // [iblMaxMip(5), brdfSmp, cubeSmp, iblFlags]
+    float clusterLodError; // allowed projected simplification error in pixels
+    uint packedCutSrv, packedPageBase, packedPadding; // zero for dense and .vworld scenes
+#ifdef VECTIS_VT
+    uint4 vtConfig; // metadata SRV, request UAV, first atlas SRV, page table byte offset
+#endif
 };
+// High byte reserved for interactive DisplayMode. Zero for all native captures.
+uint viewportMode() { return v05Diag.z >> 24; }
 cbuffer Root : register(b1) {uint drawSlot, drawLod;};
 StructuredBuffer<Instance> instances : register(t0);
 StructuredBuffer<uint> activeSlots : register(t1);
 StructuredBuffer<float4> origins : register(t2);
+#ifdef VECTIS_PACKED_SCENE
+#include "packed_vertex.hlsli"
+#else
 StructuredBuffer<Vertex> vertices : register(t3);
+Vertex fetchVertex(uint id) { return vertices[id]; }
+#endif
 StructuredBuffer<Material> materials : register(t4);
 StructuredBuffer<uint> bindings : register(t5);
 RWByteAddressBuffer stats : register(u0); // actual commands, triangles, dropped, near count
@@ -85,6 +102,8 @@ void Reset() {
     stats.Store(16,0);
     #if defined(VECTIS_MESH)
     meshStats.Store4(0,0);
+    meshStats.Store4(16,0);
+    meshStats.Store4(32,0);
     #endif
 }
 [numthreads(8,8,1)]
@@ -117,7 +136,8 @@ void Cull(uint3 p:SV_DispatchThreadID) {
     bool farLevel=inst.hasFar!=0 && closest>0 && span<divisor*lodConfig.y;
     #if defined(VECTIS_MESH)
     // Make Hi-Z, diagnostics and the opaque pass agree on the actual level.
-    farLevel = farLevel || (inst.hasFar != 0 && pageTable[inst.nearMesh.reserved*2+1] == 0);
+    if (pageTable[0] != 0xffffffffu && inst.hasFar != 0)
+        farLevel = farLevel || pageTable[inst.nearMesh.reserved*2+1] == 0;
     #endif
     // A separate reservation counter keeps ExecuteIndirect bounded even when
     // output capacity is zero. No contended compare/exchange retry loop.
@@ -176,24 +196,28 @@ void HizReduce(uint3 id:SV_DispatchThreadID) {
     pyramid.Store(tileAddress(tileOffset(level),dim.x,id.xy),asuint(depth));
 }
 
-bool occluded(uint slot,bool old) {
-    Instance inst=instances[slot];
-    float3 center=origins[inst.chunk].xyz+inst.center;
+bool occludedBounds(float3 center,float3 extent,bool old) {
     if(old)center+=eyeShift.xyz;
     float2 lo=1,hi=-1;
     float closest=0;
     [unroll] for(uint i=0;i<8;++i) {
         float3 signCorner=float3(i&1,(i>>1)&1,(i>>2)&1)*2-1;
-        float4 pt=float4(center+inst.extent*signCorner,1);
+        float4 pt=float4(center+extent*signCorner,1);
         float4 clip;
         [unroll] for(uint j=0;j<4;++j) clip[j]=dot(old ? oldRows[j] : rows[j],pt);
-        if(clip.w<=0 || clip.z<=0 || clip.z>=clip.w || any(abs(clip.xy)>=clip.w))
-            return false; // includes near-plane crossings and viewport edges
+        // With positive w throughout the box the extrema are at corners.
+        // Only a depth-plane crossing makes this projection unsafe.
+        if(clip.w<=0 || clip.z<=0 || clip.z>=clip.w) return false;
         float3 ndc=clip.xyz/clip.w;
         lo=min(lo,ndc.xy);
         hi=max(hi,ndc.xy);
         closest=max(closest,ndc.z);
     }
+    // Clip the projected rectangle, not the 3D box. A previous-frame
+    // projection may be wholly offscreen, so never query an empty rectangle.
+    if(any(lo >= 1.0) || any(hi <= -1.0)) return false;
+    lo=max(lo,-1.0);
+    hi=min(hi,1.0);
     float2 a=(float2(lo.x,-hi.y)*.5+.5)*counts.zw;
     float2 b=(float2(hi.x,-lo.y)*.5+.5)*counts.zw;
     // Expand by a pixel and require a strict depth separation.
@@ -212,6 +236,10 @@ bool occluded(uint slot,bool old) {
         if(z<=closest+max(1.e-7,closest*1.e-5))return false;
     }
     return true;
+}
+bool occluded(uint slot,bool old) {
+    Instance inst=instances[slot];
+    return occludedBounds(origins[inst.chunk].xyz+inst.center,inst.extent,old);
 }
 [numthreads(1,1,1)]
 void HizReset() {
@@ -268,6 +296,19 @@ float2 selectUv(uint uvSets, uint slotIndex, float2 uv0, float2 uv1) {
     return sel == 1u ? uv1 : uv0;
 }
 
+#ifdef VECTIS_VT
+#include "virtual_texture.hlsli"
+#endif
+
+float4 sampleMaterial(uint texId, uint samplerId, float2 uv, bool feedback) {
+    Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(texId)];
+    SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(samplerId)];
+#ifdef VECTIS_VT
+    if (vtConfig.x != 0u) return sampleVirtual(image, smp, texId, uv, feedback);
+#endif
+    return image.Sample(smp, uv);
+}
+
 float3 fallbackTangent(float3 n) {
     float3 helper = abs(n.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
     float3 t = helper - n * dot(n, helper);
@@ -276,14 +317,15 @@ float3 fallbackTangent(float3 n) {
 
 // Strict glTF 2.0 alphaMode == "MASK" discard test: alpha < alphaCutoff discards,
 // alpha == alphaCutoff (e.g. 153/255 == 0.6f) is KEPT.
-void alphaMaskDiscard(Material m, float2 uv0, float2 uv1) {
+void alphaMaskDiscard(Material m, float2 uv0, float2 uv1, float vertexAlpha) {
+    if ((m.flags & MAT_FLAG_ALPHA_BLEND) != 0u) discard;
     if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u) {
-        float alpha = m.baseColorFactor.a;
+        float alpha = m.baseColorFactor.a * vertexAlpha;
         if (m.baseTex != 0xffffffff) {
-            Texture2D<float4> img = ResourceDescriptorHeap[NonUniformResourceIndex(m.baseTex)];
-            SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(m.baseSmp)];
             float2 uv = selectUv(m.uvSets, 0u, uv0, uv1);
-            alpha *= img.Sample(smp, uv).a;
+            // Depth, shadow and heat passes consult the exact same mapping
+            // as the color pass, without streaming hidden or off-screen pages.
+            alpha *= sampleMaterial(m.baseTex, m.baseSmp, uv, false).a;
         }
         if (alpha < m.emissiveAndCutoff.w) {
             discard;
@@ -302,7 +344,7 @@ struct Interpolants {
     float2 uv1 : TEXCOORD1;
     nointerpolation uint mid : MATERIAL;
     nointerpolation uint sid : ENTITY;
-    nointerpolation float3 tint : COLOR;
+    float4 tint : COLOR;
 };
 
 Interpolants transformVertex(Instance inst, Vertex v) {
@@ -320,7 +362,7 @@ Interpolants transformVertex(Instance inst, Vertex v) {
     o.uv1 = v.uv1;
     o.mid = bindings[inst.materialOffset + v.primitive];
     o.sid = inst.shortId;
-    o.tint = inst.tint;
+    o.tint = float4(inst.tint, 1.0) * vertexColor(v);
     return o;
 }
 
@@ -329,26 +371,46 @@ Interpolants VS(uint id : SV_VertexID) {
     // SV_VertexID is the index value. The IA base vertex shifts bound vertex
     // streams only, so account for the base explicitly in manual vertex fetch.
     uint baseVertex = drawLod == 0 ? inst.nearMesh.base : inst.farMesh.base;
-    return transformVertex(inst, vertices[baseVertex + id]);
+    Interpolants o = transformVertex(inst, fetchVertex(baseVertex + id));
+    if (viewportMode() == 8u) o.sid = inst.hasFar != 0u ? drawLod : 2u;
+    return o;
+}
+
+// A draw may contain both single- and double-sided primitives. The importer
+// fixes reflected node winding at bake time and instances have positive scales.
+bool cullBackFace(uint flags, bool isFrontFace) {
+    return !isFrontFace && (flags & MAT_FLAG_DOUBLE_SIDED) == 0u;
 }
 
 #if defined(VECTIS_MESH)
 #include "mesh.hlsli"
 #endif
 
-// Depth-only pass with alpha-MASK discard (used by Hi-Z early depth & Depth-only captures).
-void MaskDepthPS(Interpolants i) {
-    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
+// Hi-Z occluders and depth-only captures must match the main camera's coverage.
+void MaskDepthPS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
+    Material m = materials[i.mid];
+    if (cullBackFace(m.flags, isFrontFace)) discard;
+    alphaMaskDiscard(m, i.uv0, i.uv1, i.tint.a);
 }
 
-// Count rasterized fragments before depth, respecting alpha-MASK holes.
-void CountPS(Interpolants i) {
-    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
+// Live heat follows the camera. Native fragments.u32 retains both faces.
+void CountPS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
+    Material m = materials[i.mid];
+    if (viewportMode() == 6u && cullBackFace(m.flags, isFrontFace)) discard;
+    alphaMaskDiscard(m, i.uv0, i.uv1, i.tint.a);
     uint2 p = uint2(i.clip.xy);
     fragments.InterlockedAdd(4 * (p.y * counts.z + p.x), 1);
 }
 
 // Single scattering in two exponential layers. Distances here are kilometres.
+float4 HeatPS(float4 p : SV_Position) : SV_Target0 {
+    uint count = fragments.Load(4 * (uint(p.y) * counts.z + uint(p.x)));
+    float3 rgb = count == 0 ? float3(9,14,24) : count == 1 ? float3(21,96,151) :
+                 count == 2 ? float3(33,192,182) : count == 3 ? float3(255,210,54) :
+                 count <= 6 ? float3(255,113,31) : float3(240,33,65);
+    return float4(rgb / 255.0, 1);
+}
+
 // A low-resolution sky-view LUT is computed once per frame in linear HDR.
 static const float Planet = 6360.;
 static const float Top = 6460.;
@@ -605,6 +667,8 @@ ShadeTerms shade(
             float envAtten = lerp(1.0, 0.45, roughness * roughness);
             reflected = envSpec * fresnel * envAtten;
         }
+        diffuseEnv *= rightRay.w;
+        reflected *= rightRay.w;
     } else {
         reflected = hemiAmbient * f0 * 0.45;
     }
@@ -667,7 +731,7 @@ struct Output {
 #endif
 
 #if defined(VECTIS_HAS_RTV) || defined(VECTIS_LOCAL_DIRECT_UAV) || defined(VECTIS_SHADOW_MASK_UAV)
-#ifdef VECTIS_DIAG_EARLY_Z
+#if defined(VECTIS_DIAG_EARLY_Z) || (defined(VECTIS_VT) && defined(VECTIS_BLEND))
 [earlydepthstencil]
 #endif
 #ifdef VECTIS_HAS_RTV
@@ -677,17 +741,24 @@ Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 #endif
     Material m = materials[i.mid];
-    float3 base = m.baseColorFactor.rgb * i.tint;
-    float alpha = m.baseColorFactor.a;
+    if (cullBackFace(m.flags, isFrontFace)) discard;
+    // A single indexed draw may contain both solid and blended primitives.
+#ifdef VECTIS_BLEND
+    if ((m.flags & MAT_FLAG_ALPHA_BLEND) == 0u) discard;
+#else
+    if ((m.flags & MAT_FLAG_ALPHA_BLEND) != 0u) discard;
+#endif
+    float3 base = m.baseColorFactor.rgb * i.tint.rgb;
+    float alpha = m.baseColorFactor.a * i.tint.a;
     if (m.baseTex != 0xffffffff) {
-        Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(m.baseTex)];
-        SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(m.baseSmp)];
         float2 baseUv = selectUv(m.uvSets, 0u, i.uv0, i.uv1);
-        float4 s = image.Sample(smp, baseUv);
+        float4 s = sampleMaterial(m.baseTex, m.baseSmp, baseUv, true);
         base *= s.rgb;
         alpha *= s.a;
     }
-    #ifndef VECTIS_DIAG_EARLY_Z
+    // VT reuses the diagnostic depth prepass in ordinary color views. A
+    // coplanar opaque surface could otherwise admit a masked hole via EQUAL.
+    #if !defined(VECTIS_DIAG_EARLY_Z) || defined(VECTIS_VT)
     if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u && alpha < m.emissiveAndCutoff.w) {
         discard;
     }
@@ -706,15 +777,90 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
     }
     float3 n = geomN;
     if (m.normalTex != 0xffffffff) {
-        Texture2D<float4> normImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.normalTex)];
-        SamplerState normSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.normalSmp)];
         float2 normUv = selectUv(m.uvSets, 2u, i.uv0, i.uv1);
-        float3 nTs = normImg.Sample(normSmp, normUv).xyz * 2.0 - 1.0;
+        float3 nTs = sampleMaterial(m.normalTex, m.normalSmp, normUv, true).xyz * 2.0 - 1.0;
         nTs.xy *= m.pbrParams.z;
         float3 worldN = nTs.x * T + nTs.y * B + nTs.z * geomN;
         float wLen2 = dot(worldN, worldN);
         n = wLen2 > 1e-12 ? worldN * rsqrt(wLen2) : geomN;
     }
+
+#if defined(VECTIS_DISPLAY) && defined(HDR)
+    // Live views share one color attachment. Keep alpha-test holes and the
+    // actual material normals, but skip lighting, exposure and AA for data.
+    uint mode = viewportMode();
+    if (mode != 0u) {
+        float3 color = 0;
+        if (mode == 1u) {
+            uint seed = i.sid * 0x9e3779b1u;
+            uint h = (seed << 7) | (seed >> 25);
+            color = float3(uint3(h,h >> 8,h >> 16) & 255u) / 255.0;
+        } else if (mode == 2u) {
+            color = toSrgb(saturate(base));
+        } else if (mode == 3u) {
+            color = n * 0.5 + 0.5;
+        } else if (mode == 4u) {
+            float zn = lodConfig.z, zf = planes[5].w;
+            float d = lodConfig.w == 1 ? zn / (i.clip.z * (1.0 - zn/zf) + zn/zf)
+                                       : zf - i.clip.z * (zf - zn);
+            color = max(1.0/255.0, 1.0 - log(1.0 + d) / log(1.0 + zf));
+        } else if (mode == 5u) {
+            color = 0.07 + 0.35 * toSrgb(saturate(base)) * (0.6 + 0.4 * n.y);
+        } else if (mode == 10u) {
+            uint id = i.mid + 1u;
+            color = float3(uint3(id, id >> 8, id >> 16) & 255u) / 255.0;
+        } else if (mode == 9u) {
+            // Source texels per metre. Derive the area ratio on the visible
+            // triangle before wrapping, independent of distance and VT residency.
+            float2 uv = selectUv(m.uvSets, 0u, i.uv0, i.uv1);
+            float2 dx = ddx_fine(uv), dy = ddy_fine(uv);
+            float area = length(cross(ddx_fine(i.world), ddy_fine(i.world)));
+            color = float3(0.42, 0.44, 0.47);
+            if (m.baseTex != 0xffffffffu) {
+                uint2 size;
+#ifdef VECTIS_VT
+                if (vtConfig.x != 0u) {
+                    ByteAddressBuffer meta = ResourceDescriptorHeap[vtConfig.x];
+                    size = meta.Load2(m.baseTex * 16u);
+                } else
+#endif
+                {
+                    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(m.baseTex)];
+                    tex.GetDimensions(size.x, size.y);
+                }
+                float texels = abs(dx.x * dy.y - dx.y * dy.x) * size.x * size.y;
+                float density = sqrt(texels / max(area, 1e-20));
+                color = texels == 0 || area == 0 ? float3(0.94, 0.19, 0.84) :
+                        density < 32 ? float3(1.0, 0.21, 0.19) :
+                        density < 64 ? float3(1.0, 0.67, 0.12) :
+                        density < 256 ? float3(0.13, 0.87, 0.52) : float3(0.21, 0.61, 1.0);
+            }
+            color *= 0.68 + 0.32 * dot(toSrgb(saturate(base)), float3(0.299,0.587,0.114));
+        } else if (mode == 7u) {
+            uint h = i.sid;
+            h = (h ^ (h >> 16)) * 0x7feb352du;
+            h = (h ^ (h >> 15)) * 0x846ca68bu;
+            h ^= h >> 16;
+            color = (0.18 + 0.82 * float3(uint3(h,h >> 8,h >> 16) & 255u) / 255.0)
+                    * (0.8 + 0.2 * dot(n, float3(0.48,0.8,-0.36)));
+        } else if (mode == 8u) {
+            // A mesh without an authored fallback is distinct from a near LOD.
+            float3 tint = i.sid == 2u ? float3(183,195,204) :
+                          i.sid == 0u ? float3(255,147,42) : float3(55,173,255);
+            // 0..2 are authored near/far/single. Hierarchical cuts start at 3.
+            if (i.sid >= 3u) {
+                tint = i.sid == 3u ? float3(46,222,182) : i.sid == 4u ? float3(66,157,255) :
+                       i.sid == 5u ? float3(181,116,255) : i.sid == 6u ? float3(255,200,63) :
+                       i.sid == 7u ? float3(255,115,57) : float3(247,68,123);
+            }
+            float shade = 0.6 + 0.4 * dot(n, float3(0.48,0.8,-0.36));
+            float value = dot(toSrgb(saturate(base)), float3(0.299,0.587,0.114));
+            color = tint / 255.0 * shade * (0.6 + 0.4 * value);
+        }
+        o.hdr = float4(color, 1);
+        return o;
+    }
+#endif
 
     // Geometric specular AA: zero effect on flat cards where ddx(n)==0 && ddy(n)==0.
     float3 dndu = ddx(n);
@@ -723,13 +869,16 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 
     float ao = 1.0;
     if (m.occTex != 0xffffffff) {
-        Texture2D<float4> occImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.occTex)];
-        SamplerState occSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.occSmp)];
         float2 occUv = selectUv(m.uvSets, 3u, i.uv0, i.uv1);
-        float occSample = occImg.Sample(occSmp, occUv).r;
+        float occSample = sampleMaterial(m.occTex, m.occSmp, occUv, true).r;
         ao = lerp(1.0, occSample, saturate(m.pbrParams.w));
     }
 
+#if defined(VECTIS_DXR) && (defined(HDR) || defined(AMBIENT) || defined(AO))
+    if (upRay.w > 0.0 && v04Flags.x == 0u) {
+        ao *= rayOcclusion(i.world, geomN, i.clip.xy, upRay.w);
+    }
+#endif
 #if defined(HDR) || defined(DIRECT) || defined(AMBIENT) || defined(REFLECTION) || defined(EMISSIVE) || defined(VECTIS_LOCAL_DIRECT_UAV) || defined(VECTIS_SHADOW_MASK_UAV)
     ShadeTerms terms;
     float3 hdrColor;
@@ -746,10 +895,8 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
         float metallic = m.pbrParams.x;
         float roughness = m.pbrParams.y;
         if (m.mrTex != 0xffffffff) {
-            Texture2D<float4> mrImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.mrTex)];
-            SamplerState mrSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.mrSmp)];
             float2 mrUv = selectUv(m.uvSets, 1u, i.uv0, i.uv1);
-            float4 mrSample = mrImg.Sample(mrSmp, mrUv);
+            float4 mrSample = sampleMaterial(m.mrTex, m.mrSmp, mrUv, true);
             roughness *= mrSample.g;
             metallic *= mrSample.b;
         }
@@ -758,10 +905,8 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 
         float3 emissive = m.emissiveAndCutoff.rgb;
         if (m.emissiveTex != 0xffffffff) {
-            Texture2D<float4> emImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.emissiveTex)];
-            SamplerState emSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.emissiveSmp)];
             float2 emUv = selectUv(m.uvSets, 4u, i.uv0, i.uv1);
-            emissive *= emImg.Sample(emSmp, emUv).rgb;
+            emissive *= sampleMaterial(m.emissiveTex, m.emissiveSmp, emUv, true).rgb;
         }
 
         float3 v = lodConfig.w == 1 ? normalize(-i.world) : -planes[4].xyz;
@@ -794,7 +939,11 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 #endif
 
 #ifdef HDR
+#ifdef VECTIS_BLEND
+    o.hdr = float4(hdrColor, saturate(alpha));
+#else
     o.hdr = float4(hdrColor, 1.0);
+#endif
 #endif
 #ifdef ID
     o.sid = i.sid;
@@ -894,6 +1043,10 @@ float4 SkyPS(float4 p : SV_Position) : SV_Target0 {
         float light = smoothstep(.015, .32, sun.y);
         ground *= lerp(float3(.34, .26, .27), float3(1.09, 1.03, .94), light);
     }
+#ifdef VECTIS_PACKED_SCENE
+    // A neutral underlay makes the boundaries of exported geometry visible.
+    ground = float3(.12, .15, .17);
+#endif
     if (ray.y < 0 && pos.y >= 0) {
         float3 rel = ray * dist + offset * (1 - lodConfig.w);
         float visibility = sunlight(rel, float3(0, 1, 0), p.xy);
@@ -910,6 +1063,7 @@ float4 SkyPS(float4 p : SV_Position) : SV_Target0 {
 float4 TonemapPS(float4 p : SV_Position) : SV_Target0 {
     Texture2D<float4> hdrTex = ResourceDescriptorHeap[v04Views.x];
     float4 hdr = hdrTex.Load(int3(int2(p.xy), 0));
+    if (viewportMode() != 0u) return float4(hdr.rgb, 1.0);
     float3 outRgb;
     if (v04Flags.x == 1u) {
         outRgb = hdr.a <= 0.0
@@ -931,6 +1085,7 @@ float4 TonemapPS(float4 p : SV_Position) : SV_Target0 {
 // Post-pass 2 (opt-in --fxaa): FXAA 3.11 Quality (12-step PC preset) reading sRGB+luma.
 float4 FxaaPS(float4 p : SV_Position) : SV_Target0 {
     Texture2D<float4> src = ResourceDescriptorHeap[v04Views.y];
+    if (viewportMode() != 0u) return float4(src.Load(int3(int2(p.xy), 0)).rgb, 1.0);
     SamplerState smp = SamplerDescriptorHeap[v04Flags.y];
     float2 invRes = 1.0 / float2(counts.zw);
     float2 uv = p.xy * invRes;
@@ -1057,6 +1212,21 @@ struct WireOut {
     float4 position : SV_Position;
     float4 color : COLOR0;
 };
+WireOut BoundsVS(uint id : SV_VertexID, uint iid : SV_InstanceID) {
+    Instance inst = instances[activeSlots[iid]];
+    // Four edges along each axis, two vertices per edge.
+    uint axis = id / 8u;
+    uint edge = (id >> 1) & 3u;
+    float3 corner = float3(id & 1u, edge & 1u, edge >> 1) * 2.0 - 1.0;
+    if (axis == 1u) corner = corner.yxz;
+    if (axis == 2u) corner = corner.zyx;
+    float4 p = float4(origins[inst.chunk].xyz + inst.center + corner * inst.extent, 1);
+    WireOut o;
+    o.position = float4(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p), dot(rows[3], p));
+    if (o.position.w > 0) o.position.z = min(o.position.w, o.position.z * 1.0005 + o.position.w * 2e-5);
+    o.color = float4(0.12, 0.91, 0.82, 0.82);
+    return o;
+}
 WireOut WireVS(uint id : SV_VertexID) {
     WireVertex v = wireVertices[id];
     float4 p = float4(v.position, 1);

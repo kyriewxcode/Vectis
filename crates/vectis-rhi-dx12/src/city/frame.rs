@@ -8,6 +8,9 @@ pub struct Telemetry {
     pub frame: u64,
     pub fence: u64,
     pub frequency: u64,
+    /// Last pass on the direct queue. Only comparable within this queue's lifetime.
+    #[serde(skip)]
+    pub gpu_end_tick: u64,
     pub gpu_ms: f64,
     pub passes: BTreeMap<Name, f64>,
     pub instances: u32,
@@ -267,7 +270,7 @@ impl Capture {
     }
 }
 
-const MAX_STAMPS: u32 = 64;
+const MAX_STAMPS: u32 = 80;
 const HIZ_OFFSET: usize = size_of::<ViewData>() + size_of::<lighting::LightFrame>();
 const WEATHER_OFFSET: usize = HIZ_OFFSET + size_of::<occlusion::HistoryFrame>();
 const V04_OFFSET: usize = WEATHER_OFFSET + 16;
@@ -278,7 +281,7 @@ const V05_SHADOW_IBL_OFFSET: usize = V05_LIGHTING_OFFSET + size_of::<V05Lighting
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct V04Frame {
     views: [u32; 4], // hdr_srv, fxaa_src_srv, env_srv, env_smp
-    flags: [u32; 4], // shading_mode (0=pbr, 1=pure_texture), fxaa_smp, env_max_mip, dxr_has_mask
+    flags: [u32; 4], // shading_mode (0=pbr, 1=pure_texture), fxaa_smp, env_max_mip, dxr_has_alpha
 }
 
 #[repr(C, align(16))]
@@ -365,7 +368,7 @@ impl Slot {
             spot_mats_buf: None,
             wire_buf: None,
             mesh: None,
-            stats: readback(d, 64, "stats.readback")?,
+            stats: readback(d, 96, "stats.readback")?,
             query: query.context("timestamp query heap")?,
             stamps: readback(d, MAX_STAMPS as u64 * 8, "timestamp.readback")?,
             passes: Vec::new(),
@@ -431,9 +434,10 @@ impl Slot {
         let [az, el] = v.sun.unwrap_or(s.library.sun);
         let [x, y, z] = sun_direction_from_angles(az, el);
         let pos = v.camera.position;
-        let ray = |r: [f32; 4]| {
+        // Pack lighting scalars into the unused w lanes of the camera basis.
+        let ray = |r: [f32; 4], w: f32| {
             let len2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-            r.map(|x| x / len2)
+            [r[0] / len2, r[1] / len2, r[2] / len2, w]
         };
         let constants = ViewData {
             rows: f.rows,
@@ -452,8 +456,8 @@ impl Slot {
                 pos.z.rem_euclid(256.) as f32,
                 u8::from(v.environment) as f32,
             ],
-            right: ray(f.rows[0]),
-            up: ray(f.rows[1]),
+            right: ray(f.rows[0], v.ibl_intensity),
+            up: ray(f.rows[1], v.rtao_radius.unwrap_or_default()),
         };
         let origins = s.library.origins(&v.camera);
         self.mesh = t
@@ -462,12 +466,34 @@ impl Slot {
             .map(|cache| cache.prepare(d, s, v, &origins, mesh_source, completed_fence))
             .transpose()?;
         let reference = v.reference.then(|| s.commands(&origins, &f));
+        let transparent = if v.draws_blend() {
+            blend_commands(
+                &s.blend_instances,
+                &origins,
+                &f,
+                self.mesh.as_ref().map(|m| &m.fallback),
+            )
+        } else {
+            Vec::new()
+        };
         self.capture = if v.capture {
             Some(Capture::new(d, t, s, v, &origins, self.mesh.as_ref())?)
         } else {
             None
         };
         write(&self.view, 0, bytemuck::bytes_of(&constants))?;
+        let [cut, pages] = self.mesh.as_ref().map_or([0; 2], |flight| {
+            flight.bind_packed_cut(d, s, self.slot_index)
+        });
+        write(
+            &self.view,
+            V05_SHADOW_IBL_OFFSET + size_of::<V05ShadowIblFrame>(),
+            bytemuck::bytes_of(&[v.cluster_lod_error.to_bits(), cut, pages, 0]),
+        )?;
+        let vt_config =
+            s.vt.as_ref()
+                .map_or([0; 4], |vt| vt.config(self.slot_index));
+        write(&self.view, 672, bytemuck::bytes_of(&vt_config))?;
         let (lights, snapped_sun_z) = t.lighting.constants(v, s, [x, y, z]);
         write(
             &self.view,
@@ -500,7 +526,7 @@ impl Slot {
                 u32::from(v.shading_mode == ShadingMode::PureTexture),
                 s.fxaa_sampler,
                 env_max_mip,
-                u32::from(s.any_alpha_mask()),
+                u32::from(s.any_alpha()),
             ],
         };
         write(&self.view, V04_OFFSET, bytemuck::bytes_of(&v04_frame))?;
@@ -571,7 +597,8 @@ impl Slot {
         }
 
         let (cluster_z, is_ortho) = local_lights::cluster_z_params(&v.camera);
-        let mut v05_flags = 0u32;
+        // The top byte is a display selector, independent of captured channels.
+        let mut v05_flags = v.display.map_or(0, |mode| (mode as u32) << 24);
         if v.soft_shadows {
             v05_flags |= local_lights::V05_FLAG_SOFT_SHADOWS;
         }
@@ -656,7 +683,7 @@ impl Slot {
             bytemuck::bytes_of(&v05_shadow_ibl),
         )?;
         write(&self.origins, 0, bytemuck::cast_slice(&origins))?;
-        let wire_verts = if !wire_overlay {
+        let wire_verts = if !wire_overlay || v.display == Some(DisplayMode::Overdraw) {
             // Release per-slot upload buffer when overlay is disabled (0 bytes overhead).
             self.wire_buf = None;
             0
@@ -705,6 +732,9 @@ impl Slot {
             self.list.Reset(&self.allocator, None)?;
         }
         self.begin("upload");
+        if let Some(vt) = &s.vt {
+            vt.begin(&self.list, self.slot_index as usize);
+        }
         s.record_uploads(&self.list);
         self.end();
         unsafe {
@@ -729,11 +759,11 @@ impl Slot {
             }
         }
         let (reset, cull) = if t.mesh.is_some() {
-            let (a, b) = p
+            let mesh = p
                 .mesh_cull
                 .as_ref()
                 .context("meshlet cull pipeline missing")?;
-            (a, b)
+            (&mesh.reset, &mesh.cull)
         } else {
             (&p.reset, &p.cull)
         };
@@ -764,31 +794,44 @@ impl Slot {
                     "hiz_reset" | "hiz_first" | "hiz_depth" | "hiz_reduce" | "hiz_retest" => {
                         t.occlusion_pass(name, list, p)?
                     }
+                    "mesh_args_early" => t.build_mesh_args(list, p, true)?,
+                    "mesh_args" => t.build_mesh_args(list, p, false)?,
                     "clear_diag" => t.clear_diag(list, p)?,
                     "diag_depth" => t.diag_depth(list, p, reference.as_deref())?,
-                    "opaque" => {
-                        t.opaque(list, p, reference.as_deref(), v.environment)?;
-                    }
+                    "opaque" => t.opaque(list, p, reference.as_deref(), v, &transparent)?,
                     "tonemap" => {
-                        t.tonemap(list, p)?;
+                        if v.display != Some(DisplayMode::Overdraw) {
+                            t.tonemap(list, p)?;
+                        }
+                        if !t.fxaa {
+                            t.display_overlay(list, p, v, self.total)?;
+                        }
                         if !t.fxaa && wire_verts > 0 {
                             let (buf, _) = self.wire_buf.as_ref().unwrap();
                             t.wireframe_overlay(list, p, buf, wire_verts)?;
                         }
                     }
                     "fxaa" => {
-                        t.fxaa(list, p)?;
+                        if v.display != Some(DisplayMode::Overdraw) {
+                            t.fxaa(list, p)?;
+                        }
+                        t.display_overlay(list, p, v, self.total)?;
                         if wire_verts > 0 {
                             let (buf, _) = self.wire_buf.as_ref().unwrap();
                             t.wireframe_overlay(list, p, buf, wire_verts)?;
                         }
                     }
                     "clear_heat" => {
-                        list.SetComputeRootUnorderedAccessView(10, addr(&t.resources["fragments"]));
-                        list.SetPipelineState(p.clear_heat.as_ref().expect("clear_heat PSO"));
-                        list.Dispatch(v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                        if v.display.is_none_or(|mode| mode == DisplayMode::Overdraw) {
+                            list.SetComputeRootUnorderedAccessView(
+                                10,
+                                addr(&t.resources["fragments"]),
+                            );
+                            list.SetPipelineState(p.clear_heat.as_ref().expect("clear_heat PSO"));
+                            list.Dispatch(v.width.div_ceil(8), v.height.div_ceil(8), 1);
+                        }
                     }
-                    "overdraw" => t.overdraw(list, p, reference.as_deref()),
+                    "overdraw" => t.capture_overdraw(list, p, reference.as_deref()),
                     "resolve" => {
                         list.CopyBufferRegion(&self.stats, 0, &t.resources["stats"], 0, 16);
                         if t.mesh.is_some() {
@@ -797,7 +840,7 @@ impl Slot {
                                 48,
                                 &t.resources["mesh_stats"],
                                 0,
-                                16,
+                                48,
                             );
                         }
                         if t.hiz.is_some() {
@@ -826,6 +869,9 @@ impl Slot {
             self.end();
         }
         barriers(&self.list, &t.resources, &t.plan.finish);
+        if let Some(vt) = &s.vt {
+            vt.end(&self.list, self.slot_index as usize);
+        }
         Ok(())
     }
     pub fn close(&self) -> Result<()> {
@@ -864,12 +910,13 @@ impl Slot {
             .enumerate()
             .map(|(i, &name)| (name, ms(times[2 * i], times[2 * i + 1])))
             .collect();
-        let gpu_ms = ms(times[0], *times.last().unwrap());
+        let gpu_end_tick = *times.last().unwrap();
+        let gpu_ms = ms(times[0], gpu_end_tick);
         ensure!(gpu_ms > 0., "zero GPU timestamp interval");
         let counts = read(
             &self.stats,
             if self.mesh.is_some() {
-                64
+                96
             } else if self.history.is_some() {
                 48
             } else {
@@ -912,17 +959,30 @@ impl Slot {
             None
         };
         let mesh = if let Some(flight) = self.mesh.take() {
-            let [meshlets, culled, submitted, _]: [u32; 4] =
+            let [meshlets, culled, submitted, occluded_meshlets]: [u32; 4] =
                 bytemuck::pod_read_unaligned(&counts[48..64]);
             ensure!(
-                culled <= meshlets
-                    && submitted <= triangles
-                    && meshlets >= occlusion.as_ref().map_or(visible, |o| o.submitted),
+                occluded_meshlets <= culled
+                    && culled <= meshlets
+                    && submitted <= occlusion.as_ref().map_or(triangles, |o| o.triangles)
+                    && (occlusion.is_some() || occluded_meshlets == 0)
+                    && (meshlets - culled..=(meshlets - culled).saturating_mul(64))
+                        .contains(&submitted)
+                    // A visible instance AABB can have an empty cut when all
+                    // its individual page / group bounds miss the camera.
+                    && (flight.stats.streaming || meshlets >= occlusion.as_ref().map_or(visible, |o| o.submitted)),
                 "inconsistent mesh shader counters"
             );
             Some(MeshStats {
                 meshlets,
                 culled,
+                occluded_meshlets,
+                lod_histogram: bytemuck::pod_read_unaligned(&counts[64..88]),
+                lod_skipped: flight
+                    .stats
+                    .lod_skipped
+                    .saturating_add(bytemuck::pod_read_unaligned(&counts[88..92])),
+                backfaces: bytemuck::pod_read_unaligned(&counts[92..96]),
                 triangles: submitted,
                 ..flight.stats
             })
@@ -936,6 +996,7 @@ impl Slot {
             frame: self.frame,
             fence: self.fence,
             frequency,
+            gpu_end_tick,
             gpu_ms,
             passes,
             instances: self.total,
@@ -998,6 +1059,8 @@ impl FrameResult {
             "gpu": self.gpu,
             "short_id_to_entity": self.mapping,
             "exposure": view.exposure,
+            "ibl_intensity": view.ibl_intensity,
+            "rtao_radius": view.rtao_radius,
             "shading_mode": view.shading_mode.as_str(),
             "fxaa": view.fxaa,
             "extra_channels": extra_files,

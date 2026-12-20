@@ -10,6 +10,10 @@ use vectis_render::scene::{Library, Sources};
 use vectis_rhi_dx12::city::{ExtraChannel, FrameResult, Renderer, View, ALL};
 use vectis_world::{load_baked_chunk, load_world_manifest, WorldManifest};
 
+// D3D12 debug and GPU validation settings affect every device in this process.
+#[cfg(test)]
+pub(crate) static TEST_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn fresh(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     ensure!(
@@ -29,9 +33,48 @@ pub fn bake(world: &Path, dir: &Path) -> Result<WorldManifest> {
     Ok(load_world_manifest(dir, Some(&build.world_revision))?)
 }
 pub fn renderer(cli: &Cli, world: &WorldManifest, dir: &Path, budget: u64) -> Result<Renderer> {
+    renderer_with_lod(cli, world, dir, budget, &ClusterOptions::default())
+}
+
+#[derive(Debug, Default, clap::Args, serde::Serialize)]
+pub struct ClusterOptions {
+    /// Build and select automatic hierarchical meshlet LODs. Implies --mesh-shaders.
+    #[arg(long)]
+    pub cluster_lod: bool,
+    /// Maximum projected cluster error in pixels (default 2). Zero selects all leaves.
+    #[arg(long, requires = "cluster_lod")]
+    pub lod_error: Option<f32>,
+}
+
+impl ClusterOptions {
+    pub fn apply(&self, view: &mut View) {
+        if self.cluster_lod {
+            view.mesh_shaders = true;
+            view.cluster_lod_error = self.lod_error.unwrap_or(2.);
+        }
+    }
+}
+
+pub fn renderer_with_lod(
+    cli: &Cli,
+    world: &WorldManifest,
+    dir: &Path,
+    budget: u64,
+    lod: &ClusterOptions,
+) -> Result<Renderer> {
     let adapter = resolve_adapter_selection(cli.adapter.as_deref(), cli.adapter_luid.as_deref())?;
-    Renderer::new(
-        Library::open(dir, world)?,
+    ensure!(
+        lod.lod_error.is_none_or(|e| e.is_finite() && e >= 0.),
+        "--lod-error must be finite and nonnegative"
+    );
+    Renderer::loading(
+        || {
+            let mut library = Library::open(dir, world)?;
+            if lod.cluster_lod {
+                crate::cluster_cache::prepare(&mut library)?;
+            }
+            Ok(library)
+        },
         &adapter,
         !cli.no_debug_layer,
         cli.gbv,
@@ -226,6 +269,8 @@ pub fn auto_gpu_budget(dir: &Path, world: &WorldManifest, floor_bytes: u64) -> u
 #[derive(Debug, clap::Args)]
 pub struct Capture {
     #[command(flatten)]
+    cluster: ClusterOptions,
+    #[command(flatten)]
     appearance: Appearance,
     /// Sample the same weather clock as the viewport and session at this tick.
     #[arg(long, default_value_t = 0)]
@@ -288,6 +333,7 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
     );
     let mut view = View::new(c.width, c.height, camera);
     c.appearance.apply(&mut view);
+    c.cluster.apply(&mut view);
     view.channels.clear();
     if c.channels == ["all"] {
         view.channels = ALL.into();
@@ -320,7 +366,7 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
     let budget = c
         .gpu_budget
         .unwrap_or_else(|| auto_gpu_budget(&dir, &manifest, 4 << 30));
-    let mut r = renderer(cli, &manifest, &dir, budget)?;
+    let mut r = renderer_with_lod(cli, &manifest, &dir, budget, &c.cluster)?;
     let (entities, rotations) = records_with_rotations(&dir, &manifest)?;
     if rotations.is_empty() {
         r.update(&entities, &manifest.chunks, &Sources::default())?;
@@ -352,6 +398,7 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
             "camera": camera,
             "sun": view.sun.unwrap_or(manifest.sun_angle_deg),
             "appearance": c.appearance,
+            "cluster_lod_error": view.cluster_lod_error,
             "shading_mode": view.shading_mode.as_str(),
             "fxaa": view.fxaa,
             "local_lights_enabled": view.local_lights_enabled,

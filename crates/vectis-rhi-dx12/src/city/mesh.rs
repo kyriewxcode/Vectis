@@ -1,12 +1,16 @@
 //! Immutable bindless meshlet pages. A slot holds every referenced page until
 //! its direct queue fence completes, including pages evicted in later frames.
 use super::*;
+pub(super) mod boot;
+pub(super) mod packed;
+mod stream;
 use std::cell::{Cell, RefCell};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     mpsc, Arc,
 };
 use std::thread;
+pub(super) use stream::AwaitRetirement;
 
 const PAGE_BYTES: u64 = 65536;
 const CLUSTER_BYTES: usize = 4096;
@@ -65,6 +69,8 @@ pub trait MeshPageSource {
 
 struct Page {
     resource: ID3D12Resource,
+    first_word: u64,
+    _block: Option<Arc<()>>,
     clusters: u32,
     aligned_bytes: u64,
     lease_id: Option<u64>,
@@ -72,13 +78,22 @@ struct Page {
 }
 
 fn load(d: &ID3D12Device, root: &Path, hash: &str) -> Result<Page> {
+    page_from_bytes(d, &read_page(root, hash)?)
+}
+
+fn read_page(root: &Path, hash: &str) -> Result<Vec<u8>> {
     let path = root.join(format!("{hash}.vpage"));
     let data = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    validate_page(hash, &data)?;
+    Ok(data)
+}
+
+fn validate_page(hash: &str, data: &[u8]) -> Result<()> {
     ensure!(
         data.len() <= PAGE_BYTES as usize
             && !data.is_empty()
             && data.len().is_multiple_of(CLUSTER_BYTES)
-            && vectis_world::sha256_hex(&data) == hash,
+            && vectis_world::sha256_hex(data) == hash,
         "invalid meshlet page {hash}"
     );
     // Never issue an out-of-bounds mesh shader write from a malformed asset.
@@ -87,6 +102,7 @@ fn load(d: &ID3D12Device, root: &Path, hash: &str) -> Result<Page> {
         let n = word(12);
         let t = word(28);
         let (max_verts, tri_base) = match &record[4092..] {
+            b"VMS3" => (59u32, 32usize + 59 * 64),
             b"VMS2" => (60u32, 32usize + 60 * 60),
             b"VMS1" => (64u32, 32usize + 36 * 64),
             _ => anyhow::bail!("bad cluster magic in {hash}"),
@@ -103,13 +119,18 @@ fn load(d: &ID3D12Device, root: &Path, hash: &str) -> Result<Page> {
             );
         }
     }
-    let resource = create_upload_buffer(d, &data, "meshlet page")?;
+    Ok(())
+}
+fn page_from_bytes(d: &ID3D12Device, data: &[u8]) -> Result<Page> {
+    let resource = create_upload_buffer(d, data, "meshlet page")?;
     ensure!(
         size(d, &resource) == PAGE_BYTES,
         "meshlet page alignment is not 64KiB"
     );
     Ok(Page {
         resource,
+        first_word: 0,
+        _block: None,
         clusters: (data.len() / CLUSTER_BYTES) as u32,
         aligned_bytes: PAGE_BYTES,
         lease_id: None,
@@ -125,6 +146,7 @@ fn publish(d: &ID3D12Device, s: &Storage, page: &Page, descriptor: u32, stats: &
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_SRV {
+                FirstElement: page.first_word,
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 NumElements: (bytes / 4) as u32,
                 ..Default::default()
@@ -180,18 +202,37 @@ struct Table {
     resource: ID3D12Resource,
 }
 
+// Only for view-independent page sets. Keep one reference to the immutable
+// selection instead of walking the scene and every page on each submission.
+struct ResidentSet {
+    revision: u64,
+    table: Arc<Table>,
+    pinned: Arc<[Arc<Page>]>,
+    bytes: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
+    packed_state: RefCell<packed::State>,
+    boot_live: Cell<bool>,
+    boot_blocks: RefCell<boot::Blocks>,
+    index: std::cell::OnceCell<stream::Index>,
+    stable: RefCell<Option<stream::Stable>>,
+    lod_history: RefCell<stream::LodHistory>,
+    warm_revision: Cell<Option<u64>>,
+    prefetch: RefCell<Option<stream::Prefetch>>,
     pages: RefCell<BTreeMap<(usize, usize), Arc<Page>>>,
     seen: RefCell<BTreeSet<(usize, usize)>>,
     readers: RefCell<Vec<Reader>>,
     tables: RefCell<Vec<Arc<Table>>>,
+    resident: RefCell<Option<ResidentSet>>,
     generation: Cell<u64>,
     pending_storage_wait: RefCell<Option<(ID3D12Fence, u64)>>,
 }
 
 impl Renderer {
-    /// Aligned meshlet-page allocations including pages retained by GPU work.
+    /// Aligned meshlet-page allocations including reservations for background
+    /// uploads and pages retained by GPU work.
     /// Does not include the indexed scene or the per-frame indirection table.
     pub fn mesh_bytes(&self) -> u64 {
         self.targets
@@ -204,6 +245,12 @@ impl Renderer {
                     .values()
                     .map(|p| p.aligned_bytes)
                     .sum::<u64>()
+                    + cache.boot_blocks.borrow().unused_bytes()
+                    + cache
+                        .prefetch
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, stream::Prefetch::reserved_bytes)
             })
     }
 
@@ -238,6 +285,10 @@ impl Renderer {
         let completed = self.completed();
         if self.storage.records.is_empty() {
             if let Some(cache) = self.targets.as_mut().and_then(|t| t.mesh.as_mut()) {
+                cache.resident.get_mut().take();
+                cache.stable.get_mut().take();
+                cache.warm_revision.set(None);
+                cache.prefetch.get_mut().take();
                 cache.tables.get_mut().clear();
                 // A pending slot keeps its descriptor and backing allocation until
                 // resolve_oldest has observed the corresponding queue fence.
@@ -265,17 +316,39 @@ impl Renderer {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Flight {
+    packed_cut: Option<Arc<Table>>,
     table: Arc<Table>,
-    pinned: Vec<Arc<Page>>,
+    pinned: Arc<[Arc<Page>]>,
     pub storage_fence: Option<(ID3D12Fence, u64)>,
     pub fallback: BTreeSet<u32>,
     pub stats: MeshStats,
 }
 
 impl Flight {
+    /// The table itself contains every cluster and references the scene's existing
+    /// vertex buffer. These bytes are included in Storage::stats, not mesh_bytes().
+    pub(super) fn packed(resource: ID3D12Resource, allocation_bytes: u64) -> Self {
+        Self {
+            packed_cut: None,
+            table: Arc::new(Table {
+                resource,
+                data: Vec::new(),
+            }),
+            pinned: Arc::from([]),
+            storage_fence: None,
+            fallback: BTreeSet::new(),
+            stats: MeshStats {
+                resident_bytes: allocation_bytes,
+                budget: allocation_bytes,
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn mark_submitted(&self, graphics_fence: u64) {
-        for page in &self.pinned {
+        for page in self.pinned.iter() {
             page.last_graphics_fence
                 .fetch_max(graphics_fence, Ordering::Relaxed);
         }
@@ -357,6 +430,11 @@ impl Cache {
         source: Option<&mut (dyn MeshPageSource + 'static)>,
         completed_graphics_fence: u64,
     ) -> Result<()> {
+        self.resident.get_mut().take();
+        self.stable.get_mut().take();
+        *self.packed_state.get_mut() = packed::State::default();
+        self.warm_revision.set(None);
+        self.prefetch.get_mut().take();
         self.tables.get_mut().clear();
         *self.pending_storage_wait.get_mut() = None;
         let drained = std::mem::take(self.pages.get_mut());
@@ -371,6 +449,113 @@ impl Cache {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn upload(
+        &self,
+        d: &ID3D12Device,
+        s: &Storage,
+        source: Option<&mut (dyn MeshPageSource + 'static)>,
+        mut missing: Vec<((usize, usize), i32)>,
+        offsets: &[u32],
+        pages: &mut BTreeMap<(usize, usize), Arc<Page>>,
+        stats: &mut MeshStats,
+    ) -> Result<()> {
+        let directory = &s.library.mesh_pages;
+        let boot_path = boot::path(
+            stats,
+            missing.len(),
+            self.boot_live.get()
+                && source.is_none()
+                && pages.is_empty()
+                && self.seen.borrow().is_empty(),
+        );
+        // Discard unusable speculation before making any replacement allocations.
+        let prepared = s.mesh_boot.take().filter(|_| boot_path.is_some());
+        if !missing.is_empty() {
+            let (loaded, storage_fence) = if let Some(src) = source {
+                let gen = self.generation.get().wrapping_add(1);
+                self.generation.set(gen);
+                let root = s.library.root.join("shared/meshlets");
+                let reqs: Vec<MeshPageRequest> = missing
+                    .iter()
+                    .map(|&((key, id), priority)| {
+                        let page_hash = s.library.mesh_pages[key][id].clone();
+                        let path = root.join(format!("{page_hash}.vpage"));
+                        MeshPageRequest {
+                            page_hash,
+                            path,
+                            generation: gen,
+                            priority,
+                        }
+                    })
+                    .collect();
+                let batch = src.fetch_pages(d, &reqs)?;
+                ensure!(
+                    batch.pages.len() == reqs.len(),
+                    "MeshPageSource returned {} pages for {} requests",
+                    batch.pages.len(),
+                    reqs.len()
+                );
+                let mut out = Vec::with_capacity(batch.pages.len());
+                for p in batch.pages {
+                    ensure!(
+                        (1..=16).contains(&p.clusters) && p.aligned_bytes > 0,
+                        "invalid meshlet page metadata from MeshPageSource"
+                    );
+                    out.push(Page {
+                        resource: p.resource,
+                        first_word: 0,
+                        _block: None,
+                        clusters: p.clusters,
+                        aligned_bytes: p.aligned_bytes,
+                        lease_id: p.lease_id,
+                        last_graphics_fence: AtomicU64::new(0),
+                    });
+                }
+                (out, batch.storage_fence)
+            } else if let Some(path) = boot_path {
+                // The warm prefix may arrive in camera-dependent order. All
+                // publication, table and SRV indices are by (mesh, page).
+                missing.sort_unstable_by_key(|&(addr, _)| addr);
+                let hashes: Vec<_> = missing
+                    .iter()
+                    .map(|&((k, i), _)| directory[k][i].as_str())
+                    .collect();
+                let root = s.library.root.join("shared/meshlets");
+                let total = directory.iter().map(Vec::len).sum::<usize>();
+                let share = boot::can_share(total, hashes.len(), stats.budget);
+                let (loaded, blocks) = if let Some((_, pages, blocks)) =
+                    prepared.filter(|(keys, _, _)| {
+                        share && keys.iter().map(String::as_str).eq(hashes.iter().copied())
+                    }) {
+                    (pages, blocks)
+                } else {
+                    boot::load(d, &root, &path, &hashes, share)?
+                };
+                *self.boot_blocks.borrow_mut() = blocks;
+                (loaded, None)
+            } else {
+                let addrs: Vec<_> = missing.iter().map(|&(addr, _)| addr).collect();
+                (self.fetch(d, s, &addrs)?, None)
+            };
+            if let Some(wait) = storage_fence {
+                *self.pending_storage_wait.borrow_mut() = Some(wait);
+            }
+            let mut seen = self.seen.borrow_mut();
+            for (((key, id), _), page) in missing.into_iter().zip(loaded) {
+                ensure!(
+                    id + 1 == directory[key].len() || page.clusters == 16,
+                    "short intermediate meshlet page"
+                );
+                publish(d, s, &page, offsets[key] + id as u32, stats);
+                if !seen.insert((key, id)) {
+                    stats.reuploads += 1;
+                }
+                pages.insert((key, id), Arc::new(page));
+            }
+        }
+        Ok(())
+    }
     pub fn prepare(
         &self,
         d: &ID3D12Device,
@@ -380,6 +565,29 @@ impl Cache {
         mut source: Option<&mut (dyn MeshPageSource + 'static)>,
         completed_graphics_fence: u64,
     ) -> Result<Flight> {
+        if let Some(resident) = &s.packed_lod {
+            if let Some(index) = &s.packed_pages {
+                return self.packed_stream(d, s, v, origins, index, resident);
+            }
+            return Ok(resident.clone());
+        }
+        // Authored instance LODs retain their independent fine/coarse chains.
+        // An automatically generated hierarchy has a single chain per key.
+        if v.virtual_geometry
+            && s.library.far.is_empty()
+            && s.library
+                .cluster_pages
+                .first()
+                .is_some_and(|p| !p.is_empty())
+        {
+            // Capture and debug sweeps can request a camera-dependent set of
+            // fine pages. Keep those out of the reusable live root pack.
+            self.boot_live
+                .set(!v.capture && !v.wait_for_mesh_detail && v.display.is_some());
+            let mut flight = self.stream(d, s, v, origins, source, completed_graphics_fence)?;
+            flight.stats.resident_bytes += self.boot_blocks.borrow().unused_bytes();
+            return Ok(flight);
+        }
         let f = v.validate()?;
         let directory = &s.library.mesh_pages;
         let capacity = usize::try_from(v.mesh_budget / PAGE_BYTES)?;
@@ -387,6 +595,24 @@ impl Cache {
             budget: v.mesh_budget,
             ..Default::default()
         };
+        // Targets::matches recreates the cache if budget or paging mode changes.
+        // Authored LODs in virtual mode still require a fresh per-camera ranking.
+        let static_demand = !v.virtual_geometry || s.library.far.is_empty();
+        if let Some(set) = self.resident.borrow().as_ref() {
+            if static_demand && set.revision == s.active_revision {
+                stats.resident_bytes = set.bytes;
+                return Ok(Flight {
+                    packed_cut: None,
+                    table: set.table.clone(),
+                    pinned: set.pinned.clone(),
+                    storage_fence: self.pending_storage_wait.borrow().clone(),
+                    fallback: BTreeSet::new(),
+                    stats,
+                });
+            }
+        }
+        // Drop the cache reference before inspecting in-flight page owners.
+        self.resident.borrow_mut().take();
         // Geometry keys are dense. Accumulate demand in key order without a
         // pair of tree lookups (or an entire draw command) per instance.
         let mut required = vec![false; directory.len()];
@@ -503,66 +729,7 @@ impl Cache {
                 start
             })
             .collect();
-        if !missing.is_empty() {
-            let (loaded, storage_fence) = if let Some(src) = source {
-                let gen = self.generation.get().wrapping_add(1);
-                self.generation.set(gen);
-                let root = s.library.root.join("shared/meshlets");
-                let reqs: Vec<MeshPageRequest> = missing
-                    .iter()
-                    .map(|&((key, id), priority)| {
-                        let page_hash = s.library.mesh_pages[key][id].clone();
-                        let path = root.join(format!("{page_hash}.vpage"));
-                        MeshPageRequest {
-                            page_hash,
-                            path,
-                            generation: gen,
-                            priority,
-                        }
-                    })
-                    .collect();
-                let batch = src.fetch_pages(d, &reqs)?;
-                ensure!(
-                    batch.pages.len() == reqs.len(),
-                    "MeshPageSource returned {} pages for {} requests",
-                    batch.pages.len(),
-                    reqs.len()
-                );
-                let mut out = Vec::with_capacity(batch.pages.len());
-                for p in batch.pages {
-                    ensure!(
-                        (1..=16).contains(&p.clusters) && p.aligned_bytes > 0,
-                        "invalid meshlet page metadata from MeshPageSource"
-                    );
-                    out.push(Page {
-                        resource: p.resource,
-                        clusters: p.clusters,
-                        aligned_bytes: p.aligned_bytes,
-                        lease_id: p.lease_id,
-                        last_graphics_fence: AtomicU64::new(0),
-                    });
-                }
-                (out, batch.storage_fence)
-            } else {
-                let addrs: Vec<_> = missing.iter().map(|&(addr, _)| addr).collect();
-                (self.fetch(d, s, &addrs)?, None)
-            };
-            if let Some(wait) = storage_fence {
-                *self.pending_storage_wait.borrow_mut() = Some(wait);
-            }
-            let mut seen = self.seen.borrow_mut();
-            for (((key, id), _), page) in missing.into_iter().zip(loaded) {
-                ensure!(
-                    id + 1 == directory[key].len() || page.clusters == 16,
-                    "short intermediate meshlet page"
-                );
-                publish(d, s, &page, offsets[key] + id as u32, &mut stats);
-                if !seen.insert((key, id)) {
-                    stats.reuploads += 1;
-                }
-                pages.insert((key, id), Arc::new(page));
-            }
-        }
+        self.upload(d, s, source, missing, &offsets, &mut pages, &mut stats)?;
         // Emit a canonical table regardless of camera-dependent load order.
         // Only complete chains may replace their coarse fallback.
         let mut table = Vec::with_capacity(2 * directory.len() + pages.len());
@@ -587,9 +754,36 @@ impl Cache {
                 continue;
             }
             ensure!(
-                clusters <= 65535,
-                "LOD exceeds the 65535 meshlet amplification limit"
+                clusters <= 65535 * 32,
+                "LOD exceeds 65535 amplification groups of 32 meshlets"
             );
+            // One word immediately before the descriptor list points at the
+            // optional parallel array of seven-word cluster nodes.
+            let nodes = &s.library.cluster_lods[key];
+            let node_base = if nodes.is_empty() {
+                0
+            } else {
+                ensure!(
+                    nodes.len() == clusters as usize,
+                    "cluster hierarchy/page count mismatch"
+                );
+                let base = u32::try_from(table.len())?;
+                for node in nodes {
+                    ensure!(
+                        node.parent.is_none_or(|id| (id as usize) < nodes.len()),
+                        "cluster parent outside geometry"
+                    );
+                    table.extend(node.center.map(f32::to_bits));
+                    table.extend([
+                        node.radius.to_bits(),
+                        node.error.to_bits(),
+                        node.parent.unwrap_or(u32::MAX),
+                        node.level,
+                    ]);
+                }
+                base
+            };
+            table.push(node_base);
             table[key * 2] = u32::try_from(table.len())?;
             table[key * 2 + 1] = clusters;
             table.extend(offsets[key]..offsets[key] + chain.len() as u32);
@@ -602,11 +796,21 @@ impl Cache {
             }
         }
         stats.resident_bytes = pages.values().map(|p| p.aligned_bytes).sum::<u64>();
-        let storage_fence = self.pending_storage_wait.borrow().clone();
+        let table = self.table(d, table)?;
+        let pinned: Arc<[_]> = references.into();
+        if static_demand && stats.pending_bytes == 0 {
+            *self.resident.borrow_mut() = Some(ResidentSet {
+                revision: s.active_revision,
+                table: table.clone(),
+                pinned: pinned.clone(),
+                bytes: stats.resident_bytes,
+            });
+        }
         Ok(Flight {
-            table: self.table(d, table)?,
-            pinned: references,
-            storage_fence,
+            packed_cut: None,
+            table,
+            pinned,
+            storage_fence: self.pending_storage_wait.borrow().clone(),
             fallback,
             stats,
         })
@@ -624,23 +828,127 @@ impl Flight {
     }
 }
 
+// Two root constants followed by D3D12_DISPATCH_MESH_ARGUMENTS.
+pub(super) const ARG_STRIDE: u32 = 5 * 4;
+type Stream = (&'static str, &'static str, &'static str);
+
+pub(super) fn streams(hiz: bool) -> &'static [Stream] {
+    if hiz {
+        &[
+            ("early_draws", "early_count", "mesh_early"),
+            ("late_draws", "late_count", "mesh_late"),
+        ]
+    } else {
+        &[("commands", "stats", "mesh_main")]
+    }
+}
+
+pub(super) fn dispatch_signature(
+    d: &ID3D12Device,
+    root: &ID3D12RootSignature,
+) -> Result<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: 0,
+                    DestOffsetIn32BitValues: 0,
+                    Num32BitValuesToSet: 2,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+            ..Default::default()
+        },
+    ];
+    let mut signature = None;
+    unsafe {
+        d.CreateCommandSignature(
+            &D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: ARG_STRIDE,
+                NumArgumentDescs: args.len() as u32,
+                pArgumentDescs: args.as_ptr(),
+                NodeMask: 0,
+            },
+            root,
+            &mut signature,
+        )
+        .context("mesh dispatch command signature")?;
+    }
+    signature.context("missing mesh dispatch signature")
+}
+
 impl Targets {
-    pub fn dispatch_mesh(&self, list: &ID3D12GraphicsCommandList) -> Result<()> {
-        let ms: ID3D12GraphicsCommandList6 = list.cast()?;
-        let draw = |commands: &str, count: &str| unsafe {
-            ms.SetGraphicsRootShaderResourceView(20, addr(&self.resources[commands]));
-            ms.SetGraphicsRootShaderResourceView(21, addr(&self.resources[count]));
-            ms.DispatchMesh(
-                self.max_commands.min(65535),
-                self.max_commands.div_ceil(65535),
-                1,
+    pub fn build_mesh_args(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        early: bool,
+    ) -> Result<()> {
+        let mesh = p.mesh_cull.as_ref().context("missing mesh pipelines")?;
+        unsafe {
+            list.SetPipelineState(&mesh.args);
+            for &(draws, count, args) in streams(self.hiz.is_some()) {
+                if early != (self.hierarchy && args == "mesh_early") {
+                    continue;
+                }
+                list.SetComputeRootShaderResourceView(20, addr(&self.resources[draws]));
+                list.SetComputeRootShaderResourceView(21, addr(&self.resources[count]));
+                list.SetComputeRootUnorderedAccessView(10, addr(&self.resources[args]));
+                list.Dispatch(self.max_commands.div_ceil(64), 1, 1);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dispatch_mesh(&self, list: &ID3D12GraphicsCommandList, p: &Pipelines) -> Result<()> {
+        self.dispatch_streams(list, p, None)
+    }
+
+    pub fn mesh_depth(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        early_only: bool,
+    ) -> Result<()> {
+        unsafe {
+            list.SetPipelineState(
+                p.mesh_depth
+                    .as_ref()
+                    .context("missing mesh depth pipeline")?,
             );
-        };
-        if self.hiz.is_some() {
-            draw("early_draws", "early_count");
-            draw("late_draws", "late_count");
-        } else {
-            draw("commands", "stats");
+        }
+        // With Hi-Z the depth prepass is split across hiz_depth and
+        // diag_depth. Color always dispatches both streams.
+        self.dispatch_streams(list, p, self.hiz.is_some().then_some(early_only))
+    }
+
+    fn dispatch_streams(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        early: Option<bool>,
+    ) -> Result<()> {
+        let mesh = p.mesh_cull.as_ref().context("missing mesh pipelines")?;
+        unsafe {
+            if self.hiz.is_some() && early.is_none() {
+                list.SetGraphicsRootUnorderedAccessView(14, addr(&self.resources["hiz_new"]));
+            }
+            for &(_, count, args) in streams(self.hiz.is_some()) {
+                if early.is_some_and(|want| want != (args == "mesh_early")) {
+                    continue;
+                }
+                list.ExecuteIndirect(
+                    &mesh.dispatch,
+                    self.max_commands,
+                    &self.resources[args],
+                    0,
+                    &self.resources[count],
+                    0,
+                );
+            }
         }
         Ok(())
     }

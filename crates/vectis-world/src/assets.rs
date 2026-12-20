@@ -22,15 +22,18 @@ use crate::gltf_import::{
 use crate::kdl_parse::sha256_hex;
 use crate::residency::compute_shared_mesh_hash;
 
-pub const GEOMETRY_ARTIFACT_VERSION: u32 = 2;
+/// Latest VGEO version. Geometry with an implicit white tint still uses v2.
+pub const GEOMETRY_ARTIFACT_VERSION: u32 = 3;
 pub const MATERIAL_ARTIFACT_VERSION: u32 = 2;
 pub const TEXTURE_ARTIFACT_VERSION: u32 = 1;
 pub const ASSET_CATALOG_FORMAT_VERSION: u32 = 2;
 
 const LEGACY_ARTIFACT_VERSION_V1: u32 = 1;
 const LEGACY_GEOMETRY_VERTEX_STRIDE_BYTES: u64 = 32;
+const GEOMETRY_VERSION_V2: u32 = 2;
+const GEOMETRY_STRIDE_V2: usize = 56;
 
-/// Binary magic header for framed `.vgeom` v2 geometry artifacts.
+/// Binary magic header for framed `.vgeom` geometry artifacts.
 pub const GEOMETRY_BINARY_MAGIC: &[u8; 4] = b"VGEO";
 
 /// Canonical asset-local bounds of `builtin:box` (`[-1, 1]^3`).
@@ -282,6 +285,7 @@ fn alpha_mode_tag(mode: AlphaMode) -> u8 {
     match mode {
         AlphaMode::Opaque => 0,
         AlphaMode::Mask => 1,
+        AlphaMode::Blend => 2,
     }
 }
 
@@ -342,6 +346,14 @@ pub struct GeometrySubmesh {
     pub local_bounds: Aabb64,
 }
 
+fn geometry_version(vertices: &[GltfVertex]) -> u32 {
+    if vertices.iter().any(|v| v.color != [255; 4]) {
+        GEOMETRY_ARTIFACT_VERSION
+    } else {
+        GEOMETRY_VERSION_V2
+    }
+}
+
 /// Compute the pure geometry identity hash from geometry buffers and import settings ONLY.
 ///
 /// Explicitly excludes texture filenames, material parameters/hashes, glTF paths, and entity IDs.
@@ -352,8 +364,14 @@ pub fn compute_geometry_hash(
     submeshes: &[GeometrySubmesh],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"VECTIS_GEOMETRY_ASSET_V2");
-    hasher.update(GEOMETRY_ARTIFACT_VERSION.to_le_bytes());
+    let version = geometry_version(vertices);
+    let has_colors = version == GEOMETRY_ARTIFACT_VERSION;
+    hasher.update(if has_colors {
+        b"VECTIS_GEOMETRY_ASSET_V3"
+    } else {
+        b"VECTIS_GEOMETRY_ASSET_V2"
+    });
+    hasher.update(version.to_le_bytes());
     hasher.update(import_settings.importer_version.to_le_bytes());
     hasher.update([
         u8::from(import_settings.generate_flat_normals),
@@ -384,6 +402,9 @@ pub fn compute_geometry_hash(
         }
         for c in v.uv1 {
             scratch.extend_from_slice(&canonical_f32_bits(c));
+        }
+        if has_colors {
+            scratch.extend_from_slice(&v.color);
         }
     }
     if !scratch.is_empty() {
@@ -681,7 +702,7 @@ impl GeometryAsset {
         let decoded_index_bytes = (geom.indices.len() as u64) * (std::mem::size_of::<u32>() as u64);
 
         Self {
-            format_version: GEOMETRY_ARTIFACT_VERSION,
+            format_version: geometry_version(&geom.vertices),
             geometry_hash,
             shared_mesh_hash,
             import_settings: import_settings.clone(),
@@ -751,6 +772,7 @@ impl GeometryAsset {
                     tangent: face_tangents[i / 4],
                     uv0: uv,
                     uv1: uv,
+                    color: [255; 4],
                 }
             })
             .collect();
@@ -770,7 +792,7 @@ impl GeometryAsset {
         let decoded_index_bytes = (indices.len() as u64) * (std::mem::size_of::<u32>() as u64);
 
         Self {
-            format_version: GEOMETRY_ARTIFACT_VERSION,
+            format_version: GEOMETRY_VERSION_V2,
             geometry_hash,
             shared_mesh_hash,
             import_settings: import_settings.clone(),
@@ -1262,21 +1284,29 @@ struct GeometryBinaryHeader {
     submeshes: Vec<GeometrySubmesh>,
 }
 
-/// Serialize a [`GeometryAsset`] into framed binary `.vgeom` v2 format:
-/// `b"VGEO"` + `u32 LE version(2)` + `u32 LE header_json_len` + compact JSON header
-/// + raw LE `GltfVertex` payload (56 B/vert) + raw LE `u32` indices.
+/// Serialize a framed `.vgeom` with a compact JSON header, interleaved vertices
+/// and LE u32 indices. V2 stays byte-identical, including its 56-byte accounting.
+/// V3 appends linear RGBA8 to each vertex.
 pub fn encode_geometry_binary(asset: &GeometryAsset) -> Result<Vec<u8>, ProtocolError> {
+    let version = geometry_version(&asset.vertices);
+    let has_colors = version == GEOMETRY_ARTIFACT_VERSION;
+    let stride = if has_colors {
+        GLTF_VERTEX_STRIDE_BYTES
+    } else {
+        GEOMETRY_STRIDE_V2
+    };
+    let vertex_bytes = asset.vertices.len() * stride;
     let header = GeometryBinaryHeader {
-        format_version: asset.format_version,
+        format_version: version,
         geometry_hash: asset.geometry_hash.clone(),
         shared_mesh_hash: asset.shared_mesh_hash.clone(),
         import_settings: asset.import_settings.clone(),
         vertex_count: asset.vertex_count,
         index_count: asset.index_count,
         local_bounds: asset.local_bounds,
-        decoded_vertex_bytes: asset.decoded_vertex_bytes,
+        decoded_vertex_bytes: vertex_bytes as u64,
         decoded_index_bytes: asset.decoded_index_bytes,
-        decoded_bytes: asset.decoded_bytes,
+        decoded_bytes: vertex_bytes as u64 + asset.decoded_index_bytes,
         submeshes: asset.submeshes.clone(),
     };
     let header_json = serde_json::to_vec(&header).map_err(|e| {
@@ -1292,7 +1322,6 @@ pub fn encode_geometry_binary(asset: &GeometryAsset) -> Result<Vec<u8>, Protocol
         )
     })?;
 
-    let vertex_bytes = asset.vertices.len() * GLTF_VERTEX_STRIDE_BYTES;
     let index_bytes = asset.indices.len() * std::mem::size_of::<u32>();
     let total = 12usize
         .checked_add(header_json.len())
@@ -1307,7 +1336,7 @@ pub fn encode_geometry_binary(asset: &GeometryAsset) -> Result<Vec<u8>, Protocol
 
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(GEOMETRY_BINARY_MAGIC);
-    out.extend_from_slice(&asset.format_version.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(&header_json);
 
@@ -1326,6 +1355,9 @@ pub fn encode_geometry_binary(asset: &GeometryAsset) -> Result<Vec<u8>, Protocol
         }
         for c in v.uv1 {
             out.extend_from_slice(&c.to_le_bytes());
+        }
+        if has_colors {
+            out.extend_from_slice(&v.color);
         }
     }
     for &idx in &asset.indices {
@@ -1366,7 +1398,18 @@ pub fn decode_geometry_bytes(
     let first_non_ws = raw_bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
     if first_non_ws == Some(b'{') {
         match serde_json::from_slice::<GeometryAsset>(raw_bytes) {
-            Ok(asset) => return Ok(asset),
+            Ok(mut asset) => {
+                // Archived v2 JSON was serialized before GltfVertex grew by four bytes.
+                let old_bytes = u64::from(asset.vertex_count) * GEOMETRY_STRIDE_V2 as u64;
+                if asset.format_version == GEOMETRY_VERSION_V2
+                    && asset.decoded_vertex_bytes == old_bytes
+                    && asset.decoded_bytes == old_bytes + u64::from(asset.index_count) * 4
+                {
+                    asset.decoded_vertex_bytes += u64::from(asset.vertex_count) * 4;
+                    asset.decoded_bytes += u64::from(asset.vertex_count) * 4;
+                }
+                return Ok(asset);
+            }
             Err(v2_err) => {
                 if let Ok(v1) = serde_json::from_slice::<LegacyGeometryAssetV1>(raw_bytes) {
                     if v1.format_version == LEGACY_ARTIFACT_VERSION_V1 {
@@ -1381,6 +1424,7 @@ pub fn decode_geometry_bytes(
                                 tangent: [1.0, 0.0, 0.0, 1.0],
                                 uv0: v.uv0,
                                 uv1: v.uv0,
+                                color: [255; 4],
                             })
                             .collect();
                         return Ok(GeometryAsset {
@@ -1415,14 +1459,16 @@ pub fn decode_geometry_bytes(
         ));
     }
     let version = u32::from_le_bytes([raw_bytes[4], raw_bytes[5], raw_bytes[6], raw_bytes[7]]);
-    if version != GEOMETRY_ARTIFACT_VERSION {
-        return Err(ProtocolError::new(
-            ErrorCode::VerificationFailed,
-            format!(
-                "geometry {path_label} binary header has unsupported version {version}, expected {GEOMETRY_ARTIFACT_VERSION}"
-            ),
-        ));
-    }
+    let stride = match version {
+        GEOMETRY_VERSION_V2 => GEOMETRY_STRIDE_V2,
+        GEOMETRY_ARTIFACT_VERSION => GLTF_VERTEX_STRIDE_BYTES,
+        _ => {
+            return Err(ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("geometry {path_label} binary header has unsupported version {version}"),
+            ))
+        }
+    };
     let header_len =
         u32::from_le_bytes([raw_bytes[8], raw_bytes[9], raw_bytes[10], raw_bytes[11]]) as usize;
     let header_end = 12usize.checked_add(header_len).ok_or_else(|| {
@@ -1448,14 +1494,12 @@ pub fn decode_geometry_bytes(
 
     let vcount = header.vertex_count as usize;
     let icount = header.index_count as usize;
-    let vertex_bytes = vcount
-        .checked_mul(GLTF_VERTEX_STRIDE_BYTES)
-        .ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::VerificationFailed,
-                format!("geometry {path_label} vertex byte length overflow"),
-            )
-        })?;
+    let vertex_bytes = vcount.checked_mul(stride).ok_or_else(|| {
+        ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!("geometry {path_label} vertex byte length overflow"),
+        )
+    })?;
     let index_bytes = icount
         .checked_mul(std::mem::size_of::<u32>())
         .ok_or_else(|| {
@@ -1464,6 +1508,16 @@ pub fn decode_geometry_bytes(
                 format!("geometry {path_label} index byte length overflow"),
             )
         })?;
+    if header.format_version != version
+        || header.decoded_vertex_bytes != vertex_bytes as u64
+        || header.decoded_index_bytes != index_bytes as u64
+        || header.decoded_bytes != vertex_bytes as u64 + index_bytes as u64
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!("geometry {path_label} binary header version or byte accounting mismatch"),
+        ));
+    }
     let expected_total = header_end
         .checked_add(vertex_bytes)
         .and_then(|n| n.checked_add(index_bytes))
@@ -1491,7 +1545,7 @@ pub fn decode_geometry_bytes(
     };
 
     let mut vertices = Vec::with_capacity(vcount);
-    for chunk in v_slice.as_chunks::<GLTF_VERTEX_STRIDE_BYTES>().0 {
+    for chunk in v_slice.chunks_exact(stride) {
         vertices.push(GltfVertex {
             position: [read_f32(chunk, 0), read_f32(chunk, 4), read_f32(chunk, 8)],
             normal: [
@@ -1507,6 +1561,11 @@ pub fn decode_geometry_bytes(
             ],
             uv0: [read_f32(chunk, 40), read_f32(chunk, 44)],
             uv1: [read_f32(chunk, 48), read_f32(chunk, 52)],
+            color: if version == GEOMETRY_VERSION_V2 {
+                [255; 4]
+            } else {
+                chunk[GEOMETRY_STRIDE_V2..].try_into().unwrap()
+            },
         });
     }
 
@@ -1515,6 +1574,7 @@ pub fn decode_geometry_bytes(
         indices.push(u32::from_le_bytes(chunk));
     }
 
+    let decoded_vertex_bytes = u64::from(header.vertex_count) * GLTF_VERTEX_STRIDE_BYTES as u64;
     Ok(GeometryAsset {
         format_version: header.format_version,
         geometry_hash: header.geometry_hash,
@@ -1523,9 +1583,9 @@ pub fn decode_geometry_bytes(
         vertex_count: header.vertex_count,
         index_count: header.index_count,
         local_bounds: header.local_bounds,
-        decoded_vertex_bytes: header.decoded_vertex_bytes,
+        decoded_vertex_bytes,
         decoded_index_bytes: header.decoded_index_bytes,
-        decoded_bytes: header.decoded_bytes,
+        decoded_bytes: decoded_vertex_bytes + header.decoded_index_bytes,
         vertices,
         indices,
         submeshes: header.submeshes,
@@ -1557,13 +1617,13 @@ pub fn load_geometry_with_reader(
     let disk_bytes = raw_bytes.len() as u64;
     let mut asset = decode_geometry_bytes(&raw_bytes, &path.display().to_string())?;
 
-    if asset.format_version != GEOMETRY_ARTIFACT_VERSION
+    if asset.format_version != geometry_version(&asset.vertices)
         && asset.format_version != LEGACY_ARTIFACT_VERSION_V1
     {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
             format!(
-                "geometry {} has unsupported format_version {}, expected {GEOMETRY_ARTIFACT_VERSION} (or legacy {LEGACY_ARTIFACT_VERSION_V1})",
+                "geometry {} has unsupported format_version {} for its vertex attributes",
                 path.display(),
                 asset.format_version
             ),
@@ -2130,6 +2190,16 @@ pub fn load_asset_catalog(
     if catalog.format_version == LEGACY_ARTIFACT_VERSION_V1 {
         for entry in catalog.geometries.values_mut() {
             fill_legacy_geometry_counts(build_dir, entry);
+        }
+    } else {
+        // Streaming budgets track expanded CPU bytes, even for archived v2 builds.
+        for entry in catalog.geometries.values_mut() {
+            let count = u64::from(entry.vertex_count);
+            if entry.decoded_bytes
+                == count * GEOMETRY_STRIDE_V2 as u64 + u64::from(entry.index_count) * 4
+            {
+                entry.decoded_bytes += count * 4;
+            }
         }
     }
     Ok(catalog)

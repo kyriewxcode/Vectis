@@ -30,8 +30,13 @@ pub use raytracing::DxrStats;
 mod occlusion;
 use lighting::Lighting;
 use occlusion::Occlusion;
+mod dxil_cache;
 mod memory;
 mod mips;
+mod vt;
+mod vt_cache;
+mod vt_source;
+pub use vt::VtStats;
 mod pipeline;
 mod store;
 use memory::*;
@@ -99,14 +104,56 @@ impl std::str::FromStr for IblMode {
     }
 }
 
+/// Display-only selection for a persistent interactive RGB target. Values
+/// match viewportMode() in city.hlsl. Captures keep their native channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum DisplayMode {
+    Rgb = 0,
+    EntityId = 1,
+    Albedo = 2,
+    Normal = 3,
+    Depth = 4,
+    Bounds = 5,
+    /// Count both faces after the main pass's instance and cluster culling,
+    /// before depth testing. Native captures use their original indexed stream.
+    Overdraw = 6,
+    Meshlets = 7,
+    Lod = 8,
+    /// Area-equivalent base-color texels per world metre, before mip selection.
+    TexelDensity = 9,
+    /// Packed material index plus one in little-endian RGB, black background.
+    MaterialId = 10,
+}
+
+impl DisplayMode {
+    pub fn channel(self) -> Option<Channel> {
+        match self {
+            Self::Rgb => Some(Channel::Rgb),
+            Self::EntityId => Some(Channel::EntityId),
+            Self::Albedo => Some(Channel::Albedo),
+            Self::Normal => Some(Channel::Normal),
+            Self::Depth => Some(Channel::Depth),
+            Self::Bounds => Some(Channel::WireframeBounds),
+            Self::Overdraw => Some(Channel::OverdrawLod),
+            Self::Meshlets | Self::Lod | Self::TexelDensity | Self::MaterialId => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct View {
+    pub display: Option<DisplayMode>,
     pub width: u32,
     pub height: u32,
     pub camera: Camera,
     pub channels: BTreeSet<Channel>,
     pub extra_channels: BTreeSet<ExtraChannel>,
     pub lod_pixels: f32,
+    /// Pixel error for hierarchical meshlets. Zero forces the original leaves.
+    pub cluster_lod_error: f32,
+    /// Finish the current cut before drawing a controlled multi-view comparison.
+    pub wait_for_mesh_detail: bool,
     pub exposure: f32,
     pub shading_mode: ShadingMode,
     pub fxaa: bool,
@@ -128,6 +175,8 @@ pub struct View {
     pub sun_angular_radius_deg: f32,
     pub local_shadows: bool,
     pub ibl_mode: IblMode,
+    pub ibl_intensity: f32,
+    pub rtao_radius: Option<f32>,
     pub capacity: Option<u32>,
     pub reference: bool,
     pub capture: bool,
@@ -137,12 +186,15 @@ pub struct View {
 impl View {
     pub fn new(width: u32, height: u32, camera: impl Into<Camera>) -> Self {
         Self {
+            display: None,
             width,
             height,
             camera: camera.into(),
             channels: [Channel::Rgb].into(),
             extra_channels: BTreeSet::new(),
             lod_pixels: 55.,
+            cluster_lod_error: 0.,
+            wait_for_mesh_detail: false,
             exposure: 1.,
             shading_mode: ShadingMode::Pbr,
             fxaa: false,
@@ -163,6 +215,8 @@ impl View {
             sun_angular_radius_deg: vectis_protocol::DEFAULT_SUN_ANGULAR_RADIUS_DEG as f32,
             local_shadows: false,
             ibl_mode: IblMode::SplitSum,
+            ibl_intensity: 1.0,
+            rtao_radius: None,
             capacity: None,
             reference: false,
             capture: true,
@@ -174,11 +228,23 @@ impl View {
         self.channels = ALL.into();
         self
     }
+    /// Only the display constant changes on a hotkey. Keep render targets,
+    /// in-flight command lists, Hi-Z history and resident mesh pages intact.
+    pub fn set_display(&mut self, mode: DisplayMode) {
+        self.channels = [Channel::Rgb].into();
+        self.extra_channels.clear();
+        self.capture = false;
+        self.display = Some(mode);
+    }
     pub fn needs_hdr(&self) -> bool {
         self.channels.contains(&Channel::Rgb) || self.extra_channels.contains(&ExtraChannel::Hdr)
     }
+    fn draws_blend(&self) -> bool {
+        self.needs_hdr() && self.display.is_none_or(|mode| mode == DisplayMode::Rgb)
+    }
     pub fn needs_lighting(&self) -> bool {
         self.needs_hdr()
+            || (self.rtao_radius.is_some() && self.extra_channels.contains(&ExtraChannel::Ao))
             || self.extra_channels.iter().any(|c| {
                 matches!(
                     c,
@@ -211,6 +277,8 @@ impl View {
         self.virtual_geometry = options.virtual_geometry;
         self.mesh_budget = options.mesh_budget;
         self.dxr = options.dxr;
+        self.ibl_intensity = options.ibl_intensity.unwrap_or(1.0);
+        self.rtao_radius = options.rtao_radius;
         if let Some(exp) = options.exposure {
             self.exposure = exp;
         }
@@ -249,6 +317,32 @@ impl View {
         }
     }
     fn validate(&self) -> Result<vectis_math::Frustum> {
+        ensure!(
+            self.cluster_lod_error.is_finite() && self.cluster_lod_error >= 0.,
+            "cluster LOD error must be finite and nonnegative"
+        );
+        if self.display.is_some() {
+            ensure!(
+                !self.capture
+                    && self.channels.len() == 1
+                    && self.channels.contains(&Channel::Rgb)
+                    && self.extra_channels.is_empty(),
+                "interactive display requires a single non-capture RGB target"
+            );
+            ensure!(
+                self.display != Some(DisplayMode::Meshlets) || self.mesh_shaders,
+                "meshlet display requires active Mesh Shaders"
+            );
+        }
+        anyhow::ensure!(
+            (0.0..=64.0).contains(&self.ibl_intensity),
+            "invalid IBL intensity"
+        );
+        anyhow::ensure!(
+            self.rtao_radius
+                .is_none_or(|r| self.dxr && (0.05..=100.0).contains(&r)),
+            "RTAO requires DXR and a radius in [0.05, 100] metres"
+        );
         self.weather.validate()?;
         ensure!(
             !self.virtual_geometry || self.mesh_budget > 0,
@@ -296,7 +390,7 @@ pub struct RenderPath {
 }
 
 impl RenderPath {
-    fn select(v: &View, supports_mesh: bool, supports_dxr: bool) -> Self {
+    fn select(v: &View, supports_mesh: bool, supports_dxr: bool, packed_scene: bool) -> Self {
         let mut path = Self::default();
         let lit = v.needs_lighting() && v.shading_mode == ShadingMode::Pbr;
         let opaque = v.needs_opaque();
@@ -314,7 +408,12 @@ impl RenderPath {
             }
         }
         if v.dxr {
-            if !supports_dxr {
+            // The packed scene has a different vertex stride and no per-mesh
+            // vertex ranges for BLAS construction.
+            if packed_scene {
+                path.fallback
+                    .push("packed scenes use raster lighting, DXR and RTAO disabled");
+            } else if !supports_dxr {
                 path.fallback
                     .push("DXR 1.1 unavailable, using raster lighting");
             } else if !lit {
@@ -330,6 +429,15 @@ impl RenderPath {
         }
         path.clouds = v.weather.enabled && v.weather.coverage > 0. && v.environment && lit;
         path
+    }
+
+    fn apply_to(&self, v: &mut View) {
+        v.mesh_shaders = self.mesh_shaders;
+        v.virtual_geometry = self.virtual_geometry;
+        if v.dxr && !self.dxr {
+            v.rtao_radius = None;
+        }
+        v.dxr = self.dxr;
     }
 }
 
@@ -384,40 +492,122 @@ impl Renderer {
         budget: u64,
         path: std::path::PathBuf,
     ) -> Result<Self> {
+        Self::load_with_shader(|| Ok(library), adapter, debug, gbv, budget, path)
+    }
+    /// The CPU scene index and DX12 device have independent inputs. Neither
+    /// side publishes resources until both initializations have succeeded.
+    pub fn loading(
+        load: impl FnOnce() -> Result<Library> + Send,
+        adapter: &AdapterSelection,
+        debug: bool,
+        gbv: bool,
+        budget: u64,
+    ) -> Result<Self> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/city.hlsl");
+        Self::load_with_shader(load, adapter, debug, gbv, budget, path)
+    }
+    fn open_device(
+        adapter: &AdapterSelection,
+        debug: bool,
+        gbv: bool,
+        path: PathBuf,
+    ) -> Result<(Dx12Context, DxcToolInfo, Pipelines)> {
         vectis_protocol::validate_debug_flags(debug, gbv)?;
-        let (a, mut info) = crate::select_adapter(adapter, debug)?;
-        let dxc = crate::discover_dxc()?;
-        let caps = crate::probe_adapter_capabilities(&a, &info, Some(&dxc), debug);
-        if !caps.device_created
-            || !caps.supports_binding_tier_3
-            || !caps.supports_sm_6_6
-            || !caps.supports_bindless_root_signature
-            || !caps.supports_bindless_compute_probe
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::UnsupportedDevice,
-                format!(
-                    "{} requires SM 6.6, Tier 3 and bindless resources: {caps:?}",
-                    info.name
-                ),
-            )
-            .into());
-        }
-        info.capabilities = Some(caps);
-        let ctx = Dx12Context::new(&a, info, debug, gbv)?;
+        let validate = |name: &str, caps: &vectis_protocol::DeviceCapabilities| {
+            if caps.device_created
+                && caps.supports_binding_tier_3
+                && caps.supports_sm_6_6
+                && caps.supports_bindless_root_signature
+                && caps.supports_bindless_compute_probe
+            {
+                Ok(())
+            } else {
+                Err(ProtocolError::new(
+                    ErrorCode::UnsupportedDevice,
+                    format!("{name} requires SM 6.6, Tier 3 and bindless resources: {caps:?}"),
+                ))
+            }
+        };
+        let (ctx, dxc) = if dxil_cache::startup_enabled() {
+            std::thread::scope(|scope| -> Result<_> {
+                let probe = scope.spawn(dxil_cache::discover_probe);
+                let (a, info) = crate::select_adapter(adapter, debug)?;
+                let mut ctx = Dx12Context::new(&a, info, debug, gbv)?;
+                let mut caps = crate::adapter::query_device_capabilities(&ctx.device);
+                let (dxc, code) = probe
+                    .join()
+                    .map_err(|_| anyhow!("DXC discovery panicked"))??;
+                if caps.supports_bindless_root_signature {
+                    match crate::offscreen::run_bindless_compute_probe_dxil(&mut ctx, &code) {
+                        Ok(_) => caps.supports_bindless_compute_probe = true,
+                        Err(e) => {
+                            caps.probe_error = Some(format!("bindless compute probe failed: {e}"))
+                        }
+                    }
+                }
+                validate(&ctx.adapter_info.name, &caps)?;
+                ctx.adapter_info.capabilities = Some(caps);
+                // The completed probe must not advance the first frame's fence
+                // or alter the deterministic noise seed used by capture().
+                ctx.fence = unsafe { ctx.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                set_d3d_name(&ctx.fence, "Vectis::MainFence");
+                ctx.fence_value = 0;
+                Ok((ctx, dxc))
+            })?
+        } else {
+            let (a, mut info) = crate::select_adapter(adapter, debug)?;
+            let dxc = crate::discover_dxc()?;
+            let caps = crate::probe_adapter_capabilities(&a, &info, Some(&dxc), debug);
+            validate(&info.name, &caps)?;
+            info.capabilities = Some(caps);
+            (Dx12Context::new(&a, info, debug, gbv)?, dxc)
+        };
         ensure!(
             !debug || ctx.debug_active(),
             "DX12 Debug Layer is unavailable"
         );
 
-        let pipelines = Pipelines::new(&ctx.device, &dxc, path)?;
+        let pipelines = {
+            let _batch = dxil_cache::batch();
+            Pipelines::new(&ctx.device, &dxc, path)?
+        };
+        Ok((ctx, dxc, pipelines))
+    }
+    fn load_with_shader(
+        load: impl FnOnce() -> Result<Library> + Send,
+        adapter: &AdapterSelection,
+        debug: bool,
+        gbv: bool,
+        budget: u64,
+        path: PathBuf,
+    ) -> Result<Self> {
+        let (inputs, (ctx, dxc, pipelines)) = if dxil_cache::startup_enabled() {
+            std::thread::scope(|scope| -> Result<_> {
+                let scene = scope.spawn(|| store::Inputs::open(load()?));
+                let device = Self::open_device(adapter, debug, gbv, path)?;
+                Ok((
+                    scene
+                        .join()
+                        .map_err(|_| anyhow!("scene loader panicked"))??,
+                    device,
+                ))
+            })?
+        } else {
+            let library = load()?;
+            let device = Self::open_device(adapter, debug, gbv, path)?;
+            (store::Inputs::open(library)?, device)
+        };
         let frequency = unsafe { ctx.queue.GetTimestampFrequency() }?;
         ensure!(frequency > 0, "invalid queue timestamp frequency");
         let mut free = Vec::new();
         for slot_index in 0..3u32 {
-            free.push(Slot::new(&ctx.device, library.chunks.len(), slot_index)?);
+            free.push(Slot::new(
+                &ctx.device,
+                inputs.library.chunks.len(),
+                slot_index,
+            )?);
         }
-        let storage = Storage::new(&ctx.device, dxc.clone(), library, budget)?;
+        let storage = Storage::new(&ctx.device, dxc.clone(), inputs, budget)?;
         Ok(Self {
             ctx,
             dxc,
@@ -461,6 +651,37 @@ impl Renderer {
     }
     pub fn completed(&self) -> u64 {
         unsafe { self.ctx.fence.GetCompletedValue() }
+    }
+    pub fn vt_stats(&self) -> Option<VtStats> {
+        self.storage.vt_stats(&self.ctx.device)
+    }
+    pub fn prefetch_mesh_boot(&mut self, budget: u64) {
+        if self.storage.render_pack.is_some() {
+            self.storage.mesh_boot =
+                mesh::boot::Prefetch::start(&self.ctx.device, &self.storage.library, budget);
+        }
+    }
+    pub fn streaming_asset_source(&self) -> vectis_streaming::io::AssetSource {
+        use vectis_streaming::io::AssetSource;
+        if self.storage.render_pack.is_some() {
+            AssetSource::RenderPack
+        } else if self.storage.vt.is_some() {
+            AssetSource::ExternalTextures
+        } else {
+            AssetSource::Baked
+        }
+    }
+    /// Cache slots, resident pages, requested pages and misses for the last completed feedback.
+    pub fn vt_progress(&self) -> Option<[usize; 4]> {
+        self.storage.vt.as_ref().map(|vt| {
+            let (slots, s) = vt.progress();
+            [slots, s.resident, s.requested, s.missing]
+        })
+    }
+    pub fn set_vt_blocking(&mut self, blocking: bool) {
+        if let Some(vt) = &mut self.storage.vt {
+            vt.blocking = blocking;
+        }
     }
     pub fn memory(&self) -> MemoryStats {
         self.storage.stats
@@ -651,6 +872,9 @@ impl Renderer {
             self.queue_wait += before.elapsed();
         }
         let mut slot = self.pending.pop_front().unwrap();
+        if let Some(vt) = &mut self.storage.vt {
+            vt.collect(slot.slot_index as usize)?;
+        }
         let result = slot.resolve(self.frequency);
         self.free.push(slot);
         self.collect();
@@ -685,8 +909,21 @@ impl Renderer {
             v,
             caps.is_some_and(|c| c.supports_mesh_shaders),
             caps.is_some_and(|c| c.supports_dxr_1_1),
+            self.storage.is_packed_scene(),
         );
-        if path.mesh_shaders && self.storage.library.mesh_pages.is_empty() {
+        if path.mesh_shaders && self.storage.packed_pages.is_some() {
+            // This packed table contains virtual offsets. Its page mapping is
+            // mandatory, even for a caller requesting just mesh shaders.
+            path.virtual_geometry = true;
+        } else if path.virtual_geometry && self.storage.packed_lod.is_some() {
+            path.virtual_geometry = false;
+            path.fallback
+                .push("packed scenes use resident meshlet LOD without page streaming");
+        }
+        if path.mesh_shaders
+            && self.storage.packed_lod.is_none()
+            && self.storage.library.mesh_pages.is_empty()
+        {
             path.mesh_shaders = false;
             path.virtual_geometry = false;
             path.fallback
@@ -699,10 +936,7 @@ impl Renderer {
         if v.lod_colors && v.channels.contains(&Channel::OverdrawLod) {
             v.channels.insert(Channel::EntityId);
         }
-        let path = self.render_path(&v);
-        v.mesh_shaders = path.mesh_shaders;
-        v.virtual_geometry = path.virtual_geometry;
-        v.dxr = path.dxr;
+        self.render_path(&v).apply_to(&mut v);
         v
     }
     pub fn prepare(&mut self, v: &View) -> Result<()> {
@@ -710,6 +944,11 @@ impl Renderer {
     }
     fn prepare_effective(&mut self, v: &View) -> Result<()> {
         v.validate()?;
+        // Streaming can introduce BLEND without changing any render target.
+        if v.draws_blend() && !self.storage.blend_instances.is_empty() {
+            self.pipelines
+                .prepare_blend(&self.ctx.device, &self.dxc, v)?;
+        }
         let required_commands = self.storage.records.len() as u32;
         if !self
             .targets
@@ -719,7 +958,12 @@ impl Renderer {
             self.flush()?;
             self.evict_all_mesh_pages()?;
             self.targets = None;
+            let _batch = dxil_cache::batch();
             let mask = self.pipelines.prepare(&self.ctx.device, &self.dxc, v)?;
+            if v.mesh_shaders && self.storage.has_mesh_hierarchy() {
+                self.pipelines
+                    .prepare_mesh_depth(&self.ctx.device, &self.dxc)?;
+            }
             self.pipelines
                 .prepare_lighting(&self.ctx.device, &self.dxc, Lighting::from_view(v))?;
             self.pipelines.prepare_v05(&self.ctx.device, &self.dxc, v)?;
@@ -792,6 +1036,13 @@ impl Renderer {
         let mut slot = self.free.pop().context("no available frame slot")?;
         slot.frame = frame;
         let recorded = (|| -> Result<ID3D12CommandList> {
+            if let Some(vt) = &mut self.storage.vt {
+                vt.prepare(
+                    &self.ctx.device,
+                    &self.storage.texture_heap,
+                    slot.slot_index as usize,
+                )?;
+            }
             slot.record(
                 &self.ctx.device,
                 &self.pipelines,
@@ -814,6 +1065,9 @@ impl Renderer {
         let base = match recorded {
             Ok(list) => list,
             Err(error) => {
+                if let Some(vt) = &mut self.storage.vt {
+                    vt.invalidate();
+                }
                 // A missing page or a small budget can fail in the middle of
                 // recording. No queue owns this slot, but the command list can
                 // be open or poisoned. Replace it so retries keep a full ring.
@@ -824,6 +1078,13 @@ impl Renderer {
                     self.storage.library.chunks.len(),
                     slot_index,
                 )?);
+                // A camera cut can replace most pages while earlier frames
+                // still hold their descriptors. No draw or display callback
+                // has run at the point the sparse planner reports this.
+                if error.is::<mesh::AwaitRetirement>() && !self.pending.is_empty() {
+                    self.flush()?;
+                    return self.submit_inner(frame, v, display);
+                }
                 return Err(error);
             }
         };
@@ -858,6 +1119,34 @@ impl Renderer {
     }
     pub fn capture(&mut self, v: &View) -> Result<FrameResult> {
         ensure!(v.capture, "capture disabled for this view");
+        let Some(runtime) = &mut self.storage.vt else {
+            return self.capture_once(v);
+        };
+        let previous = std::mem::replace(&mut runtime.blocking, true);
+        let result = (|| {
+            // Read feedback for this camera before exporting any pixels. Keep
+            // retries bounded when a more detailed alpha mask changes visibility.
+            let mut frame = self.capture_once(v)?;
+            let limit = self.vt_progress().unwrap()[0].div_ceil(vt::SETTLE_BATCH) + 5;
+            let mut stable = 0;
+            for _ in 0..limit {
+                frame = self.capture_once(v)?;
+                let [capacity, _, requested, missing] = self.vt_progress().unwrap();
+                stable = if missing <= requested.saturating_sub(capacity) {
+                    stable + 1
+                } else {
+                    0
+                };
+                if stable >= 2 {
+                    break;
+                }
+            }
+            Ok(frame)
+        })();
+        self.set_vt_blocking(previous);
+        result
+    }
+    fn capture_once(&mut self, v: &View) -> Result<FrameResult> {
         self.submit(self.submitted() + 1, v)?;
         self.flush()?;
         self.ready.pop_back().context("capture missing")
@@ -874,6 +1163,22 @@ impl Drop for Renderer {
 }
 
 #[test]
+fn packed_scene_uses_raster_without_ray_occlusion() {
+    let mut v = View::new(
+        512,
+        512,
+        vectis_math::OrthoCamera::top_down(0., 10., 0., 32., 32., 1., 100.),
+    );
+    v.dxr = true;
+    v.rtao_radius = Some(2.0);
+    let path = RenderPath::select(&v, true, true, true);
+    assert!(!path.dxr && path.fallback.iter().any(|s| s.contains("packed")));
+    path.apply_to(&mut v);
+    assert!(!v.dxr && v.rtao_radius.is_none());
+    assert!(v.validate().is_ok());
+}
+
+#[test]
 fn m6_independent_hardware_fallback() {
     let mut v = View::new(
         512,
@@ -884,7 +1189,7 @@ fn m6_independent_hardware_fallback() {
     v.dxr = true;
     v.weather.enabled = true;
     for (mesh, rays) in [(true, true), (false, true), (true, false), (false, false)] {
-        let path = RenderPath::select(&v, mesh, rays);
+        let path = RenderPath::select(&v, mesh, rays, false);
         assert_eq!(
             (
                 path.mesh_shaders,
@@ -897,10 +1202,10 @@ fn m6_independent_hardware_fallback() {
         assert_eq!(path.fallback.len(), usize::from(!mesh) + usize::from(!rays));
     }
     v.reference = true;
-    let p = RenderPath::select(&v, true, true);
+    let p = RenderPath::select(&v, true, true, false);
     assert!(p.dxr && !p.mesh_shaders && !p.virtual_geometry);
     v.channels = [Channel::EntityId].into();
-    let ids = RenderPath::select(&v, true, true);
+    let ids = RenderPath::select(&v, true, true, false);
     assert!(!ids.dxr && !ids.clouds);
 }
 
