@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vectis · 材质检查</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px;max-width:1540px;background:#f4f6fa;color:#18293a;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+h1{font-size:24px;margin:0}header,nav,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}header span,#count{margin-right:auto}
+nav{margin-top:18px}button,select,input{font:inherit;color:inherit;background:white;border:1px solid #ced8e3;border-radius:6px;padding:6px 10px}button,select{cursor:pointer}
+button:hover,summary:hover{color:#1267ad}button:disabled{color:#999;cursor:default}a{color:#14629a}
+main,details{background:white;border-radius:8px;border:1px solid #dfe5ed;overflow:auto}main{max-height:62vh}
+table{width:100%;border-collapse:separate;border-spacing:0;text-align:right;white-space:nowrap}td,th{padding:8px 10px;border-bottom:1px solid #e6ecf2}
+th{font-size:13px;background:#22394d;color:#fff;position:sticky;top:0}tr:hover{background:#f2f8ff}td:nth-child(1),th:nth-child(1){text-align:left}
+td:nth-child(2){font-weight:600}td button{padding:2px 8px}td button[aria-pressed=true]{background:#215e88;color:white}
+.muted,small{color:#576b7e}details{padding:10px 14px;margin-top:15px}summary{cursor:pointer}
+footer{margin:12px 0}label{display:flex;gap:8px;align-items:center}#command{flex:1;font:14px Consolas,monospace}
+.red{color:#b53123}.amber{color:#985200}.pink{color:#a12486}.blue{color:#1659aa}.green{color:#087949}
+</style>
+<header><h1>Vectis · 材质检查</h1><span id="subtitle"></span><a href="materials.csv">CSV 全表</a><a href="audit.json">JSON 数据</a></header>
+<div id="stats"></div>
+<nav><select id="filter" aria-label="检查结果"></select><input type="search" id="query" placeholder="材质、贴图或节点编号" aria-label="搜索编号">
+<select id="sort" aria-label="排序"><option value="">优先复拍在前</option><option value="red_m2">红色面积 ↓</option><option value="stretch_m2">拉伸面积 ↓</option><option value="collapsed_m2">退化面积 ↓</option><option value="area_m2">总面积 ↓</option><option value="material">材质编号 ↑</option></select>
+<span id="count"></span><button id="prev">上一页</button><button id="next">下一页</button></nav>
+<main><table><thead><tr><th>结果</th><th>材质</th><th>底色贴图</th><th>尺寸</th><th>UV</th><th>总面积 m²</th><th>红色 m²</th><th>橙色 m²</th><th>退化 m²</th><th>拉伸 m²</th><th>候选 m²</th><th>当前 → 另套<br>样本纹素/m</th><th>样本节点</th><th>复拍</th></tr></thead><tbody id="rows"></tbody></table></main>
+<footer><label for="command">仓库根目录运行</label><input id="command" readonly><button id="copy">复制命令</button></footer>
+<div id="sample" class="muted"></div>
+<details open><summary>指标与复核方法</summary>
+<p>F10 查看底色贴图密度。<b class="pink">粉色为 UV 面积为零</b>，<b class="red">红色低于 32</b>，<b class="amber">橙色 32 至 64</b>，<b class="green">绿色 64 至 256</b>，<b class="blue">蓝色从 256 起</b>。灰色表示没有底色贴图。阈值仅用于筛查。</p>
+<p>候选面积统计红橙表面中另一套 UV 达到每米 128 纹素且至少为当前 4 倍的部分。候选面积 ≥1 m² 且占该材质至少 10% 时优先复拍。其余按低密度、UV 退化、长短轴比超过 8 的拉伸依次标记，均以累计 1 m² 为界。更小的异常归入局部信号。拉伸与密度可能重叠。</p>
+<p>按实例缩放累计原始三角形面积，包括遮挡和水下表面。样本取对应信号的一块三角形，镜头可能被遮挡。用 F1 看实际画面，F3 看底色，F4 看法线，并确认 VT 缺页是否归零。纹理文件检查覆盖索引、尺寸、BC7 mip 长度及 DDS 头，不检查每张图的画面语义。切换 UV 前核对接缝、图集、遮罩和法线方向。</p>
+</details>
+<script type="application/json" id="data">__AUDIT__</script>
+<script>
+const $=id=>document.getElementById(id), data=JSON.parse($('data').textContent), all=data.materials, limit=100;
+let page=0,items=[],picked=null;
+const fmt=n=>n.toLocaleString('zh-CN',{maximumFractionDigits:2});
+$('subtitle').textContent=fmt(all.length)+' 个材质 · '+fmt(data.counts.textures)+' 张贴图 · '+data.profile.length+' 个 UV 覆盖';
+$('stats').textContent='文件异常 '+Object.keys(data.issues).length+' 张　｜　'+Object.entries(data.summary).map(([s,n])=>s+' '+fmt(n)).join('　');
+$('filter').add(new Option('全部结果',''));
+for(const s of Object.keys(data.summary))$('filter').add(new Option(s,s));
+function pick(r){
+  picked=r.material;
+  $('command').value=r.camera?'.\\examples\\vice_city\\view_core.cmd --inspect '+picked+' --debug-view 10':'';
+  $('sample').textContent='材质 '+picked+'　·　样本 XYZ '+(r.xyz||'无')+'　·　法线贴图 '+(r.normal??'无')+(r.bad?'　·　异常贴图 '+r.bad:'');
+  $('copy').textContent='复制命令';
+  for(const b of document.querySelectorAll('td button'))b.setAttribute('aria-pressed',String(+b.dataset.key===picked));
+}
+function render(){
+  const first=page*limit,rows=$('rows');rows.replaceChildren();
+  $('count').textContent=fmt(items.length)+' 项　'+(items.length?page+1:0)+' / '+Math.ceil(items.length/limit);
+  $('prev').disabled=page===0;$('next').disabled=first+limit>=items.length;
+  for(const r of items.slice(first,first+limit)){
+    const tr=rows.insertRow();
+    const add=(v,cls='')=>{const c=tr.insertCell();c.textContent=v??'—';c.className=cls;return c};
+    add(r.status,r.status==='优先复拍'?'red':'');add(r.material);add(r.base);add(r.size);add(r.uv);
+    for(const [key,color] of [['area',''],['red','red'],['amber','amber'],['collapsed','pink'],['stretch',''],['alternate','blue']]){
+      const n=r[key+'_m2'];add(n&&n<.01?'<0.01':fmt(n),n?color:'muted');
+    }
+    add(r.density==null?'—':r.density+' → '+r.alternate);add(r.node);
+    const b=document.createElement('button');b.textContent='定位';b.dataset.key=r.material;b.onclick=()=>pick(r);b.disabled=!r.camera;add('').append(b);
+  }
+  $('command').value='';$('sample').textContent='';if(items.length)pick(items[first]);$('copy').disabled=!$('command').value;
+  document.querySelector('main').scrollTop=0;
+}
+function update(){
+  const query=$('query').value.trim(),status=$('filter').value,sort=$('sort').value;
+  items=all.filter(r=>(!status||r.status===status)&&(!query||[r.material,r.base,r.node,r.normal].some(id=>id!=null&&String(id)===query)));
+  if(sort)items.sort((a,b)=>sort==='material'?a.material-b.material:b[sort]-a[sort]);
+  page=0;render();
+}
+$('prev').onclick=()=>{page--;render()};$('next').onclick=()=>{page++;render()};
+$('filter').onchange=$('sort').onchange=$('query').oninput=update;
+$('copy').onclick=async()=>{const c=$('command');c.select();try{await navigator.clipboard.writeText(c.value);$('copy').textContent='已复制'}catch{$('copy').textContent='请按 Ctrl+C'}};
+update();
+</script></html>
