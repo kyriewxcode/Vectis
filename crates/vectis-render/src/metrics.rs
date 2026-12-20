@@ -53,8 +53,19 @@ pub struct OcclusionStats {
     pub triangles: u32,
     pub near: u32,
 }
+/// Disjoint benchmark main-thread intervals in ms, excluding explicit waits.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+pub struct CpuStages {
+    pub bookkeeping: f64,
+    pub view: f64,
+    pub streaming: f64,
+    pub submit: f64,
+    pub collect_results: f64,
+}
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Frame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_stages_ms: Option<CpuStages>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

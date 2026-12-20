@@ -147,7 +147,7 @@ impl App<'_> {
                 .into_iter()
                 .map(|(k, v)| (k.to_owned(), v))
                 .collect();
-            self.hud.model.push(row);
+            self.hud.push(row);
         }
     }
     fn draw(&mut self, el: &ActiveEventLoop) -> Result<()> {
@@ -276,6 +276,10 @@ impl App<'_> {
         if key == Escape {
             el.exit();
             return;
+        }
+        if key == KeyG {
+            self.hud.details = !self.hud.details;
+            self.controls.hud = true;
         }
         if let Some(ch) = match key {
             Digit1 => Some('1'),

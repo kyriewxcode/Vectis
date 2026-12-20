@@ -53,6 +53,18 @@ at your option.
 - [V0.2 verification and reproduction](docs/V0.2验收.md) covers the detailed street, full-scene comparisons, camera playback, streaming, frame measurements and agent edits.
 - [120 FPS regression check](docs/V0.2性能复验.md) uses the full frame P99 for all eight warmed routes. Run `python -B tools/verify_v02.py --part target --frames 1001 --out out/check-120` on an idle GPU. The command fails if any route exceeds 8.33 ms.
 
+## Profiling a city benchmark
+
+Every `city bench` run writes `profile.json` beside `frames.jsonl`. Use a release build for performance comparisons. For example, after generating a 10,000-instance city and selecting an adapter with `--list-adapters`, run
+
+```powershell
+& $v --no-debug-layer --adapter-luid $luid city bench --world out/skyline/world.vworld --out out/profile --scenario low --cache warm --frames 241
+```
+
+Start with `slowest_frames` for the ten largest frame intervals. Each group in the profile ranks stages by descending P99 in milliseconds and gives the sample count and peak frame ID. Match `peak_frame` to `frame` in the measured JSONL. Optional GPU passes count only frames where they ran. Warmup and drain are excluded from these distributions.
+
+CPU stages measure main-thread wall time. Streaming and submission exclude the explicit streaming and GPU queue waits listed in `waits_ms`. Bookkeeping includes processing the preceding sample. GPU execution overlaps CPU work, so inspect the two timelines separately. A queue stall can reflect earlier submissions.
+
 ## Roadmap
 
 The [V0.3 roadmap](docs/roadmap/vectis_architecture_plan.md#7-v02-演进路线) covers physics, vehicles and hardware-accelerated streaming.
