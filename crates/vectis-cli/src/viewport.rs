@@ -39,6 +39,27 @@ pub struct Viewport {
     width: u32,
     #[arg(long, default_value_t = 720)]
     height: u32,
+    /// Optional initial camera eye `x,y,z` in world meters.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    eye: Option<Vec<f64>>,
+    /// Optional initial camera target `x,y,z` in world meters.
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    target: Option<Vec<f64>>,
+    /// Optional vertical field of view in degrees (default 57).
+    #[arg(long)]
+    fov: Option<f32>,
+    /// Override the world sun azimuth and elevation (degrees).
+    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    sun: Option<Vec<f64>>,
+    /// GPU VRAM budget in bytes (default 192 MiB; use 4294967296 for 4 GiB Bistro).
+    #[arg(long)]
+    gpu_budget: Option<u64>,
+    /// CPU streaming chunk budget in bytes (default 32 MiB; use 4294967296 for Bistro).
+    #[arg(long)]
+    cpu_budget: Option<u64>,
+    /// Scale factor on WASD/QE movement speed (default 1.0 = 30 m/s; use 0.2 for street walk).
+    #[arg(long, default_value_t = 1.0)]
+    move_scale: f64,
     /// Write fixed-step camera inputs to a new JSON file on exit.
     #[arg(long, conflicts_with = "play")]
     record: Option<PathBuf>,
@@ -121,10 +142,11 @@ impl App<'_> {
     fn motion(&self) -> Input {
         use KeyCode::*;
         let key = |code| f64::from(u8::from(self.keys.contains(&code)));
+        let s = self.options.move_scale.clamp(0.02, 10.0);
         Input {
-            forward: key(KeyW) - key(KeyS),
-            right: key(KeyD) - key(KeyA),
-            rise: key(KeyE) - key(KeyQ),
+            forward: (key(KeyW) - key(KeyS)) * s,
+            right: (key(KeyD) - key(KeyA)) * s,
+            rise: (key(KeyE) - key(KeyQ)) * s,
             fast: self.keys.contains(&ShiftLeft),
             ..Default::default()
         }
@@ -189,8 +211,22 @@ impl App<'_> {
         let dir = pose.direction();
         let predicted = p + DVec3::new(dir.x * 48., 0., dir.z * 48.);
         let step = self.flight.step(self.controls.tick, p, predicted)?;
-        let mut view = View::new(w, h, pose.camera(w as f32 / h as f32));
+        let mut camera = pose.camera(w as f32 / h as f32);
+        if let Some(fov) = self.options.fov {
+            camera = vectis_math::Camera::look_at(
+                pose.position,
+                pose.position + pose.direction(),
+                fov,
+                w as f32 / h as f32,
+            );
+        }
+        let mut view = View::new(w, h, camera);
         self.options.appearance.apply(&mut view);
+        if let Some(s) = &self.options.sun {
+            if s.len() == 2 {
+                view.sun = Some([s[0], s[1]]);
+            }
+        }
         view.weather = view.weather.at_tick(self.controls.tick);
         view.lod_pixels = 32.;
         view.channels = [ch].into();
@@ -378,6 +414,44 @@ pub fn execute(cli: &Cli, o: &Viewport) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("out/city-view-cache"));
     let world = gpu::bake(&o.world, &dir)?;
     let mut controls = Controls::new(world.world_revision.clone(), [o.width, o.height]);
+    if let Some(fov) = o.fov {
+        ensure!(
+            fov.is_finite() && fov > 0.0 && fov < 180.0,
+            "expected finite --fov in (0, 180) degrees"
+        );
+    }
+    ensure!(
+        o.move_scale.is_finite() && o.move_scale > 0.0,
+        "expected finite positive --move-scale"
+    );
+    if let Some(e) = &o.eye {
+        ensure!(
+            e.len() == 3 && e.iter().all(|v| v.is_finite()),
+            "expected finite --eye x,y,z"
+        );
+        controls.pose.position = DVec3::new(e[0], e[1], e[2]);
+    }
+    if let Some(t) = &o.target {
+        ensure!(
+            t.len() == 3 && t.iter().all(|v| v.is_finite()),
+            "expected finite --target x,y,z"
+        );
+        let dir_vec = (DVec3::new(t[0], t[1], t[2]) - controls.pose.position)
+            .try_normalize()
+            .context("--eye and --target must not coincide")?;
+        controls.pose.yaw = dir_vec.x.atan2(dir_vec.z);
+        controls.pose.pitch = dir_vec.y.clamp(-1.0, 1.0).asin().clamp(-1.553, 1.553);
+    }
+    if o.eye.is_some() || o.target.is_some() {
+        controls.prev_pose = controls.pose;
+        controls.track.start = controls.pose;
+    }
+    if let Some(s) = &o.sun {
+        ensure!(
+            s.len() == 2 && s[0].is_finite() && (-90.0..=90.0).contains(&s[1]),
+            "expected --sun azimuth,elevation"
+        );
+    }
     controls.hud = !o.no_hud;
     if let Some(path) = &o.play {
         let track: Track = serde_json::from_slice(&fs::read(path)?)?;
@@ -388,15 +462,26 @@ pub fn execute(cli: &Cli, o: &Viewport) -> Result<()> {
     if o.record.is_some() {
         controls.record();
     }
-    let renderer = gpu::renderer(cli, &world, &dir, 192 << 20)?;
-    let mut initial = View::new(
-        o.width,
-        o.height,
-        controls.pose.camera(o.width as f32 / o.height as f32),
-    );
+    let gpu_budget = o.gpu_budget.unwrap_or(192 << 20);
+    let cpu_budget = o.cpu_budget.unwrap_or(32 << 20);
+    let renderer = gpu::renderer(cli, &world, &dir, gpu_budget)?;
+    let aspect = o.width as f32 / o.height as f32;
+    let initial_camera = match o.fov {
+        Some(fov) => vectis_math::Camera::look_at(
+            controls.pose.position,
+            controls.pose.position + controls.pose.direction(),
+            fov,
+            aspect,
+        ),
+        None => controls.pose.camera(aspect),
+    };
+    let mut initial = View::new(o.width, o.height, initial_camera);
     o.appearance.apply(&mut initial);
+    if let Some(s) = &o.sun {
+        initial.sun = Some([s[0], s[1]]);
+    }
     let path = renderer.render_path(&initial);
-    let flight = Flight::new(renderer, &dir, &world, false, 32 << 20, 192 << 20)?;
+    let flight = Flight::new(renderer, &dir, &world, false, cpu_budget, gpu_budget)?;
     let el = EventLoop::new()?;
     let mut app = App {
         options: o,
