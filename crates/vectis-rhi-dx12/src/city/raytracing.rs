@@ -88,6 +88,7 @@ struct MeshGeomKey {
     first: u32,
     count: u32,
     vertices: u32,
+    has_mask: bool,
 }
 
 /// Immutable object-space BLAS pack reused across frames while resident
@@ -245,7 +246,9 @@ impl Cache {
         let mut needed = BTreeMap::<i32, MeshGeomKey>::new();
         for (_, inst) in s.records.values() {
             let draw = inst.draws[0];
-            if needed.contains_key(&draw.base) {
+            let inst_mask = s.instance_has_alpha_mask(inst);
+            if let Some(entry) = needed.get_mut(&draw.base) {
+                entry.has_mask |= inst_mask;
                 continue;
             }
             let count = s
@@ -262,10 +265,10 @@ impl Cache {
                     first: draw.first,
                     count: draw.count,
                     vertices: count,
+                    has_mask: inst_mask,
                 },
             );
         }
-
         let buffer = |bytes, state, name| -> Result<Buffer> {
             let mut desc = buffer_desc(bytes);
             desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -303,7 +306,13 @@ impl Cache {
                 // BLAS builder. GENERIC_READ includes NON_PIXEL_SHADER_RESOURCE.
                 let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
                     Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                    // Clear GEOMETRY_FLAG_OPAQUE ONLY on BLAS meshes referenced by alpha-MASK
+                    // materials so purely opaque BLASes keep zero-overhead hardware traversal.
+                    Flags: if geom_key.has_mask {
+                        D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                    } else {
+                        D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                    },
                     Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                         Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                             Transform3x4: 0,

@@ -34,7 +34,7 @@ fn m2_indexed_bounds_and_texture_aliases() {
         [0., 1., 0.],
         [65536., 0., 0.],
     ] {
-        for f in p.into_iter().chain([0., 0., 1.]) {
+        for f in p.into_iter().chain([0., 0., 1.]).chain([0., 0.]) {
             buffer.extend(f.to_le_bytes());
         }
     }
@@ -45,8 +45,8 @@ fn m2_indexed_bounds_and_texture_aliases() {
         "scenes":[{"nodes":[0]}],
         "nodes":[{"mesh":0}],
         "meshes":[{"primitives":[
-            {"attributes":{"POSITION":0,"NORMAL":1}, "indices":2,"material":0},
-            {"attributes":{"POSITION":0,"NORMAL":1}, "indices":2,"material":1}
+            {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}, "indices":3,"material":0},
+            {"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}, "indices":3,"material":1}
         ]}],
         "materials":[
             {"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
@@ -55,14 +55,15 @@ fn m2_indexed_bounds_and_texture_aliases() {
         "images":[{"uri":"image.png"}],
         "textures":[{"source":0,"sampler":0},{"source":0,"sampler":1}],
         "samplers":[{"magFilter":9728},{"magFilter":9729}],
-        "buffers":[{"uri":"mesh.bin","byteLength":99}],
+        "buffers":[{"uri":"mesh.bin","byteLength":131}],
         "bufferViews":[
-            {"buffer":0,"byteLength":96,"byteStride":24},
-            {"buffer":0,"byteOffset":96,"byteLength":3}
+            {"buffer":0,"byteLength":128,"byteStride":32},
+            {"buffer":0,"byteOffset":128,"byteLength":3}
         ],
         "accessors":[
             {"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0,0,0],"max":[65536,1,0]},
             {"bufferView":0,"byteOffset":12,"componentType":5126,"count":4,"type":"VEC3"},
+            {"bufferView":0,"byteOffset":24,"componentType":5126,"count":4,"type":"VEC2"},
             {"bufferView":1,"componentType":5121,"count":3,"type":"SCALAR"}
         ]
     });

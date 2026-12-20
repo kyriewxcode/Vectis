@@ -46,6 +46,12 @@ use crate::format::{
 /// Domain separator for canonical `SharedMeshAsset` SHA-256 content hashing.
 pub const SHARED_MESH_HASH_DOMAIN: &[u8] = b"VECTIS_UNIT_BOX_MESH_V1";
 
+/// Binary magic header for framed `.vmesh` shared-mesh artifacts.
+pub const SHARED_MESH_BINARY_MAGIC: &[u8; 4] = b"VMSH";
+
+/// Binary format version for framed `.vmesh` shared-mesh artifacts.
+pub const SHARED_MESH_BINARY_VERSION: u32 = 1;
+
 /// Byte stride of one `[px, py, pz, nx, ny, nz]` vertex in [`SharedMeshAsset::vertices`].
 pub const SHARED_MESH_VERTEX_STRIDE_BYTES: usize = std::mem::size_of::<[f32; 6]>();
 
@@ -175,13 +181,29 @@ pub fn shared_mesh_path(build_dir: &Path, mesh_hash: &str) -> PathBuf {
 pub fn compute_shared_mesh_hash(vertices: &[[f32; 6]], indices: &[u32]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(SHARED_MESH_HASH_DOMAIN);
+    let mut scratch = Vec::with_capacity(64 * 1024);
     for v in vertices {
+        if scratch.len() + SHARED_MESH_VERTEX_STRIDE_BYTES > scratch.capacity() {
+            hasher.update(&scratch);
+            scratch.clear();
+        }
         for c in v {
-            hasher.update(c.to_bits().to_le_bytes());
+            scratch.extend_from_slice(&c.to_bits().to_le_bytes());
         }
     }
+    if !scratch.is_empty() {
+        hasher.update(&scratch);
+        scratch.clear();
+    }
     for i in indices {
-        hasher.update(i.to_le_bytes());
+        if scratch.len() + 4 > scratch.capacity() {
+            hasher.update(&scratch);
+            scratch.clear();
+        }
+        scratch.extend_from_slice(&i.to_le_bytes());
+    }
+    if !scratch.is_empty() {
+        hasher.update(&scratch);
     }
     let digest = hasher.finalize();
     let mut mesh_hash = String::with_capacity(64);
@@ -190,6 +212,180 @@ pub fn compute_shared_mesh_hash(vertices: &[[f32; 6]], indices: &[u32]) -> Strin
         let _ = write!(&mut mesh_hash, "{b:02x}");
     }
     mesh_hash
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedMeshBinaryHeader {
+    mesh_hash: String,
+    asset_id: String,
+    vertex_count: u32,
+    index_count: u32,
+}
+
+/// Serialize a [`SharedMeshAsset`] into framed binary `.vmesh` format:
+/// `b"VMSH"` + `u32 LE version(1)` + `u32 LE header_json_len` + compact JSON header
+/// + raw LE `[f32; 6]` vertex payload (24 B/vert) + raw LE `u32` index payload.
+pub fn encode_shared_mesh_binary(asset: &SharedMeshAsset) -> Result<Vec<u8>, ProtocolError> {
+    let header = SharedMeshBinaryHeader {
+        mesh_hash: asset.mesh_hash.clone(),
+        asset_id: asset.asset_id.clone(),
+        vertex_count: asset.vertex_count,
+        index_count: asset.index_count,
+    };
+    let header_json = serde_json::to_vec(&header).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::BakeFailed,
+            format!("serialize binary shared mesh header failed: {e}"),
+        )
+    })?;
+    let header_len = u32::try_from(header_json.len()).map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::BakeFailed,
+            "binary shared mesh header length exceeded u32::MAX",
+        )
+    })?;
+    let vertex_bytes = asset.vertices.len() * SHARED_MESH_VERTEX_STRIDE_BYTES;
+    let index_bytes = asset.indices.len() * SHARED_MESH_INDEX_STRIDE_BYTES;
+    let total = 12usize
+        .checked_add(header_json.len())
+        .and_then(|n| n.checked_add(vertex_bytes))
+        .and_then(|n| n.checked_add(index_bytes))
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::BakeFailed,
+                "binary shared mesh payload byte size overflow",
+            )
+        })?;
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(SHARED_MESH_BINARY_MAGIC);
+    out.extend_from_slice(&SHARED_MESH_BINARY_VERSION.to_le_bytes());
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&header_json);
+    for v in &asset.vertices {
+        for c in v {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for &idx in &asset.indices {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decode a `.vmesh` payload from framed binary (`b"VMSH"`) or legacy JSON (`'{'`).
+pub fn decode_shared_mesh_bytes(
+    raw: &[u8],
+    path_label: &str,
+) -> Result<SharedMeshAsset, ProtocolError> {
+    let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if first_non_ws == Some(b'{') {
+        return serde_json::from_slice(raw).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::InternalError,
+                format!("invalid shared mesh {path_label}: {e}"),
+            )
+        });
+    }
+    if raw.len() < 12 || &raw[0..4] != SHARED_MESH_BINARY_MAGIC {
+        return Err(ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("invalid shared mesh {path_label}: unrecognized header magic"),
+        ));
+    }
+    let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if version != SHARED_MESH_BINARY_VERSION {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "shared mesh {path_label} binary header has unsupported version {version}, expected {SHARED_MESH_BINARY_VERSION}"
+            ),
+        ));
+    }
+    let header_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let header_end = 12usize.checked_add(header_len).ok_or_else(|| {
+        ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("shared mesh {path_label} header length overflow"),
+        )
+    })?;
+    if raw.len() < header_end {
+        return Err(ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("truncated binary shared mesh header in {path_label}"),
+        ));
+    }
+    let header: SharedMeshBinaryHeader =
+        serde_json::from_slice(&raw[12..header_end]).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::InternalError,
+                format!("invalid binary shared mesh JSON header in {path_label}: {e}"),
+            )
+        })?;
+    let vcount = header.vertex_count as usize;
+    let icount = header.index_count as usize;
+    let vertex_bytes = vcount
+        .checked_mul(SHARED_MESH_VERTEX_STRIDE_BYTES)
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("shared mesh {path_label} vertex byte size overflow"),
+            )
+        })?;
+    let index_bytes = icount
+        .checked_mul(SHARED_MESH_INDEX_STRIDE_BYTES)
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("shared mesh {path_label} index byte size overflow"),
+            )
+        })?;
+    let expected_total = header_end
+        .checked_add(vertex_bytes)
+        .and_then(|n| n.checked_add(index_bytes))
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("shared mesh {path_label} total payload overflow"),
+            )
+        })?;
+    if raw.len() != expected_total {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "shared mesh {path_label} binary payload length mismatch: actual={}, expected={expected_total}",
+                raw.len()
+            ),
+        ));
+    }
+    let v_slice = &raw[header_end..header_end + vertex_bytes];
+    let i_slice = &raw[header_end + vertex_bytes..expected_total];
+    let read_f32 = |buf: &[u8], off: usize| -> f32 {
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let mut vertices = Vec::with_capacity(vcount);
+    for chunk in v_slice.chunks_exact(SHARED_MESH_VERTEX_STRIDE_BYTES) {
+        vertices.push([
+            read_f32(chunk, 0),
+            read_f32(chunk, 4),
+            read_f32(chunk, 8),
+            read_f32(chunk, 12),
+            read_f32(chunk, 16),
+            read_f32(chunk, 20),
+        ]);
+    }
+    let mut indices = Vec::with_capacity(icount);
+    for chunk in i_slice.chunks_exact(4) {
+        indices.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(SharedMeshAsset {
+        mesh_hash: header.mesh_hash,
+        asset_id: header.asset_id,
+        vertex_count: header.vertex_count,
+        index_count: header.index_count,
+        vertices,
+        indices,
+    })
 }
 
 /// Compute exact billed CPU vertex and index payload bytes for `asset`.
@@ -248,18 +444,13 @@ pub fn load_and_validate_shared_mesh(
 ) -> Result<SharedMeshAsset, ProtocolError> {
     validate_mesh_hash_token(expected_hash)?;
     let path = shared_mesh_path(build_dir, expected_hash);
-    let raw = fs::read_to_string(&path).map_err(|e| {
+    let raw = fs::read(&path).map_err(|e| {
         ProtocolError::new(
             ErrorCode::IoError,
             format!("failed to read shared mesh {}: {e}", path.display()),
         )
     })?;
-    let mut asset: SharedMeshAsset = serde_json::from_str(&raw).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::InternalError,
-            format!("invalid shared mesh {}: {e}", path.display()),
-        )
-    })?;
+    let mut asset = decode_shared_mesh_bytes(&raw, &path.display().to_string())?;
 
     if asset.mesh_hash != expected_hash {
         return Err(ProtocolError::new(

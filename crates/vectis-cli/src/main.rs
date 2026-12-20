@@ -74,7 +74,7 @@ impl WeatherArgs {
     }
 }
 
-#[derive(Debug, Clone, Copy, clap::Args, serde::Serialize)]
+#[derive(Debug, Clone, clap::Args, serde::Serialize)]
 struct Appearance {
     /// Draw visible meshlets with amplification and mesh shaders when available.
     #[arg(long)]
@@ -100,10 +100,25 @@ struct Appearance {
     /// Use a GPU-integrated single-scattering sky and aerial perspective.
     #[arg(long)]
     physical_sky: bool,
+    /// Linear post-lighting exposure multiplier before ACES tonemapping.
+    #[arg(long)]
+    exposure: Option<f32>,
+    /// Shading mode: `pbr` (default) or `pure_texture` (unlit baseColor, zero lighting/tonemap).
+    #[arg(long, value_parser = ["pbr", "pure_texture"])]
+    shading_mode: Option<String>,
+    /// Enable FXAA 3.11 post-tonemap antialiasing (disabled by default).
+    #[arg(long)]
+    fxaa: bool,
+    /// Optional equirectangular HDRI environment map (`.hdr` RGBE or `.png`) for IBL reflections.
+    #[arg(long)]
+    hdri: Option<PathBuf>,
+    /// Opt-in V0.4 extended diagnostic channels (`hdr,direct,ambient,reflection,emissive,ao`).
+    #[arg(long, value_delimiter = ',')]
+    extra_channels: Vec<String>,
 }
 
 impl Appearance {
-    fn options(self) -> vectis_protocol::RenderOptions {
+    fn options(&self) -> vectis_protocol::RenderOptions {
         vectis_protocol::RenderOptions {
             mesh_shaders: self.mesh_shaders || self.virtual_geometry,
             virtual_geometry: self.virtual_geometry,
@@ -112,6 +127,14 @@ impl Appearance {
             hi_z: self.hi_z,
             shadows: self.shadows,
             physical_sky: self.physical_sky,
+            exposure: self.exposure,
+            shading_mode: self.shading_mode.clone(),
+            fxaa: self.fxaa.then_some(true),
+            hdri_path: self
+                .hdri
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            extra_channels: self.extra_channels.clone(),
         }
     }
 }
@@ -876,20 +899,51 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             } else if no_capture {
                 Vec::new()
             } else {
-                vec![CaptureViewRequest {
-                    name: "top_down".to_string(),
+                let mut core_channels = Vec::new();
+                let mut extra_channels = appearance.extra_channels.clone();
+                if channels == ["all"] {
+                    use DiagnosticChannel::*;
+                    core_channels = vec![
+                        Rgb,
+                        EntityId,
+                        Albedo,
+                        Normal,
+                        Depth,
+                        WireframeBounds,
+                        OverdrawLod,
+                    ];
+                } else {
+                    for name in &channels {
+                        if matches!(
+                            name.as_str(),
+                            "hdr" | "direct" | "ambient" | "reflection" | "emissive" | "ao"
+                        ) {
+                            if !extra_channels.contains(name) {
+                                extra_channels.push(name.clone());
+                            }
+                        } else {
+                            let ch: DiagnosticChannel =
+                                serde_json::from_value(serde_json::json!(name)).map_err(|e| {
+                                    ProtocolError::new(
+                                        ErrorCode::InvalidArgument,
+                                        format!("channels: {e}"),
+                                    )
+                                })?;
+                            core_channels.push(ch);
+                        }
+                    }
+                }
+                let mut vreq = CaptureViewRequest::ortho(
+                    "top_down",
                     width,
                     height,
-                    camera: OrthoCamera::top_down(
+                    OrthoCamera::top_down(
                         cam_x, cam_y, cam_z, ortho_size, ortho_size, 1.0, 100.0,
                     ),
-                    channels: if channels==["all"]{
-                        use DiagnosticChannel::*;
-                        vec![Rgb,EntityId,Albedo,Normal,Depth,WireframeBounds,OverdrawLod]
-                    }else{channels.iter().map(|name|serde_json::from_value(serde_json::json!(name))
-                        .map_err(|e|ProtocolError::new(ErrorCode::InvalidArgument,format!("channels: {e}"))))
-                        .collect::<Result<_,_>>()?},
-                }]
+                    core_channels,
+                );
+                vreq.extra_channels = extra_channels;
+                vec![vreq]
             };
             let physics_cfg = physics.config()?;
             let run_id = supervisor.next_run_id("cli-run");

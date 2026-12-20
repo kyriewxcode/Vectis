@@ -30,6 +30,8 @@ pub struct FrameResult {
     pub mapping: BTreeMap<u32, String>,
     /// Packed top-left-origin rows. Depth here still contains reversed device Z.
     pub data: BTreeMap<Channel, Vec<u8>>,
+    /// Packed top-left-origin V0.4 linear HDR / lighting decomposition raw buffers.
+    pub extra_data: BTreeMap<ExtraChannel, Vec<u8>>,
 }
 impl FrameResult {
     pub fn verify(&self) -> Result<()> {
@@ -85,6 +87,8 @@ impl FrameResult {
 
 struct Capture {
     images: BTreeMap<Channel, (ID3D12Resource, Footprint)>,
+    extra_images: BTreeMap<ExtraChannel, (ID3D12Resource, Footprint)>,
+    ao_in_ambient: bool,
     commands: ID3D12Resource,
     heat: Option<(ID3D12Resource, usize)>,
     slots: BTreeMap<u32, (String, Instance)>,
@@ -102,7 +106,7 @@ impl Capture {
     ) -> Result<Self> {
         let mut images = BTreeMap::new();
         for &(ch, name) in t
-            .colors
+            .core_targets
             .iter()
             .chain(std::iter::once(&(Channel::Depth, "depth")))
         {
@@ -112,6 +116,15 @@ impl Capture {
             let fp = Footprint::new(d, &t.resources[name]);
             let buf = readback(d, fp.len() as u64, &format!("{name}.readback"))?;
             images.insert(ch, (buf, fp));
+        }
+        let mut extra_images = BTreeMap::new();
+        for &(ech, name) in &t.extra_targets {
+            if !t.extra_channels.contains(&ech) {
+                continue;
+            }
+            let fp = Footprint::new(d, &t.resources[name]);
+            let buf = readback(d, fp.len() as u64, &format!("{name}.readback"))?;
+            extra_images.insert(ech, (buf, fp));
         }
         let commands = readback(
             d,
@@ -153,6 +166,8 @@ impl Capture {
         };
         Ok(Self {
             images,
+            extra_images,
+            ao_in_ambient: t.ao_in_ambient,
             commands,
             heat,
             slots,
@@ -174,11 +189,16 @@ impl Capture {
             }
         }
         for &(ch, name) in t
-            .colors
+            .core_targets
             .iter()
             .chain(std::iter::once(&(Channel::Depth, "depth")))
         {
             if let Some((buf, fp)) = self.images.get(&ch) {
+                fp.copy(list, &t.resources[name], buf, false);
+            }
+        }
+        for &(ech, name) in &t.extra_targets {
+            if let Some((buf, fp)) = self.extra_images.get(&ech) {
                 fp.copy(list, &t.resources[name], buf, false);
             }
         }
@@ -191,6 +211,23 @@ impl Capture {
                     .unpack(&buf)
                     .with_context(|| format!("readback {ch:?}"))?,
             );
+        }
+        for (ech, (buf, layout)) in self.extra_images {
+            out.extra_data.insert(
+                ech,
+                layout
+                    .unpack(&buf)
+                    .with_context(|| format!("readback {ech:?}"))?,
+            );
+        }
+        if self.ao_in_ambient {
+            if let Some(amb) = out.extra_data.get(&ExtraChannel::Ambient) {
+                let mut ao_bytes = Vec::with_capacity(amb.len() / 4);
+                for px in amb.as_chunks::<16>().0 {
+                    ao_bytes.extend_from_slice(&px[12..16]);
+                }
+                out.extra_data.insert(ExtraChannel::Ao, ao_bytes);
+            }
         }
         if let Some((buf, len)) = self.heat {
             out.data.insert(Channel::OverdrawLod, read(&buf, len)?);
@@ -233,7 +270,20 @@ impl Capture {
 const MAX_STAMPS: u32 = 48;
 const HIZ_OFFSET: usize = size_of::<ViewData>() + size_of::<lighting::LightFrame>();
 const WEATHER_OFFSET: usize = HIZ_OFFSET + size_of::<occlusion::HistoryFrame>();
-const _: () = assert!(HIZ_OFFSET == 384 && WEATHER_OFFSET == 480 && WEATHER_OFFSET + 16 <= 512);
+const V04_OFFSET: usize = WEATHER_OFFSET + 16;
+
+#[repr(C, align(16))]
+#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct V04Frame {
+    views: [u32; 4], // hdr_srv, fxaa_src_srv, env_srv, env_smp
+    flags: [u32; 4], // shading_mode (0=pbr, 1=pure_texture), fxaa_smp, env_max_mip, dxr_has_mask
+}
+const _: () = assert!(
+    HIZ_OFFSET == 384
+        && WEATHER_OFFSET == 480
+        && V04_OFFSET == 496
+        && V04_OFFSET + size_of::<V04Frame>() == 528
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -282,7 +332,7 @@ impl Slot {
         Ok(Self {
             allocator,
             list,
-            view: create_upload_buffer(d, &[0; 512], "view constants")?,
+            view: create_upload_buffer(d, &[0; 768], "view constants")?,
             origins: create_upload_buffer(d, &vec![0; 16 * chunks.max(1)], "chunk origins")?,
             wire_buf: None,
             mesh: None,
@@ -345,6 +395,7 @@ impl Slot {
         mesh_source: Option<&mut (dyn MeshPageSource + 'static)>,
         completed_fence: u64,
         wire_overlay: bool,
+        env_hdri: Option<(u32, u32)>,
     ) -> Result<()> {
         let f = v.validate()?;
         self.total = u32::try_from(s.records.len())?;
@@ -406,6 +457,22 @@ impl Slot {
             WEATHER_OFFSET,
             bytemuck::bytes_of(&v.weather.gpu_constants(pos)),
         )?;
+        let (env_srv, env_max_mip) = env_hdri.unwrap_or((u32::MAX, 0));
+        let v04_frame = V04Frame {
+            views: [
+                if t.has_hdr { t.hdr_srv } else { u32::MAX },
+                if t.fxaa { t.fxaa_src_srv } else { u32::MAX },
+                env_srv,
+                s.env_sampler,
+            ],
+            flags: [
+                u32::from(v.shading_mode == ShadingMode::PureTexture),
+                s.fxaa_sampler,
+                env_max_mip,
+                u32::from(s.any_alpha_mask()),
+            ],
+        };
+        write(&self.view, V04_OFFSET, bytemuck::bytes_of(&v04_frame))?;
         write(&self.origins, 0, bytemuck::cast_slice(&origins))?;
         let wire_verts = if !wire_overlay {
             // Release per-slot upload buffer when overlay is disabled (0 bytes overhead).
@@ -513,6 +580,16 @@ impl Slot {
                     }
                     "opaque" => {
                         t.opaque(list, p, reference.as_deref(), v.environment)?;
+                    }
+                    "tonemap" => {
+                        t.tonemap(list, p)?;
+                        if !t.fxaa && wire_verts > 0 {
+                            let (buf, _) = self.wire_buf.as_ref().unwrap();
+                            t.wireframe_overlay(list, p, buf, wire_verts)?;
+                        }
+                    }
+                    "fxaa" => {
+                        t.fxaa(list, p)?;
                         if wire_verts > 0 {
                             let (buf, _) = self.wire_buf.as_ref().unwrap();
                             t.wireframe_overlay(list, p, buf, wire_verts)?;
@@ -686,6 +763,7 @@ impl Slot {
             commands: Vec::new(),
             mapping: BTreeMap::new(),
             data: BTreeMap::new(),
+            extra_data: BTreeMap::new(),
         };
         if let Some(capture) = self.capture.take() {
             capture.unpack(&mut out)?;
@@ -696,13 +774,22 @@ impl Slot {
 
 impl FrameResult {
     pub fn export(&self, view: &View, folder: &Path) -> Result<BTreeMap<Channel, PathBuf>> {
+        let (files, _) = self.export_extended(view, folder)?;
+        Ok(files)
+    }
+
+    pub fn export_extended(
+        &self,
+        view: &View,
+        folder: &Path,
+    ) -> Result<(BTreeMap<Channel, PathBuf>, BTreeMap<String, PathBuf>)> {
         let levels: BTreeMap<_, _> = self.gpu.iter().map(|(k, l)| (k, *l)).collect();
         let lods: BTreeMap<_, _> = self
             .mapping
             .iter()
             .filter_map(|(&id, name)| levels.get(name).map(|&l| (id, l)))
             .collect();
-        let files = vectis_render::diagnostics::Export {
+        let (files, extra_files) = vectis_render::diagnostics::Export {
             width: view.width,
             height: view.height,
             camera: view.camera,
@@ -710,12 +797,32 @@ impl FrameResult {
             raw: &self.data,
             lods: view.lod_colors.then_some(&lods),
         }
-        .save(folder)?;
-        let info = serde_json::json!({"telemetry":self.telemetry,"cpu":self.cpu,"gpu":self.gpu,
-            "short_id_to_entity":self.mapping,"exposure":view.exposure,"lod_pixels":view.lod_pixels,
-            "environment":view.environment,"shadows":view.shadows,"physical_sky":view.physical_sky,
-            "hi_z":view.hi_z,"weather":view.weather,"bvh_depth":view.tree_depth,"cpu_reference":view.reference});
+        .save_extended(
+            folder,
+            &view.extra_channels,
+            &self.extra_data,
+            view.exposure,
+            view.shading_mode,
+        )?;
+        let info = serde_json::json!({
+            "telemetry": self.telemetry,
+            "cpu": self.cpu,
+            "gpu": self.gpu,
+            "short_id_to_entity": self.mapping,
+            "exposure": view.exposure,
+            "shading_mode": view.shading_mode.as_str(),
+            "fxaa": view.fxaa,
+            "extra_channels": extra_files,
+            "lod_pixels": view.lod_pixels,
+            "environment": view.environment,
+            "shadows": view.shadows,
+            "physical_sky": view.physical_sky,
+            "hi_z": view.hi_z,
+            "weather": view.weather,
+            "bvh_depth": view.tree_depth,
+            "cpu_reference": view.reference
+        });
         std::fs::write(folder.join("draws.json"), serde_json::to_vec(&info)?)?;
-        Ok(files)
+        Ok((files, extra_files))
     }
 }

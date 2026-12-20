@@ -86,12 +86,17 @@ fn load(d: &ID3D12Device, root: &Path, hash: &str) -> Result<Page> {
         let word = |i: usize| u32::from_le_bytes(record[i..i + 4].try_into().unwrap());
         let n = word(12);
         let t = word(28);
+        let (max_verts, tri_base) = match &record[4092..] {
+            b"VMS2" => (60u32, 32usize + 60 * 60),
+            b"VMS1" => (64u32, 32usize + 36 * 64),
+            _ => anyhow::bail!("bad cluster magic in {hash}"),
+        };
         ensure!(
-            &record[4092..] == b"VMS1" && (1..=64).contains(&n) && (1..=64).contains(&t),
+            (1..=max_verts).contains(&n) && (1..=64).contains(&t),
             "bad cluster counts in {hash}"
         );
         for i in 0..t as usize {
-            let p = 32 + 36 * 64 + 4 * i;
+            let p = tri_base + 4 * i;
             ensure!(
                 record[p..p + 3].iter().all(|&v| u32::from(v) < n),
                 "bad local triangle in {hash}"
@@ -489,7 +494,7 @@ impl Cache {
                 }
             }
         }
-        let mut base = s.view_base + lighting::LIGHT_VIEWS + 1;
+        let mut base = s.view_base + lighting::LIGHT_VIEWS + store::VIEW_EXTRA_SRVS;
         let offsets: Vec<_> = directory
             .iter()
             .map(|chain| {

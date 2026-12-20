@@ -429,11 +429,135 @@ fn line(
 }
 
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use vectis_protocol::DiagnosticChannel as Channel;
+
+/// V0.4 shading mode (`pbr` lit Cook-Torrance GGX vs `pure_texture` unlit albedo inspection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadingMode {
+    #[default]
+    Pbr,
+    PureTexture,
+}
+
+impl ShadingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pbr => "pbr",
+            Self::PureTexture => "pure_texture",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "pbr" | "pbr_lit" => Ok(Self::Pbr),
+            "pure_texture" | "pure_texture_unlit" => Ok(Self::PureTexture),
+            other => anyhow::bail!(
+                "invalid shading_mode '{other}' (expected 'pbr' or 'pure_texture')"
+            ),
+        }
+    }
+}
+
+/// Opt-in V0.4 linear HDR and lighting decomposition diagnostic channels.
+/// Kept separate from the 7 core [`Channel`] variants to preserve V0.2 compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraChannel {
+    Hdr,
+    Direct,
+    Ambient,
+    Reflection,
+    Emissive,
+    Ao,
+}
+
+pub const ALL_EXTRA_CHANNELS: [ExtraChannel; 6] = [
+    ExtraChannel::Hdr,
+    ExtraChannel::Direct,
+    ExtraChannel::Ambient,
+    ExtraChannel::Reflection,
+    ExtraChannel::Emissive,
+    ExtraChannel::Ao,
+];
+
+impl ExtraChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hdr => "hdr",
+            Self::Direct => "direct",
+            Self::Ambient => "ambient",
+            Self::Reflection => "reflection",
+            Self::Emissive => "emissive",
+            Self::Ao => "ao",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "hdr" => Some(Self::Hdr),
+            "direct" => Some(Self::Direct),
+            "ambient" => Some(Self::Ambient),
+            "reflection" => Some(Self::Reflection),
+            "emissive" => Some(Self::Emissive),
+            "ao" => Some(Self::Ao),
+            _ => None,
+        }
+    }
+
+    pub fn is_scalar_f32(self) -> bool {
+        matches!(self, Self::Ao)
+    }
+
+    pub fn raw_filename(self) -> String {
+        if self.is_scalar_f32() {
+            format!("{}.f32", self.as_str())
+        } else {
+            format!("{}.f32x4", self.as_str())
+        }
+    }
+}
+
+fn aces_narkowicz(c: f32) -> f32 {
+    let x = c.max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+pub fn visualize_extra(channel: ExtraChannel, raw: &[u8], exposure: f32) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let exp = if exposure.is_finite() && exposure > 0.0 {
+        exposure
+    } else {
+        1.0
+    };
+    if channel.is_scalar_f32() {
+        out.reserve(raw.len());
+        for b in raw.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(*b);
+            ensure!(v.is_finite(), "invalid {channel:?} value");
+            let g = unorm(v);
+            out.extend_from_slice(&[g, g, g, 255]);
+        }
+    } else {
+        out.reserve(raw.len() / 4);
+        for pixel in raw.as_chunks::<16>().0 {
+            let rgb = [float(pixel), float(&pixel[4..]), float(&pixel[8..])];
+            ensure!(
+                rgb.into_iter().all(f32::is_finite),
+                "invalid {channel:?} value"
+            );
+            let bytes = rgb.map(|v| srgb(aces_narkowicz(v * exp)));
+            out.extend_from_slice(&bytes);
+            out.push(255);
+        }
+    }
+    Ok(out)
+}
 
 fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     ensure!(
@@ -549,20 +673,37 @@ pub struct Export<'a> {
 }
 impl Export<'_> {
     pub fn save(&self, path: &Path) -> Result<BTreeMap<Channel, PathBuf>> {
+        let empty_set = BTreeSet::new();
+        let empty_raw = BTreeMap::new();
+        let (files, _) =
+            self.save_extended(path, &empty_set, &empty_raw, 1.0, ShadingMode::Pbr)?;
+        Ok(files)
+    }
+
+    pub fn save_extended(
+        &self,
+        path: &Path,
+        extra_channels: &BTreeSet<ExtraChannel>,
+        extra_raw: &BTreeMap<ExtraChannel, Vec<u8>>,
+        exposure: f32,
+        shading_mode: ShadingMode,
+    ) -> Result<(BTreeMap<Channel, PathBuf>, BTreeMap<String, PathBuf>)> {
         let mut files = BTreeMap::new();
+        let mut extra_files = BTreeMap::new();
+        let mut channels_json_map = serde_json::Map::new();
         let mut numeric = BTreeMap::new();
         fs::create_dir_all(path)?;
         let f = self
             .camera
             .prepare(self.height, 1.)
             .map_err(anyhow::Error::msg)?;
+        let count = self.width as usize * self.height as usize;
         for &ch in self.channels {
             let name = serde_json::to_value(ch)?.as_str().unwrap().to_owned();
             let raw = self
                 .raw
                 .get(&ch)
                 .with_context(|| format!("missing {name}"))?;
-            let count = self.width as usize * self.height as usize;
             let stride = if matches!(ch, Channel::Albedo | Channel::Normal) {
                 16
             } else {
@@ -608,31 +749,114 @@ impl Export<'_> {
             };
             if let Some((file, data)) = extra {
                 fs::write(path.join(&file), data)?;
-                numeric.insert(name, file);
+                numeric.insert(name.clone(), file);
             }
+            channels_json_map.insert(name, json!(file));
             files.insert(ch, file);
         }
-        fs::write(
-            path.join("channels.json"),
-            serde_json::to_vec_pretty(&json!({
-                "width":self.width,"height":self.height,"camera":self.camera,"channels":files,
-                "raw":numeric,"origin":"top-left, tightly packed, little endian",
-                "rgb":"sRGB, filmic tone curve","albedo":"linear RGB and coverage in A, preview sRGB",
-                "normal":"unit world XYZ with Y up, coverage in A, preview 0.5*N+0.5",
-                "depth":"forward meters reconstructed from reversed Z, clear Z 0 invalid, log preview nearer brighter",
-                "wireframe_bounds":{
-                    "cell":CELL,"entity":ENTITY,"bvh":NODE,
-                    "obb":OBB_COLLIDER,"static_collider":STATIC_COLLIDER,
-                    "capsule":CAPSULE,"wheel":WHEEL,
-                    "contact_point":CONTACT_POINT,"contact_normal":CONTACT_NORMAL
-                },
-                "overdraw_lod":{"mode":if self.lods.is_some(){"lod"}else{"overdraw"},
-                    "rule":"fragments before depth test, both faces, no background or UI",
-                    "legend":{"0":heat(0),"1":heat(1),"2":heat(2),"3":heat(3),"4-6":heat(4),"7+":heat(7)},
-                    "lod0":"orange","lod1":"blue"}
-            }))?,
-        )?;
-        Ok(files)
+
+        let mut extended_meta = serde_json::Map::new();
+        for &ech in extra_channels {
+            let name = ech.as_str().to_owned();
+            let raw = extra_raw
+                .get(&ech)
+                .with_context(|| format!("missing extra channel {name}"))?;
+            let stride = if ech.is_scalar_f32() { 4 } else { 16 };
+            ensure!(raw.len() == count * stride, "invalid {name} length");
+
+            let raw_name = ech.raw_filename();
+            fs::write(path.join(&raw_name), raw)?;
+            numeric.insert(name.clone(), raw_name.clone());
+
+            let png_name = PathBuf::from(format!("{name}.png"));
+            let preview = visualize_extra(ech, raw, exposure)?;
+            write_png(&path.join(&png_name), self.width, self.height, &preview)?;
+
+            channels_json_map.insert(name.clone(), json!(png_name));
+            extra_files.insert(name.clone(), PathBuf::from(&raw_name));
+
+            let (stage, semantics, units) = match ech {
+                ExtraChannel::Hdr => (
+                    "pre_exposure_linear_hdr",
+                    "RGB=scene linear radiance before exposure and tonemapping, A=surface coverage (1.0 surface, 0.0 background/sky)",
+                    "linear_radiance",
+                ),
+                ExtraChannel::Direct => (
+                    "pre_exposure_linear_hdr",
+                    "RGB=direct directional Cook-Torrance GGX (diffuse + specular) radiance, A=surface coverage",
+                    "linear_radiance",
+                ),
+                ExtraChannel::Ambient => (
+                    "pre_exposure_linear_hdr",
+                    "RGB=indirect diffuse ambient radiance modulated by effective AO, A=effective AO or coverage",
+                    "linear_radiance",
+                ),
+                ExtraChannel::Reflection => (
+                    "pre_exposure_linear_hdr",
+                    "RGB=indirect specular / IBL / DXR reflection radiance, A=surface coverage",
+                    "linear_radiance",
+                ),
+                ExtraChannel::Emissive => (
+                    "pre_exposure_linear_hdr",
+                    "RGB=sRGB-decoded emissiveTexture * emissiveFactor * emissiveStrength, A=surface coverage",
+                    "linear_radiance",
+                ),
+                ExtraChannel::Ao => (
+                    "surface_material_ao",
+                    "scalar f32 effective ambient occlusion lerp(1.0, occlusionTexture.r, occlusionStrength)",
+                    "dimensionless_factor_[0,1]",
+                ),
+            };
+            extended_meta.insert(
+                name,
+                json!({
+                    "stage": stage,
+                    "semantics": semantics,
+                    "units": units,
+                    "exposure_multiplier": exposure,
+                    "exposure_applied": false,
+                    "invalid_value": "0.0 (uncovered background when entity_id == 0; NaN/Inf forbidden)",
+                    "raw": raw_name,
+                    "preview": png_name,
+                }),
+            );
+        }
+
+        let mut meta = json!({
+            "width": self.width,
+            "height": self.height,
+            "camera": self.camera,
+            "channels": channels_json_map,
+            "raw": numeric,
+            "origin": "top-left, tightly packed, little endian",
+            "exposure": exposure,
+            "shading_mode": shading_mode.as_str(),
+            "rgb": if shading_mode == ShadingMode::PureTexture {
+                "sRGB pure base texture color (unlit, exposure and tonemap bypassed)"
+            } else {
+                "sRGB, pre-exposure HDR * exposure -> Narkowicz ACES -> IEC 61966-2-1 sRGB"
+            },
+            "albedo": "linear RGB and coverage in A, preview sRGB",
+            "normal": "unit world XYZ with Y up, coverage in A, preview 0.5*N+0.5",
+            "depth": "forward meters reconstructed from reversed Z, clear Z 0 invalid, log preview nearer brighter",
+            "wireframe_bounds": {
+                "cell": CELL, "entity": ENTITY, "bvh": NODE,
+                "obb": OBB_COLLIDER, "static_collider": STATIC_COLLIDER,
+                "capsule": CAPSULE, "wheel": WHEEL,
+                "contact_point": CONTACT_POINT, "contact_normal": CONTACT_NORMAL
+            },
+            "overdraw_lod": {
+                "mode": if self.lods.is_some() { "lod" } else { "overdraw" },
+                "rule": "fragments before depth test, both faces, no background or UI",
+                "legend": {"0": heat(0), "1": heat(1), "2": heat(2), "3": heat(3), "4-6": heat(4), "7+": heat(7)},
+                "lod0": "orange", "lod1": "blue"
+            }
+        });
+        if !extended_meta.is_empty() {
+            meta["extended"] = serde_json::Value::Object(extended_meta);
+        }
+        fs::write(path.join("channels.json"), serde_json::to_vec_pretty(&meta)?)?;
+        Ok((files, extra_files))
     }
 }
 

@@ -1,0 +1,9 @@
+// Vectis V0.4 M23 Pre-seeded Roughness-Channel Fault Override Layer
+// Overrides ONLY prop_m23_matte_panel's asset to the glossy G=20 (0.078) fault twin,
+// sharing bit-identical prop_m23_matte_panel.bin geometry, albedo, normal, AO (R), and metallic (B).
+// Removing this override block restores G=217 (0.851) matte roughness with zero geometry rewrites.
+schema_version 1
+
+override "prop_m23_matte_panel" {
+    asset "../../artifacts/v04/assets/street_props/prop_m23_matte_panel_faulty_roughness.gltf"
+}

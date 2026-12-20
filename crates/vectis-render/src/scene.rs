@@ -12,23 +12,44 @@ use vectis_world::{
     LoadedTextureAsset, MaterialAsset, WorldManifest,
 };
 
+/// GPU material flag bit 0: glTF `alphaMode == "MASK"` (discard when `alpha < alphaCutoff`).
+pub const MAT_FLAG_ALPHA_MASK: u32 = 1 << 0;
+/// GPU material flag bit 1: glTF `doubleSided == true` (flip TBN on back faces).
+pub const MAT_FLAG_DOUBLE_SIDED: u32 = 1 << 1;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-    pub uv: [f32; 2],
+    pub tangent: [f32; 4],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
     pub primitive: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Material {
-    pub factor: [f32; 4],
-    pub metallic: f32,
-    pub roughness: f32,
-    pub texture: u32,
-    pub sampler: u32,
+    pub base_color_factor: [f32; 4],
+    /// `xyz = emissiveFactor * emissiveStrength` (linear HDR), `w = alphaCutoff`.
+    pub emissive_and_cutoff: [f32; 4],
+    /// `[metallicFactor, roughnessFactor, normalScale, occlusionStrength]`.
+    pub pbr_params: [f32; 4],
+    pub base_tex: u32,
+    pub base_smp: u32,
+    pub mr_tex: u32,
+    pub mr_smp: u32,
+    pub normal_tex: u32,
+    pub normal_smp: u32,
+    pub occ_tex: u32,
+    pub occ_smp: u32,
+    pub emissive_tex: u32,
+    pub emissive_smp: u32,
+    /// Packed 2-bit UV set selectors: bits 0..1 base, 2..3 mr, 4..5 normal, 6..7 occ, 8..9 emissive.
+    pub uv_sets: u32,
+    /// Bitmask of `MAT_FLAG_*` constants.
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -407,7 +428,9 @@ pub fn mesh_data(g: &GeometryAsset) -> Result<(Vec<Vertex>, Vec<u32>)> {
                 vertices.push(Vertex {
                     position: v.position,
                     normal: v.normal,
-                    uv: v.uv0,
+                    tangent: v.tangent,
+                    uv0: v.uv0,
+                    uv1: v.uv1,
                     primitive: primitive as u32,
                 });
                 id
@@ -432,10 +455,19 @@ fn m3_scene_layout() {
     assert_eq!(offset_of!(Instance, draws), 80);
     assert_eq!(offset_of!(Instance, rotation), 112);
     assert_eq!(Instance::default().rotation, [0.0, 0.0, 0.0, 1.0]);
-    assert_eq!(size_of::<Vertex>(), 36);
-    assert_eq!(offset_of!(Vertex, primitive), 32);
-    assert_eq!(size_of::<Material>(), 32);
-    assert_eq!(offset_of!(Material, texture), 24);
+    assert_eq!(size_of::<Vertex>(), 60);
+    assert_eq!(offset_of!(Vertex, tangent), 24);
+    assert_eq!(offset_of!(Vertex, uv0), 40);
+    assert_eq!(offset_of!(Vertex, uv1), 48);
+    assert_eq!(offset_of!(Vertex, primitive), 56);
+    assert_eq!(size_of::<Material>(), 96);
+    assert_eq!(offset_of!(Material, emissive_and_cutoff), 16);
+    assert_eq!(offset_of!(Material, pbr_params), 32);
+    assert_eq!(offset_of!(Material, base_tex), 48);
+    assert_eq!(offset_of!(Material, normal_tex), 64);
+    assert_eq!(offset_of!(Material, emissive_tex), 80);
+    assert_eq!(offset_of!(Material, uv_sets), 88);
+    assert_eq!(offset_of!(Material, flags), 92);
     assert_eq!(size_of::<Command>(), 28);
     assert_eq!(offset_of!(Command, count), 8);
     assert_eq!(offset_of!(Command, base), 20);

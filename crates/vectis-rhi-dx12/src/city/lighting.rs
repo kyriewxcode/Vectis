@@ -76,11 +76,11 @@ pub(super) fn depth_texture(
 
 impl Lighting {
     pub fn from_view(v: &View) -> Self {
-        let rgb = v.channels.contains(&Channel::Rgb);
+        let lit = v.needs_lighting() && v.shading_mode == ShadingMode::Pbr;
         Self {
-            shadow: rgb && v.shadows,
-            atmosphere: rgb && v.environment && v.physical_sky,
-            clouds: rgb && v.environment && v.weather.enabled,
+            shadow: lit && v.shadows,
+            atmosphere: lit && v.environment && v.physical_sky,
+            clouds: lit && v.environment && v.weather.enabled,
         }
     }
 
@@ -110,7 +110,7 @@ impl Lighting {
         data.north = [north[0] as f32, north[1] as f32, north[2] as f32, 0.];
         let p = v.camera.position;
         let f = v.camera.forward;
-        for (cascade, r) in data.cascades.iter_mut().zip([64., 224., 768., 3072.]) {
+        for (cascade, r) in data.cascades.iter_mut().zip([24., 96., 384., 3072.]) {
             let step = 2. * r / f64::from(TILE);
             let ahead = if matches!(
                 v.camera.projection,
@@ -120,10 +120,11 @@ impl Lighting {
             } else {
                 0.
             };
+            let ground_bias = (16. - p.y).clamp(-0.25 * r, 0.25 * r);
             let anchor = |axis: [f64; 3]| {
                 let eye = axis[0] * p.x + axis[1] * p.y + axis[2] * p.z;
-                let shift = ahead * (axis[0] * f64::from(f.x) + axis[2] * f64::from(f.z))
-                    + axis[1] * (16. - p.y);
+                let shift =
+                    ahead * (axis[0] * f64::from(f.x) + axis[2] * f64::from(f.z)) + axis[1] * ground_bias;
                 (((eye + shift) / step).round() * step - eye) as f32
             };
             *cascade = [anchor(east), anchor(north), (1. / r) as f32, step as f32];

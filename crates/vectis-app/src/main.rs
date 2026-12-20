@@ -373,6 +373,7 @@ fn execute_session_run_with_factory(
     let req = &input.session;
     let stream = input.stream.as_ref().map(|config| (config, replay_path));
     vectis_protocol::validate_views(&req.views)?;
+    vectis_protocol::validate_v04_views(&req.views)?;
     req.weather.validate()?;
     req.rendering.validate()?;
     req.physics.validate()?;
@@ -385,7 +386,7 @@ fn execute_session_run_with_factory(
     // latency. It is a visual property and does not affect simulation hashes.
     let mut timings = SessionTimingsMs {
         weather: req.weather.at_tick(req.target_tick),
-        rendering: req.rendering,
+        rendering: req.rendering.clone(),
         physics: req.physics.clone(),
         ..Default::default()
     };
@@ -805,18 +806,26 @@ fn render_views(
     if !req.views.is_empty() {
         #[cfg(windows)]
         {
-            let options = req.rendering;
+            let options = req.rendering.clone();
             let use_scene = !options.is_default()
                 || (weather.enabled && weather.coverage > 0.)
                 || entities.iter().any(|e| e.asset.ends_with(".gltf"))
                 || req.views.iter().any(|v| {
-                    v.channels
-                        .iter()
-                        .any(|c| !matches!(c, DiagnosticChannel::Rgb | DiagnosticChannel::EntityId))
+                    v.perspective_camera.is_some()
+                        || !v.extra_channels.is_empty()
+                        || v.exposure.is_some()
+                        || v.shading_mode.is_some()
+                        || v.fxaa.is_some()
+                        || v.hdri_path.is_some()
+                        || v.channels
+                            .iter()
+                            .any(|c| !matches!(c, DiagnosticChannel::Rgb | DiagnosticChannel::EntityId))
                 });
             if use_scene {
                 use vectis_render::scene::{Library, Sources};
-                use vectis_rhi_dx12::city::{protocol_error, Renderer, View};
+                use vectis_rhi_dx12::city::{
+                    protocol_error, ExtraChannel, Renderer, ShadingMode, View,
+                };
                 let library = Library::open(pack, manifest).map_err(protocol_error)?;
                 let mut renderer = Renderer::with_shader(
                     library,
@@ -850,15 +859,40 @@ fn render_views(
                     let vid = make_id(idx);
                     let stage = staging_dir.join("views").join(&vid);
                     let dest = final_dir.join("views").join(&vid);
-                    let mut view = View::new(v.width, v.height, v.camera);
+                    let cam = v.effective_camera()?;
+                    let mut view = View::new(v.width, v.height, cam);
                     view.weather = weather;
-                    view.apply_options(options);
+                    view.apply_options(options.clone());
                     view.channels = v.channels.iter().copied().collect();
+                    if let Some(exp) = v.exposure {
+                        view.exposure = exp;
+                    }
+                    if let Some(ref mode) = v.shading_mode {
+                        view.shading_mode = ShadingMode::parse(mode).map_err(|e| {
+                            ProtocolError::new(ErrorCode::InvalidArgument, e.to_string())
+                        })?;
+                    }
+                    if let Some(fxaa) = v.fxaa {
+                        view.fxaa = fxaa;
+                    }
+                    if let Some(ref hdri) = v.hdri_path {
+                        view.hdri_path = Some(PathBuf::from(hdri));
+                    }
+                    for ch in &v.extra_channels {
+                        let ex = ExtraChannel::parse(ch).ok_or_else(|| {
+                            ProtocolError::new(
+                                ErrorCode::InvalidArgument,
+                                format!("unsupported extra diagnostic channel '{ch}'"),
+                            )
+                        })?;
+                        view.extra_channels.insert(ex);
+                    }
                     let frame = renderer.capture(&view).map_err(protocol_error)?;
                     frame.verify().map_err(|e| {
                         ProtocolError::new(ErrorCode::VerificationFailed, e.to_string())
                     })?;
-                    let files = frame.export(&view, &stage).map_err(protocol_error)?;
+                    let (files, extra_files) =
+                        frame.export_extended(&view, &stage).map_err(protocol_error)?;
                     view_manifests.push(ViewManifest {
                         render_path: Some(serde_json::json!(renderer.render_path(&view))),
                         view_id: vid,
@@ -867,7 +901,12 @@ fn render_views(
                         width: v.width,
                         height: v.height,
                         camera: v.camera,
+                        perspective_camera: v.perspective_camera,
                         channels: files
+                            .into_iter()
+                            .map(|(ch, file)| (ch, dest.join(file)))
+                            .collect(),
+                        extra_channels: extra_files
                             .into_iter()
                             .map(|(ch, file)| (ch, dest.join(file)))
                             .collect(),
@@ -968,7 +1007,9 @@ fn render_views(
                         width: vout.width,
                         height: vout.height,
                         camera: vreq.camera,
+                        perspective_camera: vreq.perspective_camera,
                         channels,
+                        extra_channels: BTreeMap::new(),
                         short_id_to_entity: vout
                             .short_id_to_entity
                             .into_iter()

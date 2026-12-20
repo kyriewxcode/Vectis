@@ -1,0 +1,16 @@
+// Vectis V0.4 M22/M23 Bistro Exterior + Street-Corner LookDev World (Clean Baseline)
+// Generated deterministically by tools/gen_v04_bistro_world.py.
+// Metric scale: BistroExterior_no_blend.gltf carries upstream root scale 0.016 (1.6x vs ORCA 0.01);
+// base_bistro.vlayer applies uniform half_extents = (0.625, 0.625, 0.625) = 0.01 / 0.016.
+// Sun azimuth=222.0 elevation=58.0 is raycast-verified unshadowed on all 4 LookDev props & Bistro facade.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=222.0 elevation=58.0
+}
+
+layers {
+    layer "base_bistro" path="layers/base_bistro.vlayer"
+}

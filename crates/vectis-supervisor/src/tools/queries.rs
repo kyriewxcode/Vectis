@@ -235,6 +235,59 @@ pub fn inspect(mut args: Value) -> Result<Value> {
     }
     let data = inspect_selected(&req, fields.as_ref())?;
     let mut value = encode(&data)?;
+    if let Ok(snapshot) = load_snapshot(&req.snapshot_root, &req.snapshot_id) {
+        if let Ok(catalog) =
+            vectis_world::load_asset_catalog(&snapshot.build_dir, &snapshot.world_revision)
+        {
+            let entity_assets: BTreeMap<&str, &str> = snapshot
+                .entities
+                .iter()
+                .map(|e| (e.entity_id.as_str(), e.asset.as_str()))
+                .collect();
+            if let Some(entities) = value["entities"].as_array_mut() {
+                for ent in entities {
+                    let Some(eid) = ent["entity_id"].as_str() else {
+                        continue;
+                    };
+                    let Some(&asset_id) = entity_assets.get(eid) else {
+                        continue;
+                    };
+                    let Some(binding) = catalog.assets.get(asset_id) else {
+                        continue;
+                    };
+                    let mut submeshes = Vec::with_capacity(binding.submesh_materials.len());
+                    for (idx, mat_hash) in binding.submesh_materials.iter().enumerate() {
+                        let mat_info = vectis_world::load_and_validate_material_asset(
+                            &snapshot.build_dir,
+                            mat_hash,
+                        )
+                        .ok()
+                        .map(|(m, _)| m);
+                        let src_info = binding.submesh_material_sources.get(idx);
+                        submeshes.push(json!({
+                            "submesh_index": idx,
+                            "material_hash": mat_hash,
+                            "material_name": src_info.and_then(|s| s.material_name.clone()),
+                            "alpha_mode": mat_info.as_ref().map(|m| m.alpha_mode),
+                            "alpha_cutoff": mat_info.as_ref().map(|m| m.alpha_cutoff),
+                            "double_sided": mat_info.as_ref().map(|m| m.double_sided),
+                            "base_color_factor": mat_info.as_ref().map(|m| m.base_color_factor),
+                            "metallic_factor": mat_info.as_ref().map(|m| m.metallic_factor),
+                            "roughness_factor": mat_info.as_ref().map(|m| m.roughness_factor),
+                            "emissive_factor": mat_info.as_ref().map(|m| m.emissive_factor),
+                            "emissive_strength": mat_info.as_ref().map(|m| m.emissive_strength),
+                            "texture_slots": src_info.map(|s| &s.texture_slots),
+                        }));
+                    }
+                    ent["material_summary"] = json!({
+                        "asset": asset_id,
+                        "geometry_hash": binding.geometry_hash,
+                        "submeshes": submeshes,
+                    });
+                }
+            }
+        }
+    }
     let telem_path = req
         .snapshot_root
         .join(&req.snapshot_id)

@@ -22,18 +22,54 @@ RayDesc surfaceRay(float3 p, float3 n, float3 direction, float limit) {
     return ray;
 }
 
+// Non-opaque candidate alpha-MASK test for inline DXR 1.1.
+// Only invoked on BLASes where GEOMETRY_FLAG_OPAQUE was cleared (zero cost for opaque BLASes).
+bool dxrCandidateOpaque(uint instSlot, uint primIdx, float2 bc) {
+    Instance hit = instances[instSlot];
+    DrawRange draw = hit.nearMesh;
+    uint first = draw.first + 3u * primIdx;
+    Vertex a = vertices[draw.base + rayIndices[first]];
+    Material mat = materials[bindings[hit.materialOffset + a.primitive]];
+    if ((mat.flags & MAT_FLAG_ALPHA_MASK) == 0u) {
+        return true;
+    }
+    float alpha = mat.baseColorFactor.a;
+    if (mat.baseTex != 0xffffffff) {
+        Vertex b = vertices[draw.base + rayIndices[first + 1u]];
+        Vertex c = vertices[draw.base + rayIndices[first + 2u]];
+        float3 w = float3(1.0 - bc.x - bc.y, bc.x, bc.y);
+        float2 uv0 = a.uv0 * w.x + b.uv0 * w.y + c.uv0 * w.z;
+        float2 uv1 = a.uv1 * w.x + b.uv1 * w.y + c.uv1 * w.z;
+        float2 uv = selectUv(mat.uvSets, 0u, uv0, uv1);
+        Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.baseTex)];
+        SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(mat.baseSmp)];
+        alpha *= tex.SampleLevel(smp, uv, 0.0).a;
+    }
+    return alpha >= mat.emissiveAndCutoff.w;
+}
+
 float raySun(float3 p, float3 n) {
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(rayScene, RAY_FLAG_NONE, 0xff, surfaceRay(p, n, sun.xyz, 8192.));
-    while(q.Proceed()) {}
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            if (dxrCandidateOpaque(
+                    q.CandidateInstanceID(),
+                    q.CandidatePrimitiveIndex(),
+                    q.CandidateTriangleBarycentrics())) {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
     return q.CommittedStatus() == COMMITTED_NOTHING ? 1. : 0.;
 }
 
 float3 rayEnvironment(float3 ray) {
-    if(ray.y < 0.) return float3(.105,.115,.125) * (.3 + saturate(sun.y));
-    if(lighting.y != 0xffffffff) return skyLookup(ray);
-    return lerp(float3(.86,1.04,1.23), float3(.105,.35,.84), saturate(2.3*ray.y));
+    if (v04Views.z != 0xffffffff) return sampleEnv(ray, 0.0);
+    if (ray.y < 0.) return float3(.105, .115, .125) * (.3 + saturate(sun.y));
+    if (lighting.y != 0xffffffff) return skyLookup(ray);
+    return lerp(float3(.86, 1.04, 1.23), float3(.105, .35, .84), saturate(2.3 * ray.y));
 }
 
 // One specular bounce. Fetch the actual hit triangle, its material and its
@@ -41,37 +77,64 @@ float3 rayEnvironment(float3 ray) {
 // visibility ray; it does not recursively launch another reflection.
 float3 rayReflection(float3 p, float3 n, float3 v, float roughness, float3 daylight) {
     float3 r = reflect(-v, n);
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(rayScene, RAY_FLAG_NONE, 0xff, surfaceRay(p, n, r, 4096.));
-    while(q.Proceed()) {}
-    if(q.CommittedStatus() == COMMITTED_NOTHING) return rayEnvironment(r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            if (dxrCandidateOpaque(
+                    q.CandidateInstanceID(),
+                    q.CandidatePrimitiveIndex(),
+                    q.CandidateTriangleBarycentrics())) {
+                q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    if (q.CommittedStatus() == COMMITTED_NOTHING) return rayEnvironment(r);
 
     Instance hit = instances[q.CommittedInstanceID()];
     DrawRange draw = hit.nearMesh;
-    uint first = draw.first + 3*q.CommittedPrimitiveIndex();
+    uint first = draw.first + 3u * q.CommittedPrimitiveIndex();
     Vertex a = vertices[draw.base + rayIndices[first]];
-    Vertex b = vertices[draw.base + rayIndices[first+1]];
-    Vertex c = vertices[draw.base + rayIndices[first+2]];
+    Vertex b = vertices[draw.base + rayIndices[first + 1u]];
+    Vertex c = vertices[draw.base + rayIndices[first + 2u]];
     float2 bc = q.CommittedTriangleBarycentrics();
-    float3 w = float3(1.-bc.x-bc.y, bc);
-    float3 localNormal = (w.x*a.normal + w.y*b.normal + w.z*c.normal) / hit.scale;
+    float3 w = float3(1. - bc.x - bc.y, bc);
+    float3 localNormal = (w.x * a.normal + w.y * b.normal + w.z * c.normal) / hit.scale;
     float3 normal = quatRotate(hit.rotation, localNormal);
     normal *= rsqrt(max(1.e-16, dot(normal, normal)));
-    if(dot(normal, r)>0.) normal = -normal;
+    if (dot(normal, r) > 0.) normal = -normal;
+
     Material mat = materials[bindings[hit.materialOffset + a.primitive]];
-    float3 color = hit.tint * mat.factor.rgb;
+    float2 uv0 = a.uv0 * w.x + b.uv0 * w.y + c.uv0 * w.z;
+    float2 uv1 = a.uv1 * w.x + b.uv1 * w.y + c.uv1 * w.z;
+    float3 color = hit.tint * mat.baseColorFactor.rgb;
     float distance = q.CommittedRayT();
-    if(mat.tex != 0xffffffff) {
-        Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.tex)];
-        SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(mat.smp)];
-        float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
-        float mip = log2(1.+distance*(.005+.06*roughness));
+    float mip = log2(1. + distance * (.005 + .06 * roughness));
+    if (mat.baseTex != 0xffffffff) {
+        Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.baseTex)];
+        SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(mat.baseSmp)];
+        float2 uv = selectUv(mat.uvSets, 0u, uv0, uv1);
         color *= tex.SampleLevel(smp, uv, mip).rgb;
     }
-    float3 surface = q.WorldRayOrigin() + distance*r + sceneOrigin();
-    float diffuse = saturate(dot(normal,sun.xyz));
-    if(diffuse>0.) diffuse *= raySun(surface, normal);
-    float3 ambient = lerp(float3(.15,.135,.12),float3(.38,.48,.64),saturate(.5+.5*normal.y));
-    float3 radiance = color * (ambient + daylight*(diffuse/PI)*(1.-mat.metallic));
+    float metallic = mat.pbrParams.x;
+    if (mat.mrTex != 0xffffffff) {
+        Texture2D<float4> mrTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.mrTex)];
+        SamplerState mrSmp = SamplerDescriptorHeap[NonUniformResourceIndex(mat.mrSmp)];
+        float2 mrUv = selectUv(mat.uvSets, 1u, uv0, uv1);
+        metallic *= mrTex.SampleLevel(mrSmp, mrUv, mip).b;
+    }
+    metallic = saturate(metallic);
+    float3 emissive = mat.emissiveAndCutoff.rgb;
+    if (mat.emissiveTex != 0xffffffff) {
+        Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.emissiveTex)];
+        SamplerState emSmp = SamplerDescriptorHeap[NonUniformResourceIndex(mat.emissiveSmp)];
+        float2 emUv = selectUv(mat.uvSets, 4u, uv0, uv1);
+        emissive *= emTex.SampleLevel(emSmp, emUv, mip).rgb;
+    }
+    float3 surface = q.WorldRayOrigin() + distance * r + sceneOrigin();
+    float diffuse = saturate(dot(normal, sun.xyz));
+    if (diffuse > 0.) diffuse *= raySun(surface, normal);
+    float3 ambient = lerp(float3(.15, .135, .12), float3(.38, .48, .64), saturate(.5 + .5 * normal.y));
+    float3 radiance = color * (ambient + daylight * (diffuse / PI) * (1. - metallic)) + emissive;
     return eye.w > 0. ? aerial(radiance, r, distance) : radiance;
 }

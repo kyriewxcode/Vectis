@@ -1,11 +1,11 @@
 //! M1 shared protocol contracts for KDL world validation, incremental baking,
 //! immutable snapshots, lossless `entity_id` picking, spatial queries, and inspection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use vectis_math::{Aabb64, ChunkCoord, DVec3, Obb64, OrthoCamera, Quat};
+use vectis_math::{Aabb64, Camera, ChunkCoord, DVec3, Obb64, OrthoCamera, Projection, Quat, Vec3};
 
 use crate::{
     identity_rotation_xyzw, is_identity_rotation, AdapterInfo, AdapterSelection, DxcToolInfo,
@@ -113,18 +113,293 @@ pub enum DiagnosticChannel {
     OverdrawLod,
 }
 
-/// Camera configuration for offscreen view capture.
+/// Extra V0.4 linear HDR / lighting decomposition diagnostic channel names.
+pub const EXTRA_DIAGNOSTIC_CHANNELS: &[&str] = &[
+    "hdr",
+    "direct",
+    "ambient",
+    "reflection",
+    "emissive",
+    "ao",
+];
+
+/// Valid V0.4 shading modes.
+pub const SHADING_MODES: &[&str] = &["pbr", "pure_texture"];
+
+/// Perspective camera specification for V0.4+ offscreen views (Right-handed, Y-up, Reversed-Z).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PerspectiveCamera {
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    #[serde(default = "default_camera_up")]
+    pub up: [f32; 3],
+    pub fov_y_deg: f32,
+    #[serde(default = "default_camera_near")]
+    pub near: f32,
+    #[serde(default = "default_camera_far")]
+    pub far: f32,
+}
+
+fn default_camera_up() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_camera_near() -> f32 {
+    0.25
+}
+
+fn default_camera_far() -> f32 {
+    8192.0
+}
+
+/// Valid placeholder ortho camera used only when JSON specifies `perspective_camera` without legacy `camera`.
+pub fn default_compat_ortho_camera() -> OrthoCamera {
+    OrthoCamera::top_down(0.0, 50.0, 0.0, 24.0, 24.0, 0.25, 1000.0)
+}
+
+impl PerspectiveCamera {
+    pub fn new(eye: [f64; 3], target: [f64; 3], fov_y_deg: f32) -> Self {
+        Self {
+            eye,
+            target,
+            up: default_camera_up(),
+            fov_y_deg,
+            near: default_camera_near(),
+            far: default_camera_far(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), crate::ProtocolError> {
+        let bad = |msg: &str| crate::ProtocolError::new(crate::ErrorCode::InvalidArgument, msg);
+        if !self.eye.iter().all(|v| v.is_finite()) || !self.target.iter().all(|v| v.is_finite()) {
+            return Err(bad("perspective_camera eye/target must be finite"));
+        }
+        if !self.up.iter().all(|v| v.is_finite()) {
+            return Err(bad("perspective_camera up must be finite"));
+        }
+        if !self.fov_y_deg.is_finite() || self.fov_y_deg <= 0.0 || self.fov_y_deg >= 180.0 {
+            return Err(bad(
+                "perspective_camera fov_y_deg must be finite and in (0, 180)",
+            ));
+        }
+        if !self.near.is_finite()
+            || !self.far.is_finite()
+            || self.near <= 0.0
+            || self.far <= self.near
+        {
+            return Err(bad(
+                "perspective_camera requires finite 0 < near < far",
+            ));
+        }
+        let diff = DVec3::from_array(self.target) - DVec3::from_array(self.eye);
+        let fwd_len = diff.length();
+        if !fwd_len.is_finite() || fwd_len <= 1e-9 {
+            return Err(bad(
+                "perspective_camera target must differ from eye",
+            ));
+        }
+        let fwd = Vec3::new(
+            (diff.x / fwd_len) as f32,
+            (diff.y / fwd_len) as f32,
+            (diff.z / fwd_len) as f32,
+        );
+        let up = Vec3::new(self.up[0], self.up[1], self.up[2]);
+        let axis = fwd.cross(up).length();
+        if !axis.is_finite() || axis <= 1e-6 {
+            return Err(bad(
+                "perspective_camera forward and up vectors must be non-parallel",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Convert to [`vectis_math::Camera`] matching DX12 Reversed-Z viewport projection.
+    pub fn to_math_camera(&self, width: u32, height: u32) -> Result<Camera, crate::ProtocolError> {
+        self.validate()?;
+        if width == 0 || height == 0 {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                "viewport width and height must be positive",
+            ));
+        }
+        let eye = DVec3::from_array(self.eye);
+        let target = DVec3::from_array(self.target);
+        let diff = target - eye;
+        let len = diff.length();
+        let forward = Vec3::new(
+            (diff.x / len) as f32,
+            (diff.y / len) as f32,
+            (diff.z / len) as f32,
+        )
+        .normalize();
+        let up = Vec3::new(self.up[0], self.up[1], self.up[2]).normalize();
+        let aspect = (width as f32) / (height as f32);
+        Ok(Camera {
+            position: eye,
+            forward,
+            up,
+            near: self.near,
+            far: self.far,
+            projection: Projection::Perspective {
+                vertical_fov_deg: self.fov_y_deg,
+                aspect,
+            },
+        })
+    }
+}
+
+pub fn validate_render_v04_fields(
+    prefix: &str,
+    exposure: Option<f32>,
+    shading_mode: Option<&str>,
+    extra_channels: &[String],
+) -> Result<(), crate::ProtocolError> {
+    if let Some(exp) = exposure {
+        if !exp.is_finite() || exp <= 0.0 {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                format!("{prefix}exposure must be finite and > 0.0, got {exp}"),
+            ));
+        }
+    }
+    if let Some(mode) = shading_mode {
+        if !SHADING_MODES.contains(&mode) {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                format!(
+                    "{prefix}shading_mode '{mode}' is invalid (expected one of: {})",
+                    SHADING_MODES.join(", ")
+                ),
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for ch in extra_channels {
+        if !EXTRA_DIAGNOSTIC_CHANNELS.contains(&ch.as_str()) {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                format!(
+                    "{prefix}extra_channels contains unknown channel '{ch}' (expected one of: {})",
+                    EXTRA_DIAGNOSTIC_CHANNELS.join(", ")
+                ),
+            ));
+        }
+        if !seen.insert(ch.as_str()) {
+            return Err(crate::ProtocolError::new(
+                crate::ErrorCode::InvalidArgument,
+                format!("{prefix}extra_channels contains duplicate channel '{ch}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Camera and render-option configuration for offscreen view capture.
+///
+/// Keeps legacy `OrthoCamera` 100% JSON-backwards-compatible while supporting V0.4
+/// `perspective_camera` and per-view HDR/PBR/FXAA/extra-channel overrides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureViewRequest {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_compat_ortho_camera")]
     pub camera: OrthoCamera,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perspective_camera: Option<PerspectiveCamera>,
     pub channels: Vec<DiagnosticChannel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fxaa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdri_path: Option<String>,
+}
+
+impl CaptureViewRequest {
+    pub fn ortho(
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        camera: OrthoCamera,
+        channels: Vec<DiagnosticChannel>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            height,
+            camera,
+            perspective_camera: None,
+            channels,
+            extra_channels: Vec::new(),
+            exposure: None,
+            shading_mode: None,
+            fxaa: None,
+            hdri_path: None,
+        }
+    }
+
+    pub fn perspective(
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        perspective_camera: PerspectiveCamera,
+        channels: Vec<DiagnosticChannel>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            height,
+            camera: default_compat_ortho_camera(),
+            perspective_camera: Some(perspective_camera),
+            channels,
+            extra_channels: Vec::new(),
+            exposure: None,
+            shading_mode: None,
+            fxaa: None,
+            hdri_path: None,
+        }
+    }
+
+    /// Resolve effective camera (`perspective_camera` when present, otherwise legacy `OrthoCamera`).
+    pub fn effective_camera(&self) -> Result<Camera, crate::ProtocolError> {
+        if let Some(ref p) = self.perspective_camera {
+            p.to_math_camera(self.width, self.height)
+        } else {
+            Ok(Camera::from(self.camera))
+        }
+    }
+
+    pub fn validate_v04(&self, index: usize) -> Result<(), crate::ProtocolError> {
+        if let Some(ref p) = self.perspective_camera {
+            p.validate().map_err(|mut e| {
+                e.message = format!("views[{index}].{}", e.message);
+                e
+            })?;
+        }
+        validate_render_v04_fields(
+            &format!("views[{index}]."),
+            self.exposure,
+            self.shading_mode.as_deref(),
+            &self.extra_channels,
+        )
+    }
+}
+
+/// Validate V0.4 extensions on a slice of [`CaptureViewRequest`] (call alongside [`crate::validate_views`]).
+pub fn validate_v04_views(views: &[CaptureViewRequest]) -> Result<(), crate::ProtocolError> {
+    for (i, v) in views.iter().enumerate() {
+        v.validate_v04(i)?;
+    }
+    Ok(())
 }
 
 /// Requested quality settings. Actual hardware selection is recorded per view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderOptions {
     pub mesh_shaders: bool,
@@ -134,6 +409,16 @@ pub struct RenderOptions {
     pub hi_z: bool,
     pub shadows: bool,
     pub physical_sky: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fxaa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdri_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_channels: Vec<String>,
 }
 
 impl Default for RenderOptions {
@@ -146,6 +431,11 @@ impl Default for RenderOptions {
             hi_z: false,
             shadows: false,
             physical_sky: false,
+            exposure: None,
+            shading_mode: None,
+            fxaa: None,
+            hdri_path: None,
+            extra_channels: Vec::new(),
         }
     }
 }
@@ -155,14 +445,31 @@ impl RenderOptions {
         *self == Self::default()
     }
 
-    pub fn validate(self) -> Result<(), crate::ProtocolError> {
+    pub fn effective_exposure(&self) -> f32 {
+        self.exposure.unwrap_or(1.0)
+    }
+
+    pub fn effective_shading_mode(&self) -> &str {
+        self.shading_mode.as_deref().unwrap_or("pbr")
+    }
+
+    pub fn effective_fxaa(&self) -> bool {
+        self.fxaa.unwrap_or(false)
+    }
+
+    pub fn validate(&self) -> Result<(), crate::ProtocolError> {
         if self.mesh_budget == 0 {
             return Err(crate::ProtocolError::new(
                 crate::ErrorCode::InvalidArgument,
                 "rendering.mesh_budget must be positive",
             ));
         }
-        Ok(())
+        validate_render_v04_fields(
+            "rendering.",
+            self.exposure,
+            self.shading_mode.as_deref(),
+            &self.extra_channels,
+        )
     }
 }
 
@@ -308,8 +615,13 @@ pub struct ViewManifest {
     pub snapshot_id: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_compat_ortho_camera")]
     pub camera: OrthoCamera,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perspective_camera: Option<PerspectiveCamera>,
     pub channels: BTreeMap<DiagnosticChannel, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_channels: BTreeMap<String, PathBuf>,
     /// Dense short ID (`"1"..="N"`) -> persistent `EntityId`. `0` always denotes background.
     pub short_id_to_entity: BTreeMap<String, String>,
     /// Renderer-selected feature flags and any hardware fallback reasons.
@@ -322,6 +634,15 @@ impl ViewManifest {
         self.short_id_to_entity
             .get(&short_id.to_string())
             .map(String::as_str)
+    }
+
+    /// Resolve effective camera (`perspective_camera` when present, otherwise legacy `OrthoCamera`).
+    pub fn effective_camera(&self) -> Result<Camera, crate::ProtocolError> {
+        if let Some(ref p) = self.perspective_camera {
+            p.to_math_camera(self.width, self.height)
+        } else {
+            Ok(Camera::from(self.camera))
+        }
     }
 }
 
@@ -482,6 +803,73 @@ pub struct PickRequest {
     pub field_path: Option<String>,
 }
 
+/// Sampled texture slot provenance reported by M23 pixel-to-material tracing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PickTextureSlotProvenance {
+    /// glTF texture slot name (`"baseColorTexture"`, `"metallicRoughnessTexture"`,
+    /// `"normalTexture"`, `"occlusionTexture"`, `"emissiveTexture"`).
+    pub slot: String,
+    /// Relative texture URI from the source glTF file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uri: Option<String>,
+    /// Resolved filesystem path of the source texture when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<PathBuf>,
+    /// Content-addressed baked texture SHA-256 hash.
+    pub texture_hash: String,
+    /// Color space (`"srgb"` or `"linear"`).
+    pub color_space: String,
+    /// UV channel index (`0` or `1`).
+    pub tex_coord: u32,
+    /// Interpolated UV coordinate used to sample this slot (`[u, v]`).
+    pub uv: [f32; 2],
+    /// Integer texel coordinate sampled after applying wrap mode (`[tx, ty]`).
+    pub texel_xy: [u32; 2],
+    /// Texture dimensions (`[width, height]`).
+    pub dimensions: [u32; 2],
+    /// Explicit channel semantics (e.g. `"R=occlusion, G=roughness, B=metallic"`).
+    pub channel_roles: String,
+    /// Sampled raw RGBA8 texel bytes (`[r, g, b, a]`).
+    pub sampled_rgba8: [u8; 4],
+    /// Decoded linear floating-point RGBA values (IEC 61966-2-1 sRGB EOTF on RGB when `srgb`).
+    pub decoded_linear: [f32; 4],
+}
+
+/// M23 pixel-to-material, UV, texture channel, and KDL layer provenance for a picked pixel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialProvenance {
+    pub asset: String,
+    pub geometry_hash: String,
+    pub submesh_index: usize,
+    pub triangle_index: u32,
+    pub material_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_name: Option<String>,
+    pub alpha_mode: String,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub base_color_factor: [f32; 4],
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub emissive_strength: f32,
+    /// Exact ray-triangle hit point in 64-bit world meters.
+    pub world_hit_position: DVec3,
+    /// Interpolated UV0 at the hit point.
+    pub uv0: [f32; 2],
+    /// Interpolated UV1 at the hit point.
+    pub uv1: [f32; 2],
+    /// Active texture slots with source URIs, channel roles, and sampled texel readbacks.
+    pub textures: Vec<PickTextureSlotProvenance>,
+    /// KDL source provenance for the entity's `asset` binding (identifying active override layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_provenance: Option<SourceLocation>,
+    /// True if the entity's `asset` KDL file changed on disk since `world_revision` was baked.
+    pub asset_source_stale: bool,
+}
+
 /// Result of `vectis_pick`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PickResult {
@@ -502,6 +890,9 @@ pub struct PickResult {
     pub provenance: Option<SourceLocation>,
     /// True if the file on disk has been modified since `world_revision` was baked.
     pub source_stale: bool,
+    /// Optional M23 pixel-to-material, texture, UV, and channel provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_provenance: Option<MaterialProvenance>,
 }
 
 /// Spatial query kinds supported on a published snapshot.
@@ -609,4 +1000,103 @@ pub struct InspectResult {
     pub resident_chunks: Vec<ChunkCoord>,
     pub entities: Vec<InspectedEntity>,
     pub world_globals: Vec<InspectedField>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_ortho_view_and_render_options_json_backwards_compatible() {
+        let legacy_view_json = serde_json::json!({
+            "name": "top_down",
+            "width": 512,
+            "height": 512,
+            "camera": {
+                "position": { "x": 10.0, "y": 50.0, "z": 20.0 },
+                "forward": { "x": 0.0, "y": -1.0, "z": 0.0 },
+                "up": { "x": 0.0, "y": 0.0, "z": -1.0 },
+                "ortho_width": 24.0,
+                "ortho_height": 24.0,
+                "near_plane": 1.0,
+                "far_plane": 100.0
+            },
+            "channels": ["rgb", "entity_id"]
+        });
+        let req: CaptureViewRequest =
+            serde_json::from_value(legacy_view_json).expect("decode legacy ortho view");
+        assert!(req.perspective_camera.is_none());
+        assert!(req.extra_channels.is_empty());
+        assert!(req.exposure.is_none());
+        assert!(req.shading_mode.is_none());
+        assert!(req.fxaa.is_none());
+        assert!(req.hdri_path.is_none());
+        crate::validate_views(std::slice::from_ref(&req)).unwrap();
+        validate_v04_views(std::slice::from_ref(&req)).unwrap();
+        let cam = req.effective_camera().unwrap();
+        assert!(matches!(cam.projection, Projection::Ortho { .. }));
+
+        let legacy_opts: RenderOptions =
+            serde_json::from_str(r#"{"shadows":true}"#).expect("decode legacy RenderOptions");
+        assert!(legacy_opts.shadows);
+        assert_eq!(legacy_opts.effective_exposure(), 1.0);
+        assert_eq!(legacy_opts.effective_shading_mode(), "pbr");
+        assert!(!legacy_opts.effective_fxaa());
+        legacy_opts.validate().unwrap();
+    }
+
+    #[test]
+    fn perspective_view_and_v04_options_roundtrip_and_validate() {
+        let persp_json = serde_json::json!({
+            "name": "cam_street_corner_8m",
+            "width": 1920,
+            "height": 1080,
+            "perspective_camera": {
+                "eye": [0.0, 1.5, 8.0],
+                "target": [0.0, 0.75, 0.0],
+                "up": [0.0, 1.0, 0.0],
+                "fov_y_deg": 50.0,
+                "near": 0.25,
+                "far": 200.0
+            },
+            "channels": ["rgb", "entity_id"],
+            "extra_channels": ["hdr", "direct", "ambient", "reflection", "emissive", "ao"],
+            "exposure": 2.0,
+            "shading_mode": "pure_texture",
+            "fxaa": true,
+            "hdri_path": "artifacts/v04/assets/downloaded/hdri/bistro.hdr"
+        });
+        let req: CaptureViewRequest =
+            serde_json::from_value(persp_json).expect("decode perspective view");
+        crate::validate_views(std::slice::from_ref(&req)).unwrap();
+        validate_v04_views(std::slice::from_ref(&req)).unwrap();
+        let cam = req.effective_camera().unwrap();
+        match cam.projection {
+            Projection::Perspective {
+                vertical_fov_deg,
+                aspect,
+            } => {
+                assert!((vertical_fov_deg - 50.0).abs() < 1e-6);
+                assert!((aspect - 1920.0 / 1080.0).abs() < 1e-5);
+            }
+            other => panic!("expected Perspective projection, got {other:?}"),
+        }
+
+        // Invalid shading mode / exposure / extra channel rejected.
+        let mut bad = req.clone();
+        bad.shading_mode = Some("wireframe_invalid".to_string());
+        assert!(validate_v04_views(&[bad]).is_err());
+
+        let mut bad_exp = req.clone();
+        bad_exp.exposure = Some(0.0);
+        assert!(validate_v04_views(&[bad_exp]).is_err());
+
+        let mut bad_ch = req.clone();
+        bad_ch.extra_channels = vec!["hdr".to_string(), "bogus".to_string()];
+        assert!(validate_v04_views(&[bad_ch]).is_err());
+
+        let mut bad_cam = req;
+        bad_cam.perspective_camera.as_mut().unwrap().fov_y_deg = 180.0;
+        assert!(validate_v04_views(&[bad_cam]).is_err());
+    }
 }

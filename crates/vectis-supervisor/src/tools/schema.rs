@@ -86,6 +86,18 @@ fn view() -> Value {
             "far_plane",
         ],
     );
+    let arr3 = json!({"type":"array","minItems":3,"maxItems":3,"items":number()});
+    let persp = object(
+        json!({
+            "eye": arr3,
+            "target": arr3,
+            "up": def(arr3, json!([0.0, 1.0, 0.0])),
+            "fov_y_deg": {"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
+            "near": def(positive.clone(), json!(0.25)),
+            "far": def(positive.clone(), json!(8192.0))
+        }),
+        &["eye", "target", "fov_y_deg"],
+    );
     let mut channels = list(
         one(&[
             "rgb",
@@ -99,11 +111,26 @@ fn view() -> Value {
         1,
     );
     channels["uniqueItems"] = json!(true);
-    object(
-        json!({"name":{"type":"string","minLength":1,"maxLength":128},"camera":cam,
-        "width":int(1,8192),"height":int(1,8192),"channels":channels}),
-        &["name", "camera", "width", "height", "channels"],
-    )
+    let mut extra_channels = list(one(vectis_protocol::EXTRA_DIAGNOSTIC_CHANNELS), 0);
+    extra_channels["uniqueItems"] = json!(true);
+    let mut schema = object(
+        json!({
+            "name": {"type":"string","minLength":1,"maxLength":128},
+            "camera": cam,
+            "perspective_camera": persp,
+            "width": int(1, 8192),
+            "height": int(1, 8192),
+            "channels": channels,
+            "extra_channels": extra_channels,
+            "exposure": positive,
+            "shading_mode": one(vectis_protocol::SHADING_MODES),
+            "fxaa": flag(false),
+            "hdri_path": string()
+        }),
+        &["name", "width", "height", "channels"],
+    );
+    schema["anyOf"] = json!([{"required":["camera"]},{"required":["perspective_camera"]}]);
+    schema
 }
 fn adapter() -> Value {
     let id = object(
@@ -130,6 +157,9 @@ fn weather() -> Value {
     schema
 }
 fn rendering() -> Value {
+    let positive = json!({"type":"number","exclusiveMinimum":0});
+    let mut extra_channels = list(one(vectis_protocol::EXTRA_DIAGNOSTIC_CHANNELS), 0);
+    extra_channels["uniqueItems"] = json!(true);
     object(
         json!({
             "mesh_shaders": flag(false),
@@ -138,7 +168,12 @@ fn rendering() -> Value {
             "dxr": flag(false),
             "hi_z": flag(false),
             "shadows": flag(false),
-            "physical_sky": flag(false)
+            "physical_sky": flag(false),
+            "exposure": positive,
+            "shading_mode": one(vectis_protocol::SHADING_MODES),
+            "fxaa": flag(false),
+            "hdri_path": string(),
+            "extra_channels": extra_channels
         }),
         &[],
     )
@@ -254,7 +289,7 @@ fn contract() -> Vec<Value> {
         {"if":{"required":["replay_build_dir"]},"then":{"required":["action"],"properties":{"action":{"const":"replay"}}}}
     ]);
     register("camera_capture","Append an atomic batch to a retained snapshot. Release drops only render assets. Replay creates a new snapshot from the original build and log. Expire ends access.",capture);
-    register("pick","Resolve a top-left integer pixel using the specified snapshot and view. Returns field value, source span and source_stale.",
+    register("pick","Resolve a top-left integer pixel using the specified snapshot and view. Returns field value, source span, source_stale, and M23 pixel-to-material/texture/UV/channel provenance.",
         object(json!({"snapshot_root":string(),"snapshot_id":id,"view_id":string(),"x":int(0,u32::MAX as u64),
             "y":int(0,u32::MAX as u64),"field_path":string()}),&["snapshot_root","snapshot_id","view_id","x","y"]));
     let mut spatial = object(

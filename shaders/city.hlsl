@@ -9,8 +9,26 @@ struct Instance {
     DrawRange nearMesh, farMesh;
     float4 rotation;
 };
-struct Vertex { float3 position, normal; float2 uv; uint primitive; };
-struct Material { float4 factor; float metallic, roughness; uint tex, smp; };
+// 60-byte GPU vertex matching vectis-render::scene::Vertex and VMS2 meshlet clusters.
+struct Vertex {
+    float3 position;
+    float3 normal;
+    float4 tangent;
+    float2 uv0;
+    float2 uv1;
+    uint primitive;
+};
+// 96-byte 16-byte-aligned glTF 2.0 PBR material matching vectis-render::scene::Material.
+static const uint MAT_FLAG_ALPHA_MASK = 1u;
+static const uint MAT_FLAG_DOUBLE_SIDED = 2u;
+struct Material {
+    float4 baseColorFactor;
+    float4 emissiveAndCutoff; // xyz = emissiveFactor * emissiveStrength, w = alphaCutoff
+    float4 pbrParams;         // x = metallic, y = roughness, z = normalScale, w = occlusionStrength
+    uint baseTex, baseSmp, mrTex, mrSmp;
+    uint normalTex, normalSmp, occTex, occSmp;
+    uint emissiveTex, emissiveSmp, uvSets, flags;
+};
 struct Command {
     uint slot, lod;
     uint count, instances, first;
@@ -28,6 +46,8 @@ cbuffer View : register(b0) {
     float4 oldRows[4], eyeShift; // current eye in the previous frame, history usable
     uint4 hiz; // occluder depth SRV and pyramid level count
     uint4 weather;
+    uint4 v04Views; // hdr SRV, fxaaSrc SRV, env SRV, env sampler
+    uint4 v04Flags; // shadingMode (0=pbr, 1=pure_texture), fxaa sampler, envMaxMip, dxrHasMask
 };
 cbuffer Root : register(b1) {uint drawSlot, drawLod;};
 StructuredBuffer<Instance> instances : register(t0);
@@ -265,255 +285,381 @@ float3x3 quatToMat3(float4 q) {
     );
 }
 
+float2 selectUv(uint uvSets, uint slotIndex, float2 uv0, float2 uv1) {
+    uint sel = (uvSets >> (slotIndex * 2u)) & 3u;
+    return sel == 1u ? uv1 : uv0;
+}
+
+float3 fallbackTangent(float3 n) {
+    float3 helper = abs(n.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 t = helper - n * dot(n, helper);
+    return t * rsqrt(max(dot(t, t), 1e-16));
+}
+
+// Strict glTF 2.0 alphaMode == "MASK" discard test: alpha < alphaCutoff discards,
+// alpha == alphaCutoff (e.g. 153/255 == 0.6f) is KEPT.
+void alphaMaskDiscard(Material m, float2 uv0, float2 uv1) {
+    if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u) {
+        float alpha = m.baseColorFactor.a;
+        if (m.baseTex != 0xffffffff) {
+            Texture2D<float4> img = ResourceDescriptorHeap[NonUniformResourceIndex(m.baseTex)];
+            SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(m.baseSmp)];
+            float2 uv = selectUv(m.uvSets, 0u, uv0, uv1);
+            alpha *= img.Sample(smp, uv).a;
+        }
+        if (alpha < m.emissiveAndCutoff.w) {
+            discard;
+        }
+    }
+}
+
 struct SunVertex {
-    float4 clip:SV_Position;
-    float4 edges:SV_ClipDistance0;
+    float4 clip : SV_Position;
+    float4 edges : SV_ClipDistance0;
+    float2 uv0 : TEXCOORD0;
+    float2 uv1 : TEXCOORD1;
+    nointerpolation uint mid : MATERIAL;
 };
-SunVertex SunVS(uint id:SV_VertexID) {
-    Instance inst=instances[drawSlot];
-    uint level=drawLod>>1;
-    uint first=(drawLod&1)?inst.farMesh.base:inst.nearMesh.base;
-    float3 p=origins[inst.chunk].xyz+(inst.position+quatRotate(inst.rotation,vertices[first+id].position*inst.scale));
-    float2 xy=lightClip(p,level);
+SunVertex SunVS(uint id : SV_VertexID) {
+    Instance inst = instances[drawSlot];
+    uint level = drawLod >> 1;
+    uint first = (drawLod & 1) ? inst.farMesh.base : inst.nearMesh.base;
+    Vertex v = vertices[first + id];
+    float3 p = origins[inst.chunk].xyz + (inst.position + quatRotate(inst.rotation, v.position * inst.scale));
+    float2 xy = lightClip(p, level);
     SunVertex o;
-    o.edges=float4(1+xy,1-xy);
-    o.clip=float4(0.5*xy+(tileOrigin(level)-0.5)*float2(1,-1),lightDepth(p),1);
+    o.edges = float4(1 + xy, 1 - xy);
+    o.clip = float4(0.5 * xy + (tileOrigin(level) - 0.5) * float2(1, -1), lightDepth(p), 1);
+    o.uv0 = v.uv0;
+    o.uv1 = v.uv1;
+    o.mid = bindings[inst.materialOffset + v.primitive];
     return o;
 }
-
-float visibilityPCF(float3 p,float3 n,uint level) {
-    float stepSize=cascades[level].w;
-    float facing=saturate(dot(n,sun.xyz));
-    float3 receiver=p+n*((1.25-facing)*stepSize);
-    float2 xy=lightClip(receiver,level);
-    float2 px=(tileOrigin(level)+xy*float2(.5,-.5)+.5)*lighting.w-.5;
-    float compare=lightDepth(receiver)+stepSize*(.45+1.5*(1.-facing))/32768.;
-    Texture2D<float> atlas=ResourceDescriptorHeap[lighting.x];
-    // Separable tent footprint. Keep the kernel inside the chosen tile.
-    int2 center=int2(floor(px+.5));
-    float2 f=px-center;
-    float value=0;
-    [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++){
-        float2 weight=1.5-abs(float2(x,y)-f);
-        float closest=atlas.Load(int3(center+int2(x,y),0));
-        value+=weight.x*weight.y*(compare>=closest);
-    }
-    return value/((2.5-abs(f.x))*(2.5-abs(f.y)));
+void SunPS(SunVertex i) {
+    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
 }
 
-float sunlight(float3 p,float3 n) {
-    if(lighting.x==0xffffffff)return 1;
-    float2 uv=lightPoint(p);
-    [unroll] for(uint level=0;level<4;level++) {
-        float2 a=abs(uv-cascades[level].xy)*cascades[level].z;
-        float m=max(a.x,a.y);
-        if(m<.985) {
-            float visibility=visibilityPCF(p,n,level);
-            if(m>.87) {
-                float next=1;
-                if(level<3) next=visibilityPCF(p,n,level+1);
-                visibility=lerp(visibility,next,smoothstep(.87,.985,m));
+static const float PI = 3.14159265;
+
+// 5x5 rotated Gaussian-weighted PCF clamped strictly within the cascade's atlas tile.
+float visibilityPCF(float3 p, float3 n, uint level, float2 screenPos) {
+    float stepSize = cascades[level].w;
+    float facing = saturate(dot(n, sun.xyz));
+    float3 receiver = p + n * ((1.25 - facing) * stepSize);
+    float2 xy = lightClip(receiver, level);
+    int2 tileMin = int2(tileOrigin(level)) * int(lighting.w);
+    int2 tileMax = tileMin + int2(int(lighting.w) - 1, int(lighting.w) - 1);
+    float2 px = (tileOrigin(level) + xy * float2(0.5, -0.5) + 0.5) * float(lighting.w) - 0.5;
+    float compare = lightDepth(receiver) + stepSize * (0.45 + 1.5 * (1.0 - facing)) / 32768.0;
+    Texture2D<float> atlas = ResourceDescriptorHeap[lighting.x];
+    // Deterministic screen-space Interleaved Gradient Noise rotation (parity across all GPU paths).
+    float ign = frac(52.9829189 * frac(dot(floor(screenPos), float2(0.06711056, 0.00583715))));
+    float angle = ign * (2.0 * PI);
+    float sA, cA;
+    sincos(angle, sA, cA);
+    float2x2 rot = float2x2(cA, -sA, sA, cA);
+    float value = 0.0;
+    float wSum = 0.0;
+    [unroll] for (int y = -2; y <= 2; ++y) {
+        [unroll] for (int x = -2; x <= 2; ++x) {
+            float2 grid = float2(x, y);
+            float w = exp(-0.28 * dot(grid, grid));
+            float2 off = mul(rot, grid * 0.62);
+            int2 coord = clamp(int2(floor(px + off + 0.5)), tileMin, tileMax);
+            float closest = atlas.Load(int3(coord, 0));
+            value += w * (compare >= closest ? 1.0 : 0.0);
+            wSum += w;
+        }
+    }
+    return value / max(wSum, 1e-6);
+}
+
+float sunlight(float3 p, float3 n, float2 screenPos) {
+    if (lighting.x == 0xffffffff) return 1.0;
+    float2 uv = lightPoint(p);
+    [unroll] for (uint level = 0; level < 4; level++) {
+        float2 a = abs(uv - cascades[level].xy) * cascades[level].z;
+        float m = max(a.x, a.y);
+        if (m < 0.985) {
+            float visibility = visibilityPCF(p, n, level, screenPos);
+            if (m > 0.87) {
+                float next = 1.0;
+                if (level < 3) next = visibilityPCF(p, n, level + 1, screenPos);
+                visibility = lerp(visibility, next, smoothstep(0.87, 0.985, m));
             }
             return visibility;
         }
     }
-    return 1;
+    return 1.0;
 }
 
 struct Interpolants {
     float4 clip : SV_Position;
     float3 world : WORLD;
     float3 normal : NORMAL;
-    float2 uv : TEXCOORD0;
+    float4 tangent : TANGENT;
+    float2 uv0 : TEXCOORD0;
+    float2 uv1 : TEXCOORD1;
     nointerpolation uint mid : MATERIAL;
     nointerpolation uint sid : ENTITY;
     nointerpolation float3 tint : COLOR;
 };
 
 Interpolants transformVertex(Instance inst, Vertex v) {
-    float3 rel=origins[inst.chunk].xyz+(inst.position+quatRotate(inst.rotation,v.position*inst.scale));
-    float4 p=float4(rel,1);
+    float3 rel = origins[inst.chunk].xyz + (inst.position + quatRotate(inst.rotation, v.position * inst.scale));
+    float4 p = float4(rel, 1);
     Interpolants o;
-    o.clip=float4(dot(rows[0],p),dot(rows[1],p),dot(rows[2],p),dot(rows[3],p));
-    o.world=rel;
-    o.normal=normalize(quatRotate(inst.rotation,v.normal/inst.scale));
-    o.uv=v.uv;
-    o.mid=bindings[inst.materialOffset+v.primitive];
-    o.sid=inst.shortId;
-    o.tint=inst.tint;
+    o.clip = float4(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p), dot(rows[3], p));
+    o.world = rel;
+    float3 nRaw = quatRotate(inst.rotation, v.normal / inst.scale);
+    o.normal = nRaw * rsqrt(max(dot(nRaw, nRaw), 1e-16));
+    float3 tRaw = quatRotate(inst.rotation, v.tangent.xyz * inst.scale);
+    float tLen2 = dot(tRaw, tRaw);
+    o.tangent = float4(tLen2 > 1e-16 ? tRaw * rsqrt(tLen2) : fallbackTangent(o.normal), v.tangent.w < 0.0 ? -1.0 : 1.0);
+    o.uv0 = v.uv0;
+    o.uv1 = v.uv1;
+    o.mid = bindings[inst.materialOffset + v.primitive];
+    o.sid = inst.shortId;
+    o.tint = inst.tint;
     return o;
 }
 
 Interpolants VS(uint id : SV_VertexID) {
-    Instance inst=instances[drawSlot];
+    Instance inst = instances[drawSlot];
     // SV_VertexID is the index value. The IA base vertex shifts bound vertex
     // streams only, so account for the base explicitly in manual vertex fetch.
-    uint baseVertex=drawLod==0 ? inst.nearMesh.base : inst.farMesh.base;
-    return transformVertex(inst,vertices[baseVertex+id]);
+    uint baseVertex = drawLod == 0 ? inst.nearMesh.base : inst.farMesh.base;
+    return transformVertex(inst, vertices[baseVertex + id]);
 }
 
 #if defined(VECTIS_MESH)
 #include "mesh.hlsli"
 #endif
 
-// Count rasterized fragments before depth. This pass binds no DSV or color target.
-void CountPS(Interpolants i) {
-    uint2 p=uint2(i.clip.xy);
-    fragments.InterlockedAdd(4*(p.y*counts.z+p.x),1);
+// Depth-only pass with alpha-MASK discard (used by Hi-Z early depth & Depth-only captures).
+void MaskDepthPS(Interpolants i) {
+    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
 }
 
-static const float PI=3.14159265;
+// Count rasterized fragments before depth, respecting alpha-MASK holes.
+void CountPS(Interpolants i) {
+    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
+    uint2 p = uint2(i.clip.xy);
+    fragments.InterlockedAdd(4 * (p.y * counts.z + p.x), 1);
+}
+
 // Single scattering in two exponential layers. Distances here are kilometres.
 // A low-resolution sky-view LUT is computed once per frame in linear HDR.
-static const float Planet=6360.;
-static const float Top=6460.;
-static const float3 BetaR=float3(.005802,.013558,.033100);
-static const float BetaM=.0042;
-float throughShell(float3 p,float3 d) {
-    float k=dot(p,d);
-    return sqrt(max(0.,k*k+(Top*Top-dot(p,p))))-k;
+static const float Planet = 6360.;
+static const float Top = 6460.;
+static const float3 BetaR = float3(.005802, .013558, .033100);
+static const float BetaM = .0042;
+float throughShell(float3 p, float3 d) {
+    float k = dot(p, d);
+    return sqrt(max(0., k * k + (Top * Top - dot(p, p)))) - k;
 }
 float2 density(float3 p) {
-    float altitude=max(length(p)-Planet,0.);
-    return exp(-altitude/float2(8.,1.2));
+    float altitude = max(length(p) - Planet, 0.);
+    return exp(-altitude / float2(8., 1.2));
 }
 float3 transmittance(float2 optical) {
-    return exp(-BetaR*optical.x-BetaM*1.1*optical.y);
+    return exp(-BetaR * optical.x - BetaM * 1.1 * optical.y);
 }
-float3 integrateSky(float3 ray,float3 dir) {
-    float3 origin=float3(0,Planet+clamp(eye.y*.001,.002,32.),0);
-    float limit=throughShell(origin,ray);
-    float2 viewOD=0;
-    float3 air=0;
-    float3 mist=0;
-    float t=0;
-    [loop] for(uint i=1;i<=16;i++){
-        float end=limit*(i*i/256.);
-        float3 p=origin+ray*(.5*(t+end));
-        float2 segment=density(p)*(end-t);
-        float k=dot(p,dir);
-        bool occluded=k<0 && k*k>dot(p,p)-Planet*Planet;
-        if(!occluded) {
-            float dist=throughShell(p,dir);
-            float2 sunOD=0;
-            float u=0;
-            [loop] for(uint j=1;j<=8;j++){
-                float next=dist*(j*j/64.);
-                sunOD+=density(p+dir*(.5*(next+u)))*(next-u);
-                u=next;
+float3 integrateSky(float3 ray, float3 dir) {
+    float3 origin = float3(0, Planet + clamp(eye.y * .001, .002, 32.), 0);
+    float limit = throughShell(origin, ray);
+    float2 viewOD = 0;
+    float3 air = 0;
+    float3 mist = 0;
+    float t = 0;
+    [loop] for (uint i = 1; i <= 16; i++) {
+        float end = limit * (i * i / 256.);
+        float3 p = origin + ray * (.5 * (t + end));
+        float2 segment = density(p) * (end - t);
+        float k = dot(p, dir);
+        bool occluded = k < 0 && k * k > dot(p, p) - Planet * Planet;
+        if (!occluded) {
+            float dist = throughShell(p, dir);
+            float2 sunOD = 0;
+            float u = 0;
+            [loop] for (uint j = 1; j <= 8; j++) {
+                float next = dist * (j * j / 64.);
+                sunOD += density(p + dir * (.5 * (next + u))) * (next - u);
+                u = next;
             }
-            float3 light=transmittance(viewOD+.5*segment+sunOD);
-            air+=light*segment.x;
-            mist+=light*segment.y;
+            float3 light = transmittance(viewOD + .5 * segment + sunOD);
+            air += light * segment.x;
+            mist += light * segment.y;
         }
-        viewOD+=segment;
-        t=end;
+        viewOD += segment;
+        t = end;
     }
-    float cosA=clamp(dot(ray,dir),-1.,1.);
-    float phaseR=3.*(1.+cosA*cosA)/(16.*PI);
-    float g=.76;
-    float phaseM=(1.-g*g)/(4.*PI*pow(max(.01,1.+g*g-2.*g*cosA),1.5));
-    return 22.*(BetaR*air*phaseR+BetaM*mist*phaseM);
+    float cosA = clamp(dot(ray, dir), -1., 1.);
+    float phaseR = 3. * (1. + cosA * cosA) / (16. * PI);
+    float g = .76;
+    float phaseM = (1. - g * g) / (4. * PI * pow(max(.01, 1. + g * g - 2. * g * cosA), 1.5));
+    return 22. * (BetaR * air * phaseR + BetaM * mist * phaseM);
 }
 
 [numthreads(8,8,1)]
-void Atmosphere(uint3 i:SV_DispatchThreadID) {
-    RWTexture2D<float4> radiance=ResourceDescriptorHeap[lighting.z];
-    uint w,h;
-    radiance.GetDimensions(w,h);
-    if(i.x>=w||i.y>=h)return;
-    float2 uv=float2(i.xy)/float2(w-1,h-1);
-    float y=uv.y*uv.y;
-    float az=uv.x*PI;
-    float3 ray=float3(cos(az)*sqrt(1-y*y),y,sin(az)*sqrt(1-y*y));
-    float3 direction=float3(length(sun.xz),sun.y,0);
-    radiance[i.xy]=float4(integrateSky(ray,direction),1);
+void Atmosphere(uint3 i : SV_DispatchThreadID) {
+    RWTexture2D<float4> radiance = ResourceDescriptorHeap[lighting.z];
+    uint w, h;
+    radiance.GetDimensions(w, h);
+    if (i.x >= w || i.y >= h) return;
+    float2 uv = float2(i.xy) / float2(w - 1, h - 1);
+    float y = uv.y * uv.y;
+    float az = uv.x * PI;
+    float3 ray = float3(cos(az) * sqrt(1 - y * y), y, sin(az) * sqrt(1 - y * y));
+    float3 direction = float3(length(sun.xz), sun.y, 0);
+    radiance[i.xy] = float4(integrateSky(ray, direction), 1);
 }
 
 float3 skyLookup(float3 ray) {
-    Texture2D<float4> skyTable=ResourceDescriptorHeap[lighting.y];
-    uint w,h;
-    skyTable.GetDimensions(w,h);
-    float cosA=dot(ray.xz,sun.xz)/max(1e-6,length(ray.xz)*length(sun.xz));
-    float2 pos=float2(acos(clamp(cosA,-1.,1.))/PI,sqrt(saturate(ray.y)))*float2(w-1,h-1);
-    int2 i=min(int2(pos),int2(w-2,h-2));
-    float2 t=pos-i;
-    return lerp(lerp(skyTable.Load(int3(i,0)).rgb,skyTable.Load(int3(i+int2(1,0),0)).rgb,t.x),
-        lerp(skyTable.Load(int3(i+int2(0,1),0)).rgb,skyTable.Load(int3(i+1,0)).rgb,t.x),t.y);
+    Texture2D<float4> skyTable = ResourceDescriptorHeap[lighting.y];
+    uint w, h;
+    skyTable.GetDimensions(w, h);
+    float cosA = dot(ray.xz, sun.xz) / max(1e-6, length(ray.xz) * length(sun.xz));
+    float2 pos = float2(acos(clamp(cosA, -1., 1.)) / PI, sqrt(saturate(ray.y))) * float2(w - 1, h - 1);
+    int2 i = min(int2(pos), int2(w - 2, h - 2));
+    float2 t = pos - i;
+    return lerp(lerp(skyTable.Load(int3(i, 0)).rgb, skyTable.Load(int3(i + int2(1, 0), 0)).rgb, t.x),
+        lerp(skyTable.Load(int3(i + int2(0, 1), 0)).rgb, skyTable.Load(int3(i + 1, 0)).rgb, t.x), t.y);
+}
+
+float2 dirToEquirectUv(float3 d) {
+    float3 n = normalize(d);
+    float u = atan2(n.z, n.x) / (2.0 * PI) + 0.5;
+    float v = acos(clamp(n.y, -1.0, 1.0)) / PI;
+    return float2(u, v);
+}
+
+float3 sampleEnv(float3 d, float mip) {
+    Texture2D<float4> envTex = ResourceDescriptorHeap[v04Views.z];
+    SamplerState envSmp = SamplerDescriptorHeap[v04Views.w];
+    return envTex.SampleLevel(envSmp, dirToEquirectUv(d), mip).rgb;
 }
 
 #include "weather.hlsli"
 
-float3 aerial(float3 surface,float3 ray,float distance) {
-    if(lighting.y==0xffffffff)
-        return lerp(surface,float3(.86,1.04,1.23),1.-exp(-distance*.0007));
+float3 aerial(float3 surface, float3 ray, float distance) {
+    if (lighting.y == 0xffffffff)
+        return lerp(surface, float3(.86, 1.04, 1.23), 1. - exp(-distance * .0007));
     // The sky table integrates to space. A finite, downward-looking segment
     // does not receive the whole horizon's forward-scattered solar radiance.
     // Approximate the urban aerosol column using density at mid-segment height.
-    float d=max(distance,0.);
-    float column=d*exp(-max(0.,eye.y+ray.y*.5*d)/1200.);
-    float3 horizon=skyLookup(ray);
-    float luminance=dot(horizon,float3(.2126,.7152,.0722));
-    float3 scattered=horizon/(1.+luminance*1.15);
-    float3 haze=lerp(scattered,horizon,smoothstep(2000.,12000.,d));
-    float3 atten=exp(-column*float3(.000185,.000206,.000245));
-    return lerp(haze,surface,atten);
+    float d = max(distance, 0.);
+    float column = d * exp(-max(0., eye.y + ray.y * .5 * d) / 1200.);
+    float3 horizon = skyLookup(ray);
+    float luminance = dot(horizon, float3(.2126, .7152, .0722));
+    float3 scattered = horizon / (1. + luminance * 1.15);
+    float3 haze = lerp(scattered, horizon, smoothstep(2000., 12000., d));
+    float3 atten = exp(-column * float3(.000185, .000206, .000245));
+    return lerp(haze, surface, atten);
 }
 
 float3 toSrgb(float3 c) {
-    c=saturate(c);
-    return select(c<=0.0031308,12.92*c,1.055*pow(c,1./2.4)-0.055);
+    c = saturate(c);
+    return select(c <= 0.0031308, 12.92 * c, 1.055 * pow(c, 1. / 2.4) - 0.055);
 }
 float3 tone(float3 c) {
-    c=max(c*sun.w,0.);
-    return toSrgb((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14));
+    c = max(c * sun.w, 0.);
+    return toSrgb((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
 }
+
 #ifdef VECTIS_DXR
 #include "raytracing.hlsli"
 #endif
 
-float3 shade(float3 base, float metallic,float roughness, float3 n,float3 v,float3 p) {
-    float3 l=sun.xyz;
-    float3 h=(l+v)*rsqrt(max(dot(l+v,l+v),1e-8));
-    float nl=saturate(dot(n,l)),nv=max(saturate(dot(n,v)),0.001);
-    float nh=saturate(dot(n,h)),vh=saturate(dot(v,h));
-    float a=max(roughness*roughness,0.0025),a2=a*a;
-    float denom=nh*nh*(a2-1)+1;
-    float D=a2/(PI*max(denom*denom,1e-11));
-    float G=0.5/max(nl*sqrt(nv*nv*(1-a2)+a2)+nv*sqrt(nl*nl*(1-a2)+a2),0.0001);
-    float3 f0=lerp(float3(0.04,0.04,0.04),base,metallic);
-    float3 F=f0+(1-f0)*pow(1-vh,5);
-    float3 diffuse=base*(1-metallic)*(1-F)/PI;
-    float3 ambient=lerp(float3(.15,.135,.12),float3(.38,.48,.64),saturate(.5+.5*n.y));
+struct ShadeTerms {
+    float3 direct;
+    float3 ambient;
+    float3 reflection;
+    float3 emissive;
+};
+
+ShadeTerms shade(
+    float3 base,
+    float metallic,
+    float roughness,
+    float ao,
+    float3 emissive,
+    float specAaVar,
+    float3 n,
+    float3 v,
+    float3 p,
+    float2 screenPos
+) {
+    float3 l = sun.xyz;
+    float3 h = (l + v) * rsqrt(max(dot(l + v, l + v), 1e-8));
+    float nl = saturate(dot(n, l)), nv = max(saturate(dot(n, v)), 0.001);
+    float nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
+    float a = max(roughness * roughness, 0.0025);
+    float a2 = clamp(a * a + specAaVar, 6.25e-6, 1.0);
+    float denom = nh * nh * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * max(denom * denom, 1e-11));
+    float G = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.0001);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
+    float3 F = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    float3 diffuse = base * (1.0 - metallic) * (1.0 - F) / PI;
+
+    float3 hemiAmbient = lerp(float3(.15, .135, .12), float3(.38, .48, .64), saturate(.5 + .5 * n.y));
 #ifdef VECTIS_DXR
-    float visibility=nl>0.?raySun(p,n):1.;
+    float visibility = nl > 0. ? raySun(p, n) : 1.;
 #else
-    float visibility=nl>0.?sunlight(p,n):1.;
+    float visibility = nl > 0. ? sunlight(p, n, screenPos) : 1.;
 #endif
-    visibility*=cloudShadow(p);
-    float3 daylight=float3(3.75,3.4,3.05);
-    if(lighting.y!=0xffffffff) {
-        float t=smoothstep(.03,.77,l.y);
-        daylight=lerp(float3(4.2,1.27,.55),float3(4.1,3.66,3.25),t)*smoothstep(-.01,.12,l.y);
-        ambient*=float3(.72,.83,.96)*(.12+.88*smoothstep(-.04,.33,l.y));
+    visibility *= cloudShadow(p);
+
+    float3 daylight = float3(3.75, 3.4, 3.05);
+    if (lighting.y != 0xffffffff) {
+        float t = smoothstep(.03, .77, l.y);
+        daylight = lerp(float3(4.2, 1.27, .55), float3(4.1, 3.66, 3.25), t) * smoothstep(-.01, .12, l.y);
+        hemiAmbient *= float3(.72, .83, .96) * (.12 + .88 * smoothstep(-.04, .33, l.y));
+    } else {
+        // Keep el=0 (l.y==0) at full strength for V0.2 horizontal-sun tests while
+        // smoothly zeroing direct sun when strictly below the horizon (e.g. night tests).
+        daylight *= smoothstep(-0.08, -0.001, l.y);
     }
+
+    float3 diffuseEnv = hemiAmbient;
+    float3 reflected;
+    if (v04Views.z != 0xffffffff) {
+        float maxMip = float(v04Flags.z);
+        float3 rawDiff = sampleEnv(n, max(maxMip - 2.0, 0.0));
+        diffuseEnv = (rawDiff / (1.0 + rawDiff / 2.5)) * (0.65 / PI);
+        float3 rDir = reflect(-v, n);
+        float3 rawSpec = sampleEnv(rDir, roughness * maxMip);
+        float specCap = lerp(24.0, 1.8, roughness * roughness);
+        float3 envSpec = rawSpec / (1.0 + rawSpec / specCap);
+        float3 fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow(1.0 - nv, 5.0);
+        float envAtten = lerp(1.0, 0.45, roughness * roughness);
+        reflected = envSpec * fresnel * envAtten;
+    } else {
+        reflected = hemiAmbient * f0 * 0.45;
+    }
+
 #ifdef VECTIS_DXR
-    float3 reflected=ambient*f0*.45;
-    float strength=1.-smoothstep(.12,.9,roughness);
-    if(strength>0. && dot(n,v)>0.) {
-        float3 fresnel=f0+(max(1.-roughness,f0)-f0)*pow(1.-nv,5);
-        reflected=lerp(reflected,rayReflection(p,n,v,roughness,daylight)*fresnel,strength);
+    float strength = 1. - smoothstep(.12, .9, roughness);
+    if (strength > 0. && dot(n, v) > 0.) {
+        float3 fresnel = f0 + (max(1. - roughness, f0) - f0) * pow(1. - nv, 5.);
+        reflected = lerp(reflected, rayReflection(p, n, v, roughness, daylight) * fresnel, strength);
     }
-    return (diffuse+F*D*G)*nl*visibility*daylight+ambient*base*(1.-metallic)+reflected;
-#else
-    return (diffuse+F*D*G)*nl*visibility*daylight+ambient*(base*(1-metallic)+f0*.45);
 #endif
+
+    ShadeTerms outTerms;
+    outTerms.direct = (diffuse + F * D * G) * nl * visibility * daylight;
+    // Per glTF 2.0 / M21 contract: effective AO modulates indirect diffuse ambient ONLY.
+    outTerms.ambient = diffuseEnv * base * (1.0 - metallic) * ao;
+    outTerms.reflection = reflected;
+    outTerms.emissive = emissive;
+    return outTerms;
 }
 
-#if defined(RGB) || defined(ID) || defined(ALBEDO) || defined(NORMALS)
+#if defined(HDR) || defined(ID) || defined(ALBEDO) || defined(NORMALS) || defined(DIRECT) || defined(AMBIENT) || defined(REFLECTION) || defined(EMISSIVE) || defined(AO)
 struct Output {
-#ifdef RGB
-    float4 rgb : RGB;
+#ifdef HDR
+    float4 hdr : HDR;
 #endif
 #ifdef ID
     uint sid : ID;
@@ -524,105 +670,372 @@ struct Output {
 #ifdef NORMALS
     float4 normal : NORMALS;
 #endif
+#ifdef DIRECT
+    float4 direct : DIRECT;
+#endif
+#ifdef AMBIENT
+    float4 ambient : AMBIENT;
+#endif
+#ifdef REFLECTION
+    float4 reflection : REFLECTION;
+#endif
+#ifdef EMISSIVE
+    float4 emissive : EMISSIVE;
+#endif
+#ifdef AO
+    float ao : AO;
+#endif
 };
-Output PS(Interpolants i) {
-    Output o;
-    Material m=materials[i.mid];
-    float3 base=m.factor.rgb*i.tint;
-    if(m.tex!=0xffffffff) {
-        Texture2D<float4> image=ResourceDescriptorHeap[NonUniformResourceIndex(m.tex)];
-        SamplerState smp=SamplerDescriptorHeap[NonUniformResourceIndex(m.smp)];
-        base*=image.Sample(smp,i.uv).rgb;
+
+Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
+    Output o = (Output)0;
+    Material m = materials[i.mid];
+    float3 base = m.baseColorFactor.rgb * i.tint;
+    float alpha = m.baseColorFactor.a;
+    if (m.baseTex != 0xffffffff) {
+        Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(m.baseTex)];
+        SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(m.baseSmp)];
+        float2 baseUv = selectUv(m.uvSets, 0u, i.uv0, i.uv1);
+        float4 s = image.Sample(smp, baseUv);
+        base *= s.rgb;
+        alpha *= s.a;
     }
-    float3 n=normalize(i.normal);
-#ifdef RGB
-    float3 v=lodConfig.w==1 ? normalize(-i.world) : -planes[4].xyz;
-    float3 color=shade(base,m.metallic,m.roughness,n,v,i.world);
-    if(eye.w>0 && lodConfig.w==1) {
-        color=aerial(color,-v,length(i.world));
+    if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u && alpha < m.emissiveAndCutoff.w) {
+        discard;
     }
-    color=cloudySky(color,-v,lodConfig.w==1 ? 0 : i.world+v*dot(i.world,-v),max(0.,dot(i.world,-v)),i.clip.xy);
-    o.rgb=float4(tone(color),1);
+
+    // Reconstruct world-space shading normal (OpenGL +Y tangent space, T.w handedness, double-sided flip).
+    float3 geomN = i.normal * rsqrt(max(dot(i.normal, i.normal), 1e-16));
+    float3 tOrth = i.tangent.xyz - geomN * dot(geomN, i.tangent.xyz);
+    float tLen2 = dot(tOrth, tOrth);
+    float3 T = tLen2 > 1e-12 ? tOrth * rsqrt(tLen2) : fallbackTangent(geomN);
+    float3 B = cross(geomN, T) * (i.tangent.w < 0.0 ? -1.0 : 1.0);
+    if (!isFrontFace && (m.flags & MAT_FLAG_DOUBLE_SIDED) != 0u) {
+        geomN = -geomN;
+        T = -T;
+        B = -B;
+    }
+    float3 n = geomN;
+    if (m.normalTex != 0xffffffff) {
+        Texture2D<float4> normImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.normalTex)];
+        SamplerState normSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.normalSmp)];
+        float2 normUv = selectUv(m.uvSets, 2u, i.uv0, i.uv1);
+        float3 nTs = normImg.Sample(normSmp, normUv).xyz * 2.0 - 1.0;
+        nTs.xy *= m.pbrParams.z;
+        float3 worldN = nTs.x * T + nTs.y * B + nTs.z * geomN;
+        float wLen2 = dot(worldN, worldN);
+        n = wLen2 > 1e-12 ? worldN * rsqrt(wLen2) : geomN;
+    }
+
+    // Geometric specular AA: zero effect on flat cards where ddx(n)==0 && ddy(n)==0.
+    float3 dndu = ddx(n);
+    float3 dndv = ddy(n);
+    float specAaVar = min(0.5 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.18);
+
+    float ao = 1.0;
+    if (m.occTex != 0xffffffff) {
+        Texture2D<float4> occImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.occTex)];
+        SamplerState occSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.occSmp)];
+        float2 occUv = selectUv(m.uvSets, 3u, i.uv0, i.uv1);
+        float occSample = occImg.Sample(occSmp, occUv).r;
+        ao = lerp(1.0, occSample, saturate(m.pbrParams.w));
+    }
+
+#if defined(HDR) || defined(DIRECT) || defined(AMBIENT) || defined(REFLECTION) || defined(EMISSIVE)
+    ShadeTerms terms;
+    float3 hdrColor;
+    if (v04Flags.x == 1u) {
+        // PureTextureUnlit: pure linear baseColor, zero sun/shadow/fog/clouds/exposure/tonemap.
+        terms.direct = 0.0;
+        terms.ambient = 0.0;
+        terms.reflection = 0.0;
+        terms.emissive = base;
+        hdrColor = base;
+    } else {
+        float metallic = m.pbrParams.x;
+        float roughness = m.pbrParams.y;
+        if (m.mrTex != 0xffffffff) {
+            Texture2D<float4> mrImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.mrTex)];
+            SamplerState mrSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.mrSmp)];
+            float2 mrUv = selectUv(m.uvSets, 1u, i.uv0, i.uv1);
+            float4 mrSample = mrImg.Sample(mrSmp, mrUv);
+            roughness *= mrSample.g;
+            metallic *= mrSample.b;
+        }
+        metallic = saturate(metallic);
+        roughness = saturate(roughness);
+
+        float3 emissive = m.emissiveAndCutoff.rgb;
+        if (m.emissiveTex != 0xffffffff) {
+            Texture2D<float4> emImg = ResourceDescriptorHeap[NonUniformResourceIndex(m.emissiveTex)];
+            SamplerState emSmp = SamplerDescriptorHeap[NonUniformResourceIndex(m.emissiveSmp)];
+            float2 emUv = selectUv(m.uvSets, 4u, i.uv0, i.uv1);
+            emissive *= emImg.Sample(emSmp, emUv).rgb;
+        }
+
+        float3 v = lodConfig.w == 1 ? normalize(-i.world) : -planes[4].xyz;
+        terms = shade(base, metallic, roughness, ao, emissive, specAaVar, n, v, i.world, i.clip.xy);
+        hdrColor = terms.direct + terms.ambient + terms.reflection + terms.emissive;
+        if (eye.w > 0 && lodConfig.w == 1) {
+            hdrColor = aerial(hdrColor, -v, length(i.world));
+        }
+        hdrColor = cloudySky(
+            hdrColor,
+            -v,
+            lodConfig.w == 1 ? 0 : i.world + v * dot(i.world, -v),
+            max(0., dot(i.world, -v)),
+            i.clip.xy
+        );
+    }
+#endif
+
+#ifdef HDR
+    o.hdr = float4(hdrColor, 1.0);
 #endif
 #ifdef ID
-    o.sid=i.sid;
+    o.sid = i.sid;
 #endif
 #ifdef ALBEDO
-    o.albedo=float4(base,1);
+    o.albedo = float4(base, 1.0);
 #endif
 #ifdef NORMALS
-    o.normal=float4(n,1);
+    o.normal = float4(n, 1.0);
+#endif
+#ifdef DIRECT
+    o.direct = float4(terms.direct, 1.0);
+#endif
+#ifdef AMBIENT
+    #ifdef AO_IN_AMBIENT
+    o.ambient = float4(terms.ambient, ao);
+    #else
+    o.ambient = float4(terms.ambient, 1.0);
+    #endif
+#endif
+#ifdef REFLECTION
+    o.reflection = float4(terms.reflection, 1.0);
+#endif
+#ifdef EMISSIVE
+    o.emissive = float4(terms.emissive, 1.0);
+#endif
+#ifdef AO
+    o.ao = ao;
 #endif
     return o;
 }
 #endif
 
-float4 SkyVS(uint i:SV_VertexID):SV_Position {
-    return float4(float2((i<<1)&2,i&2)*2-1,0,1);
+float4 SkyVS(uint i : SV_VertexID) : SV_Position {
+    return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1);
 }
 // Antialiased pavement and road paint in meters. This is a visual ground
 // only. It contributes neither a fabricated entity ID nor an occluding depth.
-float band(float d,float halfWidth,float pixel) {
-    return 1.-smoothstep(halfWidth-pixel,halfWidth+pixel,abs(d));
+float band(float d, float halfWidth, float pixel) {
+    return 1. - smoothstep(halfWidth - pixel, halfWidth + pixel, abs(d));
 }
-float3 streetSurface(float2 xz,float2 avenue,float2 aa) {
-    bool alongX=avenue.y<avenue.x;
-    float crossRoad=min(avenue.x,avenue.y);
-    float along=max(avenue.x,avenue.y);
-    float pixel=max(aa.x,aa.y)*.56;
-    float distanceFade=1.-smoothstep(1.,6.,pixel);
-    float3 asphalt=float3(.062,.074,.084);
-    float3 cement=float3(.268,.28,.274);
-    float2 paver=abs(frac(xz/2.+.5)-.5)*2.;
-    float joint=band(min(paver.x,paver.y),.018,pixel);
-    cement*=1.-joint*.22*(1.-smoothstep(.14,.55,pixel));
-    float curb=band(crossRoad-6.34,.18,pixel);
-    float3 surface=lerp(cement,asphalt,band(crossRoad,6.1,pixel));
-    surface+=curb*.105*distanceFade;
-    float dash=abs(frac((alongX?xz.x:xz.y)/6.+.5)-.5)*6.;
-    float lane=band(crossRoad-3.,.075,pixel)*band(dash,1.25,pixel);
-    float edge=band(crossRoad-5.75,.085,pixel);
-    float outside=smoothstep(9.-pixel,9.+pixel,along);
-    float stripe=abs(frac(crossRoad+.5)-.5);
-    float crossing=band(along-7.65,1.,pixel)*band(stripe,.23,pixel)*band(crossRoad,5.75,pixel);
-    float paint=saturate(crossing+max(edge,lane)*outside);
-    float fine=1.-smoothstep(.13,.62,pixel);
-    surface=lerp(surface,float3(.71,.70,.63),paint*fine);
-    float center=band(crossRoad-.135,.055,pixel);
-    return lerp(surface,float3(.92,.55,.13),center*outside*fine);
+float3 streetSurface(float2 xz, float2 avenue, float2 aa) {
+    bool alongX = avenue.y < avenue.x;
+    float crossRoad = min(avenue.x, avenue.y);
+    float along = max(avenue.x, avenue.y);
+    float pixel = max(aa.x, aa.y) * .56;
+    float distanceFade = 1. - smoothstep(1., 6., pixel);
+    float3 asphalt = float3(.062, .074, .084);
+    float3 cement = float3(.268, .28, .274);
+    float2 paver = abs(frac(xz / 2. + .5) - .5) * 2.;
+    float joint = band(min(paver.x, paver.y), .018, pixel);
+    cement *= 1. - joint * .22 * (1. - smoothstep(.14, .55, pixel));
+    float curb = band(crossRoad - 6.34, .18, pixel);
+    float3 surface = lerp(cement, asphalt, band(crossRoad, 6.1, pixel));
+    surface += curb * .105 * distanceFade;
+    float dash = abs(frac((alongX ? xz.x : xz.y) / 6. + .5) - .5) * 6.;
+    float lane = band(crossRoad - 3., .075, pixel) * band(dash, 1.25, pixel);
+    float edge = band(crossRoad - 5.75, .085, pixel);
+    float outside = smoothstep(9. - pixel, 9. + pixel, along);
+    float stripe = abs(frac(crossRoad + .5) - .5);
+    float crossing = band(along - 7.65, 1., pixel) * band(stripe, .23, pixel) * band(crossRoad, 5.75, pixel);
+    float paint = saturate(crossing + max(edge, lane) * outside);
+    float fine = 1. - smoothstep(.13, .62, pixel);
+    surface = lerp(surface, float3(.71, .70, .63), paint * fine);
+    float center = band(crossRoad - .135, .055, pixel);
+    return lerp(surface, float3(.92, .55, .13), center * outside * fine);
 }
-// Analytic display background, deliberately excluded from depth and object attachments.
-float4 SkyPS(float4 p:SV_Position):SV_Target0 {
-    float2 ndc=float2(2,-2)*p.xy/counts.zw+float2(-1,1);
-    float3 offset=ndc.x*rightRay.xyz+ndc.y*upRay.xyz;
-    float3 ray=normalize(planes[4].xyz+offset*lodConfig.w);
-    float3 pos=eye.xyz+offset*(1-lodConfig.w);
-    float3 sky=lerp(float3(.86,1.04,1.23),float3(.105,.35,.84),saturate(2.3*ray.y));
-    sky+=float3(1,.78,.4)*pow(saturate(dot(ray,sun.xyz)),128);
-    float dist=pos.y/max(-ray.y,1e-5);
-    float2 xz=pos.xz+ray.xz*dist;
-    float2 cell=abs(frac(xz/16+.5)-.5)*16;
-    float2 aa=max(fwidth(xz),0.01);
-    float grid=saturate(1.-min(cell.x/aa.x,cell.y/aa.y));
-    float2 avenue=abs(frac(xz/256+.5)-.5)*256;
-    float road=1.-smoothstep(4.2,5.2,min(avenue.x,avenue.y));
-    float3 ground=lerp(float3(.49,.5,.46)*(1-.12*grid),float3(.19,.215,.22),road);
-    if(lighting.y!=0xffffffff) {
-        sky=skyLookup(ray);
-        sky+=float3(14,11,7)*smoothstep(.999979,.999992,dot(ray,sun.xyz))*smoothstep(-.015,0.,ray.y);
-        ground=streetSurface(xz,avenue,aa);
-        float light=smoothstep(.015,.32,sun.y);
-        ground*=lerp(float3(.34,.26,.27),float3(1.09,1.03,.94),light);
+// Analytic / HDRI display background written in pre-exposure linear HDR.
+// Alpha is 0.0 to distinguish background from covered entity pixels (alpha == 1.0).
+float4 SkyPS(float4 p : SV_Position) : SV_Target0 {
+    float2 ndc = float2(2, -2) * p.xy / counts.zw + float2(-1, 1);
+    float3 offset = ndc.x * rightRay.xyz + ndc.y * upRay.xyz;
+    float3 ray = normalize(planes[4].xyz + offset * lodConfig.w);
+    if (v04Views.z != 0xffffffff && lighting.y == 0xffffffff) {
+        return float4(sampleEnv(ray, 0.0), 0.0);
     }
-    if(ray.y<0 && pos.y>=0) {
-        float3 rel=ray*dist+offset*(1-lodConfig.w);
-        float visibility=sunlight(rel,float3(0,1,0));
-        visibility*=cloudShadow(rel);
-        ground*=lerp(float3(.19,.25,.38),float3(1,1,1),visibility);
-        sky=lighting.y!=0xffffffff?aerial(ground,ray,dist):lerp(ground,sky,1.-exp(-dist*0.0007));
+    float3 pos = eye.xyz + offset * (1 - lodConfig.w);
+    float3 sky = lerp(float3(.86, 1.04, 1.23), float3(.105, .35, .84), saturate(2.3 * ray.y));
+    sky += float3(1, .78, .4) * pow(saturate(dot(ray, sun.xyz)), 128);
+    float dist = pos.y / max(-ray.y, 1e-5);
+    float2 xz = pos.xz + ray.xz * dist;
+    float2 cell = abs(frac(xz / 16 + .5) - .5) * 16;
+    float2 aa = max(fwidth(xz), 0.01);
+    float grid = saturate(1. - min(cell.x / aa.x, cell.y / aa.y));
+    float2 avenue = abs(frac(xz / 256 + .5) - .5) * 256;
+    float road = 1. - smoothstep(4.2, 5.2, min(avenue.x, avenue.y));
+    float3 ground = lerp(float3(.49, .5, .46) * (1 - .12 * grid), float3(.19, .215, .22), road);
+    if (lighting.y != 0xffffffff) {
+        sky = skyLookup(ray);
+        sky += float3(14, 11, 7) * smoothstep(.999979, .999992, dot(ray, sun.xyz)) * smoothstep(-.015, 0., ray.y);
+        ground = streetSurface(xz, avenue, aa);
+        float light = smoothstep(.015, .32, sun.y);
+        ground *= lerp(float3(.34, .26, .27), float3(1.09, 1.03, .94), light);
     }
-    sky=cloudySky(sky,ray,offset*(1-lodConfig.w),ray.y<0 && pos.y>=0 ? dist : 50000.,p.xy);
-    return float4(tone(sky),1);
+    if (ray.y < 0 && pos.y >= 0) {
+        float3 rel = ray * dist + offset * (1 - lodConfig.w);
+        float visibility = sunlight(rel, float3(0, 1, 0), p.xy);
+        visibility *= cloudShadow(rel);
+        ground *= lerp(float3(.19, .25, .38), float3(1, 1, 1), visibility);
+        sky = lighting.y != 0xffffffff ? aerial(ground, ray, dist) : lerp(ground, sky, 1. - exp(-dist * 0.0007));
+    }
+    sky = cloudySky(sky, ray, offset * (1 - lodConfig.w), ray.y < 0 && pos.y >= 0 ? dist : 50000., p.xy);
+    return float4(sky, 0.0);
+}
+
+// Post-pass 1: pre-exposure linear HDR -> exposure -> Narkowicz ACES -> IEC sRGB.
+// In PureTextureUnlit mode (v04Flags.x == 1), bypasses exposure and ACES completely.
+float4 TonemapPS(float4 p : SV_Position) : SV_Target0 {
+    Texture2D<float4> hdrTex = ResourceDescriptorHeap[v04Views.x];
+    float4 hdr = hdrTex.Load(int3(int2(p.xy), 0));
+    float3 outRgb;
+    if (v04Flags.x == 1u) {
+        outRgb = hdr.a <= 0.0
+            ? float3(16.0 / 255.0, 24.0 / 255.0, 40.0 / 255.0)
+            : toSrgb(saturate(hdr.rgb));
+    } else if (eye.w == 0.0 && hdr.a <= 0.0) {
+        outRgb = float3(16.0 / 255.0, 24.0 / 255.0, 40.0 / 255.0);
+    } else {
+        outRgb = tone(hdr.rgb);
+    }
+#ifdef FXAA_LUMA
+    float luma = dot(outRgb, float3(0.299, 0.587, 0.114));
+    return float4(outRgb, luma);
+#else
+    return float4(outRgb, 1.0);
+#endif
+}
+
+// Post-pass 2 (opt-in --fxaa): FXAA 3.11 Quality (12-step PC preset) reading sRGB+luma.
+float4 FxaaPS(float4 p : SV_Position) : SV_Target0 {
+    Texture2D<float4> src = ResourceDescriptorHeap[v04Views.y];
+    SamplerState smp = SamplerDescriptorHeap[v04Flags.y];
+    float2 invRes = 1.0 / float2(counts.zw);
+    float2 uv = p.xy * invRes;
+
+    float4 rgbyM = src.SampleLevel(smp, uv, 0.0);
+    float lumaM = rgbyM.a;
+    float lumaS = src.SampleLevel(smp, uv + float2(0.0, invRes.y), 0.0).a;
+    float lumaN = src.SampleLevel(smp, uv - float2(0.0, invRes.y), 0.0).a;
+    float lumaE = src.SampleLevel(smp, uv + float2(invRes.x, 0.0), 0.0).a;
+    float lumaW = src.SampleLevel(smp, uv - float2(invRes.x, 0.0), 0.0).a;
+
+    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float lumaRange = lumaMax - lumaMin;
+
+    static const float EDGE_THRESHOLD_MIN = 0.0625;
+    static const float EDGE_THRESHOLD_MAX = 0.125;
+    static const float SUBPIXEL_QUALITY = 0.75;
+
+    if (lumaRange < max(EDGE_THRESHOLD_MIN, lumaMax * EDGE_THRESHOLD_MAX)) {
+        return float4(rgbyM.rgb, 1.0);
+    }
+
+    float lumaNW = src.SampleLevel(smp, uv + float2(-invRes.x, -invRes.y), 0.0).a;
+    float lumaNE = src.SampleLevel(smp, uv + float2( invRes.x, -invRes.y), 0.0).a;
+    float lumaSW = src.SampleLevel(smp, uv + float2(-invRes.x,  invRes.y), 0.0).a;
+    float lumaSE = src.SampleLevel(smp, uv + float2( invRes.x,  invRes.y), 0.0).a;
+
+    float lumaNS = lumaN + lumaS;
+    float lumaWE = lumaW + lumaE;
+    float subpixelAvg = (2.0 * (lumaNS + lumaWE) + (lumaNW + lumaNE + lumaSW + lumaSE)) / 12.0;
+    float subpixelOffset1 = clamp(abs(subpixelAvg - lumaM) / lumaRange, 0.0, 1.0);
+    float subpixelOffset2 = (-2.0 * subpixelOffset1 + 3.0) * subpixelOffset1 * subpixelOffset1;
+    float subpixelOffset = subpixelOffset2 * subpixelOffset2 * SUBPIXEL_QUALITY;
+
+    float edgeHorz =
+        abs(-2.0 * lumaW + lumaNW + lumaSW) +
+        abs(-2.0 * lumaM + lumaN + lumaS) * 2.0 +
+        abs(-2.0 * lumaE + lumaNE + lumaSE);
+    float edgeVert =
+        abs(-2.0 * lumaN + lumaNW + lumaNE) +
+        abs(-2.0 * lumaM + lumaW + lumaE) * 2.0 +
+        abs(-2.0 * lumaS + lumaSW + lumaSE);
+    bool isHorz = (edgeHorz >= edgeVert);
+
+    float luma1 = isHorz ? lumaN : lumaW;
+    float luma2 = isHorz ? lumaS : lumaE;
+    float grad1 = abs(luma1 - lumaM);
+    float grad2 = abs(luma2 - lumaM);
+    bool is1Steeper = grad1 >= grad2;
+    float gradScaled = 0.25 * max(grad1, grad2);
+
+    float stepLen = isHorz ? invRes.y : invRes.x;
+    float lumaLocalAvg;
+    if (is1Steeper) {
+        stepLen = -stepLen;
+        lumaLocalAvg = 0.5 * (luma1 + lumaM);
+    } else {
+        lumaLocalAvg = 0.5 * (luma2 + lumaM);
+    }
+
+    float2 curUv = uv;
+    if (isHorz) {
+        curUv.y += stepLen * 0.5;
+    } else {
+        curUv.x += stepLen * 0.5;
+    }
+
+    float2 offset = isHorz ? float2(invRes.x, 0.0) : float2(0.0, invRes.y);
+    float2 uv1 = curUv - offset;
+    float2 uv2 = curUv + offset;
+    float lumaEnd1 = src.SampleLevel(smp, uv1, 0.0).a - lumaLocalAvg;
+    float lumaEnd2 = src.SampleLevel(smp, uv2, 0.0).a - lumaLocalAvg;
+    bool reached1 = abs(lumaEnd1) >= gradScaled;
+    bool reached2 = abs(lumaEnd2) >= gradScaled;
+    bool reachedBoth = reached1 && reached2;
+
+    static const float QUALITY[10] = { 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0 };
+    [unroll] for (int it = 0; it < 10; ++it) {
+        if (!reachedBoth) {
+            float q = QUALITY[it];
+            if (!reached1) {
+                uv1 -= offset * q;
+                lumaEnd1 = src.SampleLevel(smp, uv1, 0.0).a - lumaLocalAvg;
+                reached1 = abs(lumaEnd1) >= gradScaled;
+            }
+            if (!reached2) {
+                uv2 += offset * q;
+                lumaEnd2 = src.SampleLevel(smp, uv2, 0.0).a - lumaLocalAvg;
+                reached2 = abs(lumaEnd2) >= gradScaled;
+            }
+            reachedBoth = reached1 && reached2;
+        }
+    }
+
+    float dist1 = isHorz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+    float dist2 = isHorz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+    bool isDir1 = dist1 < dist2;
+    float distFinal = min(dist1, dist2);
+    float edgeThickness = max(dist1 + dist2, 1e-6);
+    float pixelOffset = -distFinal / edgeThickness + 0.5;
+
+    bool isLumaCenterSmaller = lumaM < lumaLocalAvg;
+    bool correctVariation = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
+    float finalOffset = correctVariation ? pixelOffset : 0.0;
+    finalOffset = max(finalOffset, subpixelOffset);
+
+    float2 finalUv = uv;
+    if (isHorz) {
+        finalUv.y += finalOffset * stepLen;
+    } else {
+        finalUv.x += finalOffset * stepLen;
+    }
+    return float4(src.SampleLevel(smp, finalUv, 0.0).rgb, 1.0);
 }
 
 #if defined(VECTIS_WIRE)

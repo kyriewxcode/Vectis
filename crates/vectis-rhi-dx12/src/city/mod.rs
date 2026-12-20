@@ -9,6 +9,7 @@ use vectis_protocol::{
     AdapterSelection, DiagnosticChannel as Channel, DxcToolInfo, ErrorCode, ProtocolError,
     SnapshotEntityRecord,
 };
+pub use vectis_render::diagnostics::{ExtraChannel, ShadingMode, ALL_EXTRA_CHANNELS};
 use vectis_render::scene::*;
 use windows::core::Interface;
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
@@ -18,6 +19,7 @@ use crate::box_mrt::{
 };
 use crate::device::{set_d3d_name, Dx12Context};
 
+mod hdri;
 mod lighting;
 mod mesh;
 mod raytracing;
@@ -65,8 +67,12 @@ pub struct View {
     pub height: u32,
     pub camera: Camera,
     pub channels: BTreeSet<Channel>,
+    pub extra_channels: BTreeSet<ExtraChannel>,
     pub lod_pixels: f32,
     pub exposure: f32,
+    pub shading_mode: ShadingMode,
+    pub fxaa: bool,
+    pub hdri_path: Option<PathBuf>,
     pub sun: Option<[f64; 2]>,
     pub environment: bool,
     pub shadows: bool,
@@ -91,8 +97,12 @@ impl View {
             height,
             camera: camera.into(),
             channels: [Channel::Rgb].into(),
+            extra_channels: BTreeSet::new(),
             lod_pixels: 55.,
             exposure: 1.,
+            shading_mode: ShadingMode::Pbr,
+            fxaa: false,
+            hdri_path: None,
             sun: None,
             environment: true,
             shadows: false,
@@ -114,6 +124,32 @@ impl View {
         self.channels = ALL.into();
         self
     }
+    pub fn needs_hdr(&self) -> bool {
+        self.channels.contains(&Channel::Rgb) || self.extra_channels.contains(&ExtraChannel::Hdr)
+    }
+    pub fn needs_lighting(&self) -> bool {
+        self.needs_hdr()
+            || self.extra_channels.iter().any(|c| {
+                matches!(
+                    c,
+                    ExtraChannel::Direct
+                        | ExtraChannel::Ambient
+                        | ExtraChannel::Reflection
+                        | ExtraChannel::Emissive
+                )
+            })
+    }
+    pub fn needs_opaque(&self) -> bool {
+        self.needs_lighting()
+            || !self.extra_channels.is_empty()
+            || self.channels.iter().any(|c| {
+                matches!(
+                    c,
+                    Channel::EntityId | Channel::Albedo | Channel::Normal | Channel::Depth
+                )
+            })
+            || (self.lod_colors && self.channels.contains(&Channel::OverdrawLod))
+    }
     /// Apply the same rendering request to an interactive, benchmark or frozen view.
     pub fn apply_options(&mut self, options: vectis_protocol::RenderOptions) {
         self.hi_z = options.hi_z;
@@ -123,6 +159,25 @@ impl View {
         self.virtual_geometry = options.virtual_geometry;
         self.mesh_budget = options.mesh_budget;
         self.dxr = options.dxr;
+        if let Some(exp) = options.exposure {
+            self.exposure = exp;
+        }
+        if let Some(ref mode) = options.shading_mode {
+            if let Ok(parsed) = ShadingMode::parse(mode) {
+                self.shading_mode = parsed;
+            }
+        }
+        if let Some(fxaa) = options.fxaa {
+            self.fxaa = fxaa;
+        }
+        if let Some(ref hdri) = options.hdri_path {
+            self.hdri_path = Some(PathBuf::from(hdri));
+        }
+        for name in &options.extra_channels {
+            if let Some(ech) = ExtraChannel::parse(name) {
+                self.extra_channels.insert(ech);
+            }
+        }
     }
     fn validate(&self) -> Result<vectis_math::Frustum> {
         self.weather.validate()?;
@@ -145,7 +200,7 @@ impl View {
             "invalid exposure or sun direction"
         );
         ensure!(
-            !self.channels.is_empty(),
+            !self.channels.is_empty() || !self.extra_channels.is_empty(),
             "empty diagnostic channel request"
         );
         self.camera
@@ -168,14 +223,8 @@ pub struct RenderPath {
 impl RenderPath {
     fn select(v: &View, supports_mesh: bool, supports_dxr: bool) -> Self {
         let mut path = Self::default();
-        let rgb = v.channels.contains(&Channel::Rgb);
-        let opaque =
-            rgb || v.channels.iter().any(|c| {
-                matches!(
-                    c,
-                    Channel::EntityId | Channel::Albedo | Channel::Normal | Channel::Depth
-                )
-            }) || (v.lod_colors && v.channels.contains(&Channel::OverdrawLod));
+        let lit = v.needs_lighting() && v.shading_mode == ShadingMode::Pbr;
+        let opaque = v.needs_opaque();
         if v.mesh_shaders || v.virtual_geometry {
             if v.reference {
                 path.fallback.push("CPU reference uses indexed draws");
@@ -193,13 +242,13 @@ impl RenderPath {
             if !supports_dxr {
                 path.fallback
                     .push("DXR 1.1 unavailable, using raster lighting");
-            } else if !rgb {
+            } else if !lit {
                 path.fallback.push("DXR requires the RGB channel");
             } else {
                 path.dxr = true;
             }
         }
-        path.clouds = v.weather.enabled && v.weather.coverage > 0. && v.environment && rgb;
+        path.clouds = v.weather.enabled && v.weather.coverage > 0. && v.environment && lit;
         path
     }
 }
@@ -353,9 +402,10 @@ impl Renderer {
         resident: &[ChunkCoord],
         sources: &Sources<'_>,
     ) -> Result<()> {
+        let completed = self.completed();
         self.storage.update(
-            &self.ctx.device,
-            self.completed(),
+            &mut self.ctx,
+            completed,
             entities.iter(),
             resident,
             sources,
@@ -372,9 +422,10 @@ impl Renderer {
         resident: &[ChunkCoord],
         sources: &Sources<'_>,
     ) -> Result<()> {
+        let completed = self.completed();
         self.storage.update_with_rotations(
-            &self.ctx.device,
-            self.completed(),
+            &mut self.ctx,
+            completed,
             entities.iter(),
             Some(rotations),
             resident,
@@ -435,7 +486,14 @@ impl Renderer {
         &mut self,
         chunks: &BTreeMap<ChunkCoord, vectis_streaming::io::LoadedChunk>,
     ) -> Result<()> {
-        self.update_streaming_inner(chunks, None)
+        let mut chunk_rotations = BTreeMap::new();
+        for chunk in chunks.values() {
+            for (id, &rot) in &chunk.rotations {
+                chunk_rotations.entry(id.clone()).or_insert(rot);
+            }
+        }
+        let rot_ref = (!chunk_rotations.is_empty()).then_some(&chunk_rotations);
+        self.update_streaming_inner(chunks, rot_ref)
     }
     pub fn update_streaming_with_rotations(
         &mut self,
@@ -458,9 +516,10 @@ impl Renderer {
             .flat_map(|c| &c.entities)
             .filter(|e| seen.insert(e.entity_id.as_str()))
             .collect();
+        let completed = self.completed();
         self.storage.update_with_rotations(
-            &self.ctx.device,
-            self.completed(),
+            &mut self.ctx,
+            completed,
             records.iter().copied(),
             rotations,
             &cells,
@@ -638,6 +697,11 @@ impl Renderer {
     ) -> Result<u64> {
         let v = &self.effective_view(v);
         self.prepare_effective(v)?;
+        let env_hdri = if let Some(ref hdri_path) = v.hdri_path {
+            Some(self.storage.ensure_hdri(&mut self.ctx, hdri_path)?)
+        } else {
+            None
+        };
         if self.debug_wireframe_overlay && v.channels.contains(&Channel::Rgb) {
             self.pipelines.prepare_wire(&self.ctx.device, &self.dxc)?;
         }
@@ -658,6 +722,7 @@ impl Renderer {
                 self.mesh_source.as_deref_mut(),
                 completed,
                 self.debug_wireframe_overlay,
+                env_hdri,
             )?;
             if let Some(draw) = display.as_mut() {
                 slot.begin("present_copy");

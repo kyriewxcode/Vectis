@@ -16,7 +16,9 @@ use crate::kdl_parse::sha256_hex;
 use crate::residency::compute_shared_mesh_hash;
 
 /// Version of the static glTF importer logic included in geometry hashes and manifests.
-pub const GLTF_IMPORTER_VERSION: u32 = 1;
+pub const GLTF_IMPORTER_VERSION: u32 = 2;
+
+const SUPPORTED_GLTF_EXTENSIONS: &[&str] = &["KHR_materials_emissive_strength"];
 
 const COMPONENT_BYTE: u32 = 5120;
 const COMPONENT_UNSIGNED_BYTE: u32 = 5121;
@@ -61,16 +63,24 @@ impl Default for GltfImportSettings {
     }
 }
 
-/// Static vertex emitted by the glTF importer (`position + normal + uv0`, 32 bytes unpacked).
+/// Static vertex emitted by the glTF importer
+/// (`position + normal + tangent + uv0 + uv1`, 56 bytes unpacked).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GltfVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    /// Unit tangent `xyz` orthogonal to `normal`, with handedness `w in {-1.0, +1.0}`
+    /// such that `B = cross(N, T.xyz) * T.w` aligns with OpenGL `+Y` (`-dP/dv`).
+    pub tangent: [f32; 4],
     pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
 }
 
-/// Byte stride of one [`GltfVertex`] payload in CPU/GPU buffers (`32` bytes).
+/// Byte stride of one [`GltfVertex`] payload in CPU/GPU buffers (`56` bytes).
 pub const GLTF_VERTEX_STRIDE_BYTES: usize = std::mem::size_of::<GltfVertex>();
+
+const _: () = assert!(GLTF_VERTEX_STRIDE_BYTES == 56);
 
 /// Color space distinction for material factors and texture pixel data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -88,11 +98,12 @@ pub enum TexturePixelFormat {
     Rgba8UnormLinear,
 }
 
-/// Supported glTF material alpha modes (M2 supports opaque metallic-roughness only).
+/// Supported glTF material alpha modes (V0.4 supports `OPAQUE` and `MASK`; `BLEND` is rejected).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlphaMode {
     Opaque,
+    Mask,
 }
 
 /// Texture magnification filter decoded from glTF sampler.
@@ -184,18 +195,27 @@ pub struct ImportedMaterialTextureRef {
     pub sampler: TextureSamplerDesc,
 }
 
-/// Validated opaque metallic-roughness material imported from glTF.
+/// Validated PBR metallic-roughness material imported from glTF 2.0.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedGltfMaterial {
     pub gltf_material_index: Option<usize>,
     pub name: Option<String>,
     pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
     pub double_sided: bool,
     pub base_color_factor: [f32; 4],
     pub base_color_factor_color_space: ColorSpace,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub emissive_strength: f32,
     pub base_color_texture: Option<ImportedMaterialTextureRef>,
+    pub metallic_roughness_texture: Option<ImportedMaterialTextureRef>,
+    pub normal_texture: Option<ImportedMaterialTextureRef>,
+    pub occlusion_texture: Option<ImportedMaterialTextureRef>,
+    pub emissive_texture: Option<ImportedMaterialTextureRef>,
 }
 
 impl ImportedGltfMaterial {
@@ -205,13 +225,51 @@ impl ImportedGltfMaterial {
             gltf_material_index: None,
             name: None,
             alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
             double_sided: false,
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             base_color_factor_color_space: ColorSpace::Linear,
             metallic_factor: 1.0,
             roughness_factor: 1.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
             base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
         }
+    }
+
+    /// Iterate all active texture slot bindings as `(slot_name, gltf_json_path, ref)`.
+    pub fn texture_slots(&self) -> Vec<(&'static str, &'static str, &ImportedMaterialTextureRef)> {
+        let mut out = Vec::with_capacity(5);
+        if let Some(ref r) = self.base_color_texture {
+            out.push((
+                "baseColorTexture",
+                "pbrMetallicRoughness.baseColorTexture",
+                r,
+            ));
+        }
+        if let Some(ref r) = self.metallic_roughness_texture {
+            out.push((
+                "metallicRoughnessTexture",
+                "pbrMetallicRoughness.metallicRoughnessTexture",
+                r,
+            ));
+        }
+        if let Some(ref r) = self.normal_texture {
+            out.push(("normalTexture", "normalTexture", r));
+        }
+        if let Some(ref r) = self.occlusion_texture {
+            out.push(("occlusionTexture", "occlusionTexture", r));
+        }
+        if let Some(ref r) = self.emissive_texture {
+            out.push(("emissiveTexture", "emissiveTexture", r));
+        }
+        out
     }
 }
 
@@ -227,7 +285,9 @@ pub struct ImportedPrimitive {
     pub material_slot: usize,
     pub gltf_material_index: Option<usize>,
     pub had_normals: bool,
+    pub had_tangents: bool,
     pub had_texcoord0: bool,
+    pub had_texcoord1: bool,
     pub reflected_winding: bool,
     pub local_bounds: Aabb64,
 }
@@ -457,9 +517,9 @@ struct RawAccessor {
 struct RawMaterial {
     name: Option<String>,
     pbr_metallic_roughness: Option<RawPbrMetallicRoughness>,
-    normal_texture: Option<Value>,
-    occlusion_texture: Option<Value>,
-    emissive_texture: Option<Value>,
+    normal_texture: Option<RawNormalTextureInfo>,
+    occlusion_texture: Option<RawOcclusionTextureInfo>,
+    emissive_texture: Option<RawTextureInfo>,
     emissive_factor: Option<Vec<f64>>,
     alpha_mode: Option<String>,
     alpha_cutoff: Option<f64>,
@@ -475,7 +535,7 @@ struct RawPbrMetallicRoughness {
     base_color_texture: Option<RawTextureInfo>,
     metallic_factor: Option<f64>,
     roughness_factor: Option<f64>,
-    metallic_roughness_texture: Option<Value>,
+    metallic_roughness_texture: Option<RawTextureInfo>,
     extensions: Option<BTreeMap<String, Value>>,
 }
 
@@ -485,6 +545,26 @@ struct RawTextureInfo {
     index: usize,
     #[serde(default)]
     tex_coord: u32,
+    extensions: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNormalTextureInfo {
+    index: usize,
+    #[serde(default)]
+    tex_coord: u32,
+    scale: Option<f64>,
+    extensions: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOcclusionTextureInfo {
+    index: usize,
+    #[serde(default)]
+    tex_coord: u32,
+    strength: Option<f64>,
     extensions: Option<BTreeMap<String, Value>>,
 }
 
@@ -629,6 +709,15 @@ impl Mat4d {
         ]
     }
 
+    /// Extract the upper-left 3x3 linear transform columns (for transforming tangents).
+    fn linear_3x3(self) -> [[f64; 3]; 3] {
+        [
+            [self.cols[0][0], self.cols[0][1], self.cols[0][2]],
+            [self.cols[1][0], self.cols[1][1], self.cols[1][2]],
+            [self.cols[2][0], self.cols[2][1], self.cols[2][2]],
+        ]
+    }
+
     /// Compute the upper-left 3x3 determinant and the inverse-transpose normal matrix `(A^-1)^T`.
     fn normal_matrix_and_det(self) -> Option<([[f64; 3]; 3], f64)> {
         let c0 = [self.cols[0][0], self.cols[0][1], self.cols[0][2]];
@@ -695,6 +784,246 @@ fn canon_f32(v: f32) -> f32 {
     }
 }
 
+/// Deterministic finite unit tangent strictly orthogonal to unit normal `n`, with `w = +1.0`.
+fn fallback_orthogonal_tangent(n: [f64; 3]) -> [f32; 4] {
+    let helper = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let t = normalize3d(cross3d(helper, n))
+        .or_else(|| normalize3d(cross3d([0.0, 0.0, 1.0], n)))
+        .unwrap_or([1.0, 0.0, 0.0]);
+    [
+        canon_f32(t[0] as f32),
+        canon_f32(t[1] as f32),
+        canon_f32(t[2] as f32),
+        1.0,
+    ]
+}
+
+/// Transform an explicit glTF `TANGENT` by the upper-3x3 linear matrix, Gram-Schmidt
+/// orthogonalize against transformed unit normal `n_unit`, normalize, and flip `w`
+/// when `det(linear) < 0`.
+fn transform_explicit_tangent(
+    linear_matrix: [[f64; 3]; 3],
+    det: f64,
+    n_unit: [f64; 3],
+    raw_t: [f32; 4],
+) -> [f32; 4] {
+    let t_tr = transform_vec3_cols(
+        linear_matrix,
+        [f64::from(raw_t[0]), f64::from(raw_t[1]), f64::from(raw_t[2])],
+    );
+    let dot_nt = dot3d(n_unit, t_tr);
+    let t_ortho = [
+        t_tr[0] - n_unit[0] * dot_nt,
+        t_tr[1] - n_unit[1] * dot_nt,
+        t_tr[2] - n_unit[2] * dot_nt,
+    ];
+    let w_sign = if raw_t[3] < 0.0 { -1.0_f32 } else { 1.0_f32 };
+    let final_w = if det < 0.0 { -w_sign } else { w_sign };
+    if let Some(t_unit) = normalize3d(t_ortho) {
+        [
+            canon_f32(t_unit[0] as f32),
+            canon_f32(t_unit[1] as f32),
+            canon_f32(t_unit[2] as f32),
+            canon_f32(final_w),
+        ]
+    } else {
+        let mut fb = fallback_orthogonal_tangent(n_unit);
+        fb[3] = canon_f32(final_w);
+        fb
+    }
+}
+
+fn finalize_tangent_against_normal(acc_t: [f64; 3], n: [f64; 3], w: f32) -> [f32; 4] {
+    let dot_nt = dot3d(n, acc_t);
+    let ortho = [
+        acc_t[0] - n[0] * dot_nt,
+        acc_t[1] - n[1] * dot_nt,
+        acc_t[2] - n[2] * dot_nt,
+    ];
+    if let Some(u) = normalize3d(ortho) {
+        [
+            canon_f32(u[0] as f32),
+            canon_f32(u[1] as f32),
+            canon_f32(u[2] as f32),
+            canon_f32(w),
+        ]
+    } else {
+        let mut fb = fallback_orthogonal_tangent(n);
+        fb[3] = canon_f32(w);
+        fb
+    }
+}
+
+/// Generate orthogonal unit tangents and handedness `w in {-1.0, +1.0}` for a primitive whose
+/// source omitted `TANGENT`, using the UV channel referenced by `normalTexture` (default UV0).
+///
+/// - Preserves mirrored-UV seams by splitting any shared vertex touched by both `+1` and `-1`
+///   handedness triangles (never averaging opposing handedness across a seam).
+/// - Emits a deterministic finite unit orthogonal tangent fallback on degenerate / zero-area UV
+///   triangles or when the primitive has no UVs.
+fn generate_tangents_with_seam_split(
+    verts: &mut Vec<GltfVertex>,
+    local_indices: &mut [u32],
+    normal_uv_set: u32,
+    has_normal_uv: bool,
+) {
+    let orig_vcount = verts.len();
+    if !has_normal_uv || local_indices.len() < 3 {
+        for v in verts.iter_mut() {
+            let n = [
+                f64::from(v.normal[0]),
+                f64::from(v.normal[1]),
+                f64::from(v.normal[2]),
+            ];
+            v.tangent = fallback_orthogonal_tangent(n);
+        }
+        return;
+    }
+
+    let get_uv = |v: &GltfVertex| -> [f64; 2] {
+        let uv = if normal_uv_set == 1 { v.uv1 } else { v.uv0 };
+        [f64::from(uv[0]), f64::from(uv[1])]
+    };
+
+    let mut pos_t = vec![[0.0_f64; 3]; orig_vcount];
+    let mut pos_cnt = vec![0u32; orig_vcount];
+    let mut neg_t = vec![[0.0_f64; 3]; orig_vcount];
+    let mut neg_cnt = vec![0u32; orig_vcount];
+
+    let tri_count = local_indices.len() / 3;
+    let mut tri_corner_neg = vec![[false; 3]; tri_count];
+
+    for (tri_i, tri) in local_indices.as_chunks::<3>().0.iter().enumerate() {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        let p0 = [
+            f64::from(verts[i0].position[0]),
+            f64::from(verts[i0].position[1]),
+            f64::from(verts[i0].position[2]),
+        ];
+        let p1 = [
+            f64::from(verts[i1].position[0]),
+            f64::from(verts[i1].position[1]),
+            f64::from(verts[i1].position[2]),
+        ];
+        let p2 = [
+            f64::from(verts[i2].position[0]),
+            f64::from(verts[i2].position[1]),
+            f64::from(verts[i2].position[2]),
+        ];
+        let uv0 = get_uv(&verts[i0]);
+        let uv1 = get_uv(&verts[i1]);
+        let uv2 = get_uv(&verts[i2]);
+
+        let e1 = sub3d(p1, p0);
+        let e2 = sub3d(p2, p0);
+        let du1 = uv1[0] - uv0[0];
+        let dv1 = uv1[1] - uv0[1];
+        let du2 = uv2[0] - uv0[0];
+        let dv2 = uv2[1] - uv0[1];
+        let det = du1 * dv2 - du2 * dv1;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        // +dP/du (OpenGL +X right)
+        let tri_t_raw = [
+            (dv2 * e1[0] - dv1 * e2[0]) * inv_det,
+            (dv2 * e1[1] - dv1 * e2[1]) * inv_det,
+            (dv2 * e1[2] - dv1 * e2[2]) * inv_det,
+        ];
+        // -dP/dv (OpenGL +Y up, matching glTF 2.0 / MikkTSpace B = cross(N, T) * w)
+        let tri_b_raw = [
+            (du2 * e1[0] - du1 * e2[0]) * inv_det,
+            (du2 * e1[1] - du1 * e2[1]) * inv_det,
+            (du2 * e1[2] - du1 * e2[2]) * inv_det,
+        ];
+        let geom_cross = cross3d(e1, e2);
+        let area2 = dot3d(geom_cross, geom_cross).sqrt();
+        let weight = if area2.is_finite() && area2 > 1e-12 {
+            area2
+        } else {
+            1.0
+        };
+
+        for (k, &vi) in [i0, i1, i2].iter().enumerate() {
+            let n = [
+                f64::from(verts[vi].normal[0]),
+                f64::from(verts[vi].normal[1]),
+                f64::from(verts[vi].normal[2]),
+            ];
+            let dot_nt = dot3d(n, tri_t_raw);
+            let t_ortho = [
+                tri_t_raw[0] - n[0] * dot_nt,
+                tri_t_raw[1] - n[1] * dot_nt,
+                tri_t_raw[2] - n[2] * dot_nt,
+            ];
+            let Some(t_unit) = normalize3d(t_ortho) else {
+                continue;
+            };
+            let w_is_neg = dot3d(cross3d(n, t_unit), tri_b_raw) < 0.0;
+            tri_corner_neg[tri_i][k] = w_is_neg;
+            if w_is_neg {
+                neg_t[vi][0] += t_unit[0] * weight;
+                neg_t[vi][1] += t_unit[1] * weight;
+                neg_t[vi][2] += t_unit[2] * weight;
+                neg_cnt[vi] += 1;
+            } else {
+                pos_t[vi][0] += t_unit[0] * weight;
+                pos_t[vi][1] += t_unit[1] * weight;
+                pos_t[vi][2] += t_unit[2] * weight;
+                pos_cnt[vi] += 1;
+            }
+        }
+    }
+
+    let mut split_neg_idx: Vec<Option<u32>> = vec![None; orig_vcount];
+    for vi in 0..orig_vcount {
+        let n = [
+            f64::from(verts[vi].normal[0]),
+            f64::from(verts[vi].normal[1]),
+            f64::from(verts[vi].normal[2]),
+        ];
+        match (pos_cnt[vi] > 0, neg_cnt[vi] > 0) {
+            (true, false) => {
+                verts[vi].tangent = finalize_tangent_against_normal(pos_t[vi], n, 1.0);
+            }
+            (false, true) => {
+                verts[vi].tangent = finalize_tangent_against_normal(neg_t[vi], n, -1.0);
+            }
+            (false, false) => {
+                verts[vi].tangent = fallback_orthogonal_tangent(n);
+            }
+            (true, true) => {
+                // Mirrored-UV seam on a shared vertex: preserve +1 on original vertex and
+                // split a dedicated -1 vertex so opposing handedness is never averaged.
+                verts[vi].tangent = finalize_tangent_against_normal(pos_t[vi], n, 1.0);
+                let mut v_neg = verts[vi];
+                v_neg.tangent = finalize_tangent_against_normal(neg_t[vi], n, -1.0);
+                let new_idx = verts.len() as u32;
+                verts.push(v_neg);
+                split_neg_idx[vi] = Some(new_idx);
+            }
+        }
+    }
+
+    for (tri_i, flags) in tri_corner_neg.iter().enumerate() {
+        for (k, &is_neg) in flags.iter().enumerate() {
+            if is_neg {
+                let old_vi = local_indices[tri_i * 3 + k] as usize;
+                if let Some(new_idx) = split_neg_idx[old_vi] {
+                    local_indices[tri_i * 3 + k] = new_idx;
+                }
+            }
+        }
+    }
+}
+
 fn gltf_err(source: &Path, msg: impl Into<String>) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::BakeFailed,
@@ -716,10 +1045,13 @@ fn reject_extensions(
 ) -> Result<(), ProtocolError> {
     if let Some(map) = exts {
         if !map.is_empty() {
-            let names: Vec<&str> = map.keys().map(String::as_str).collect();
+            let paths: Vec<String> = map
+                .keys()
+                .map(|name| format!("{owner}.extensions.{name}"))
+                .collect();
             return Err(gltf_err(
                 source,
-                format!("unsupported extension(s) on {owner}: {}", names.join(", ")),
+                format!("unsupported extension(s): {}", paths.join(", ")),
             ));
         }
     }
@@ -1454,7 +1786,67 @@ impl<'a> GltfImportContext<'a> {
         Ok(out)
     }
 
-    fn read_uv0(&mut self, acc_idx: usize) -> Result<Vec<[f32; 2]>, ProtocolError> {
+    fn read_vec4_tangent(&mut self, acc_idx: usize) -> Result<Vec<[f32; 4]>, ProtocolError> {
+        let source_gltf = self.source_gltf;
+        let slice = self.resolve_accessor(&AccessorValidationSpec {
+            acc_idx,
+            expected_type: "VEC4",
+            allowed_components: &[COMPONENT_FLOAT],
+            is_index: false,
+            allow_normalized: false,
+        })?;
+        let mut out = Vec::with_capacity(slice.count);
+        for i in 0..slice.count {
+            let off = i * slice.stride;
+            let x = f32::from_le_bytes([
+                slice.bytes[off],
+                slice.bytes[off + 1],
+                slice.bytes[off + 2],
+                slice.bytes[off + 3],
+            ]);
+            let y = f32::from_le_bytes([
+                slice.bytes[off + 4],
+                slice.bytes[off + 5],
+                slice.bytes[off + 6],
+                slice.bytes[off + 7],
+            ]);
+            let z = f32::from_le_bytes([
+                slice.bytes[off + 8],
+                slice.bytes[off + 9],
+                slice.bytes[off + 10],
+                slice.bytes[off + 11],
+            ]);
+            let w = f32::from_le_bytes([
+                slice.bytes[off + 12],
+                slice.bytes[off + 13],
+                slice.bytes[off + 14],
+                slice.bytes[off + 15],
+            ]);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !w.is_finite() {
+                return Err(gltf_err(
+                    source_gltf,
+                    format!("TANGENT accessor[{acc_idx}] vertex {i} contains non-finite float"),
+                ));
+            }
+            if (w.abs() - 1.0).abs() > 1e-3 {
+                return Err(gltf_err(
+                    source_gltf,
+                    format!(
+                        "TANGENT accessor[{acc_idx}] vertex {i} has invalid handedness w={w} (expected -1.0 or +1.0)"
+                    ),
+                ));
+            }
+            let w_sign = if w < 0.0 { -1.0_f32 } else { 1.0_f32 };
+            out.push([x, y, z, w_sign]);
+        }
+        Ok(out)
+    }
+
+    fn read_uv(
+        &mut self,
+        acc_idx: usize,
+        attr_name: &str,
+    ) -> Result<Vec<[f32; 2]>, ProtocolError> {
         let source_gltf = self.source_gltf;
         let slice = self.resolve_accessor(&AccessorValidationSpec {
             acc_idx,
@@ -1488,7 +1880,7 @@ impl<'a> GltfImportContext<'a> {
                         return Err(gltf_err(
                             source_gltf,
                             format!(
-                                "TEXCOORD_0 accessor[{acc_idx}] vertex {i} contains non-finite float"
+                                "{attr_name} accessor[{acc_idx}] vertex {i} contains non-finite float"
                             ),
                         ));
                     }
@@ -1511,7 +1903,7 @@ impl<'a> GltfImportContext<'a> {
                     return Err(gltf_err(
                         source_gltf,
                         format!(
-                            "TEXCOORD_0 accessor[{acc_idx}] unsupported componentType={}/normalized={}",
+                            "{attr_name} accessor[{acc_idx}] unsupported componentType={}/normalized={}",
                             slice.component_type, slice.normalized
                         ),
                     ));
@@ -1783,6 +2175,37 @@ impl<'a> GltfImportContext<'a> {
         Ok((slot, sampler))
     }
 
+    fn resolve_texture_slot(
+        &mut self,
+        mat_idx: usize,
+        slot_path: &str,
+        tex_index: usize,
+        tex_coord: u32,
+        exts: Option<&BTreeMap<String, Value>>,
+        color_space: ColorSpace,
+    ) -> Result<ImportedMaterialTextureRef, ProtocolError> {
+        reject_extensions(
+            self.source_gltf,
+            &format!("materials[{mat_idx}].{slot_path}"),
+            exts,
+        )?;
+        if tex_coord >= 2 {
+            return Err(gltf_err(
+                self.source_gltf,
+                format!(
+                    "materials[{mat_idx}].{slot_path}.texCoord={tex_coord} is not supported (only UV sets 0 and 1 are supported)"
+                ),
+            ));
+        }
+        let (imported_texture_index, sampler) = self.resolve_texture(tex_index, color_space)?;
+        Ok(ImportedMaterialTextureRef {
+            imported_texture_index,
+            uv_set: tex_coord,
+            color_space,
+            sampler,
+        })
+    }
+
     fn resolve_material(&mut self, mat_idx: Option<usize>) -> Result<usize, ProtocolError> {
         if let Some(&slot) = self.material_lookup.get(&mat_idx) {
             return Ok(slot);
@@ -1802,60 +2225,114 @@ impl<'a> GltfImportContext<'a> {
                         ),
                     )
                 })?;
-                reject_extensions(
-                    source_gltf,
-                    &format!("materials[{idx}]"),
-                    raw_mat.extensions.as_ref(),
-                )?;
-                if raw_mat.normal_texture.is_some() {
-                    return Err(gltf_err(
-                        source_gltf,
-                        format!("materials[{idx}].normalTexture is not supported"),
-                    ));
-                }
-                if raw_mat.occlusion_texture.is_some() {
-                    return Err(gltf_err(
-                        source_gltf,
-                        format!("materials[{idx}].occlusionTexture is not supported"),
-                    ));
-                }
-                if raw_mat.emissive_texture.is_some() {
-                    return Err(gltf_err(
-                        source_gltf,
-                        format!("materials[{idx}].emissiveTexture is not supported"),
-                    ));
-                }
-                if let Some(ref ef) = raw_mat.emissive_factor {
-                    if ef.len() != 3 || !ef.iter().all(|v| v.is_finite()) {
-                        return Err(gltf_err(
-                            source_gltf,
-                            format!("materials[{idx}].emissiveFactor must be 3 finite floats"),
-                        ));
+
+                // Parse allowed material extensions (`KHR_materials_emissive_strength`) and strictly
+                // reject any unknown extension with explicit JSON path.
+                let mut emissive_strength = 1.0_f32;
+                if let Some(ref ext_map) = raw_mat.extensions {
+                    for (ext_name, ext_val) in ext_map {
+                        if ext_name == "KHR_materials_emissive_strength" {
+                            let obj = ext_val.as_object().ok_or_else(|| {
+                                gltf_err(
+                                    source_gltf,
+                                    format!(
+                                        "materials[{idx}].extensions.KHR_materials_emissive_strength must be a JSON object"
+                                    ),
+                                )
+                            })?;
+                            for key in obj.keys() {
+                                if key != "emissiveStrength" {
+                                    return Err(gltf_err(
+                                        source_gltf,
+                                        format!(
+                                            "materials[{idx}].extensions.KHR_materials_emissive_strength.{key} is not supported"
+                                        ),
+                                    ));
+                                }
+                            }
+                            if let Some(raw_es) = obj.get("emissiveStrength") {
+                                let es = raw_es.as_f64().ok_or_else(|| {
+                                    gltf_err(
+                                        source_gltf,
+                                        format!(
+                                            "materials[{idx}].extensions.KHR_materials_emissive_strength.emissiveStrength must be a number"
+                                        ),
+                                    )
+                                })?;
+                                if !es.is_finite() || es < 0.0 {
+                                    return Err(gltf_err(
+                                        source_gltf,
+                                        format!(
+                                            "materials[{idx}].extensions.KHR_materials_emissive_strength.emissiveStrength={es} must be finite and >= 0.0"
+                                        ),
+                                    ));
+                                }
+                                emissive_strength = canon_f32(es as f32);
+                            }
+                        } else {
+                            return Err(gltf_err(
+                                source_gltf,
+                                format!(
+                                    "unsupported material extension at materials[{idx}].extensions.{ext_name}"
+                                ),
+                            ));
+                        }
                     }
-                    if ef.iter().any(|&v| v.abs() > 1e-6) {
-                        return Err(gltf_err(
-                            source_gltf,
-                            format!("materials[{idx}] non-zero emissiveFactor is not supported"),
-                        ));
-                    }
                 }
+
                 let alpha_mode = match raw_mat.alpha_mode.as_deref() {
                     None | Some("OPAQUE") => AlphaMode::Opaque,
+                    Some("MASK") => AlphaMode::Mask,
                     Some(other) => {
                         return Err(gltf_err(
                             source_gltf,
                             format!(
-                                "materials[{idx}] alphaMode '{other}' is not supported (only OPAQUE is supported)"
+                                "materials[{idx}].alphaMode '{other}' is not supported (supported: OPAQUE, MASK)"
                             ),
                         ));
                     }
                 };
-                if let Some(cutoff) = raw_mat.alpha_cutoff {
-                    if !cutoff.is_finite() {
+                let alpha_cutoff = match raw_mat.alpha_cutoff {
+                    None => 0.5_f32,
+                    Some(cutoff) => {
+                        if !cutoff.is_finite() || cutoff < 0.0 {
+                            return Err(gltf_err(
+                                source_gltf,
+                                format!(
+                                    "materials[{idx}].alphaCutoff={cutoff} must be finite and >= 0.0"
+                                ),
+                            ));
+                        }
+                        if alpha_mode == AlphaMode::Mask {
+                            canon_f32(cutoff as f32)
+                        } else {
+                            // glTF 2.0: alphaCutoff is ignored for OPAQUE; canonicalize for stable hashing.
+                            0.5_f32
+                        }
+                    }
+                };
+
+                let mut emissive_factor = [0.0_f32, 0.0, 0.0];
+                if let Some(ref ef) = raw_mat.emissive_factor {
+                    if ef.len() != 3 {
                         return Err(gltf_err(
                             source_gltf,
-                            format!("materials[{idx}].alphaCutoff must be finite"),
+                            format!(
+                                "materials[{idx}].emissiveFactor must have 3 elements, got {}",
+                                ef.len()
+                            ),
                         ));
+                    }
+                    for (c_idx, &val) in ef.iter().enumerate() {
+                        if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                            return Err(gltf_err(
+                                source_gltf,
+                                format!(
+                                    "materials[{idx}].emissiveFactor[{c_idx}]={val} must be finite and in [0, 1]"
+                                ),
+                            ));
+                        }
+                        emissive_factor[c_idx] = canon_f32(val as f32);
                     }
                 }
 
@@ -1863,6 +2340,7 @@ impl<'a> GltfImportContext<'a> {
                 let mut metallic_factor = 1.0_f32;
                 let mut roughness_factor = 1.0_f32;
                 let mut base_color_texture = None;
+                let mut metallic_roughness_texture = None;
 
                 if let Some(ref pbr) = raw_mat.pbr_metallic_roughness {
                     reject_extensions(
@@ -1870,20 +2348,12 @@ impl<'a> GltfImportContext<'a> {
                         &format!("materials[{idx}].pbrMetallicRoughness"),
                         pbr.extensions.as_ref(),
                     )?;
-                    if pbr.metallic_roughness_texture.is_some() {
-                        return Err(gltf_err(
-                            source_gltf,
-                            format!(
-                                "materials[{idx}].pbrMetallicRoughness.metallicRoughnessTexture is not supported"
-                            ),
-                        ));
-                    }
                     if let Some(ref bcf) = pbr.base_color_factor {
                         if bcf.len() != 4 {
                             return Err(gltf_err(
                                 source_gltf,
                                 format!(
-                                    "materials[{idx}].baseColorFactor must have 4 elements, got {}",
+                                    "materials[{idx}].pbrMetallicRoughness.baseColorFactor must have 4 elements, got {}",
                                     bcf.len()
                                 ),
                             ));
@@ -1893,7 +2363,7 @@ impl<'a> GltfImportContext<'a> {
                                 return Err(gltf_err(
                                     source_gltf,
                                     format!(
-                                        "materials[{idx}].baseColorFactor[{c_idx}]={val} must be finite and in [0, 1]"
+                                        "materials[{idx}].pbrMetallicRoughness.baseColorFactor[{c_idx}]={val} must be finite and in [0, 1]"
                                     ),
                                 ));
                             }
@@ -1905,7 +2375,7 @@ impl<'a> GltfImportContext<'a> {
                             return Err(gltf_err(
                                 source_gltf,
                                 format!(
-                                    "materials[{idx}].metallicFactor={mf} must be finite and in [0, 1]"
+                                    "materials[{idx}].pbrMetallicRoughness.metallicFactor={mf} must be finite and in [0, 1]"
                                 ),
                             ));
                         }
@@ -1916,50 +2386,118 @@ impl<'a> GltfImportContext<'a> {
                             return Err(gltf_err(
                                 source_gltf,
                                 format!(
-                                    "materials[{idx}].roughnessFactor={rf} must be finite and in [0, 1]"
+                                    "materials[{idx}].pbrMetallicRoughness.roughnessFactor={rf} must be finite and in [0, 1]"
                                 ),
                             ));
                         }
                         roughness_factor = canon_f32(rf as f32);
                     }
                     if let Some(ref tex_info) = pbr.base_color_texture {
-                        reject_extensions(
-                            source_gltf,
-                            &format!("materials[{idx}].pbrMetallicRoughness.baseColorTexture"),
+                        // glTF 2.0: baseColorTexture RGB is sRGB (alpha linear).
+                        base_color_texture = Some(self.resolve_texture_slot(
+                            idx,
+                            "pbrMetallicRoughness.baseColorTexture",
+                            tex_info.index,
+                            tex_info.tex_coord,
                             tex_info.extensions.as_ref(),
-                        )?;
-                        if tex_info.tex_coord != 0 {
+                            ColorSpace::Srgb,
+                        )?);
+                    }
+                    if let Some(ref tex_info) = pbr.metallic_roughness_texture {
+                        // glTF 2.0: metallicRoughnessTexture (G=roughness, B=metallic) is linear.
+                        metallic_roughness_texture = Some(self.resolve_texture_slot(
+                            idx,
+                            "pbrMetallicRoughness.metallicRoughnessTexture",
+                            tex_info.index,
+                            tex_info.tex_coord,
+                            tex_info.extensions.as_ref(),
+                            ColorSpace::Linear,
+                        )?);
+                    }
+                }
+
+                let mut normal_scale = 1.0_f32;
+                let normal_texture = if let Some(ref nt) = raw_mat.normal_texture {
+                    if let Some(scale) = nt.scale {
+                        if !scale.is_finite() {
+                            return Err(gltf_err(
+                                source_gltf,
+                                format!("materials[{idx}].normalTexture.scale={scale} must be finite"),
+                            ));
+                        }
+                        normal_scale = canon_f32(scale as f32);
+                    }
+                    Some(self.resolve_texture_slot(
+                        idx,
+                        "normalTexture",
+                        nt.index,
+                        nt.tex_coord,
+                        nt.extensions.as_ref(),
+                        ColorSpace::Linear,
+                    )?)
+                } else {
+                    None
+                };
+
+                let mut occlusion_strength = 1.0_f32;
+                let occlusion_texture = if let Some(ref ot) = raw_mat.occlusion_texture {
+                    if let Some(strength) = ot.strength {
+                        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
                             return Err(gltf_err(
                                 source_gltf,
                                 format!(
-                                    "materials[{idx}].baseColorTexture.texCoord={} is not supported (only UV set 0 is supported)",
-                                    tex_info.tex_coord
+                                    "materials[{idx}].occlusionTexture.strength={strength} must be finite and in [0, 1]"
                                 ),
                             ));
                         }
-                        // Per glTF 2.0 spec, baseColorTexture pixels are sRGB encoded.
-                        let (imported_texture_index, sampler) =
-                            self.resolve_texture(tex_info.index, ColorSpace::Srgb)?;
-                        base_color_texture = Some(ImportedMaterialTextureRef {
-                            imported_texture_index,
-                            uv_set: 0,
-                            color_space: ColorSpace::Srgb,
-                            sampler,
-                        });
+                        occlusion_strength = canon_f32(strength as f32);
                     }
-                }
+                    Some(self.resolve_texture_slot(
+                        idx,
+                        "occlusionTexture",
+                        ot.index,
+                        ot.tex_coord,
+                        ot.extensions.as_ref(),
+                        ColorSpace::Linear,
+                    )?)
+                } else {
+                    None
+                };
+
+                let emissive_texture = if let Some(ref et) = raw_mat.emissive_texture {
+                    // glTF 2.0: emissiveTexture RGB is sRGB.
+                    Some(self.resolve_texture_slot(
+                        idx,
+                        "emissiveTexture",
+                        et.index,
+                        et.tex_coord,
+                        et.extensions.as_ref(),
+                        ColorSpace::Srgb,
+                    )?)
+                } else {
+                    None
+                };
 
                 ImportedGltfMaterial {
                     gltf_material_index: Some(idx),
                     name: raw_mat.name.clone(),
                     alpha_mode,
+                    alpha_cutoff,
                     double_sided: raw_mat.double_sided,
                     base_color_factor,
                     // Per glTF 2.0 spec, baseColorFactor is linear.
                     base_color_factor_color_space: ColorSpace::Linear,
                     metallic_factor,
                     roughness_factor,
+                    normal_scale,
+                    occlusion_strength,
+                    emissive_factor,
+                    emissive_strength,
                     base_color_texture,
+                    metallic_roughness_texture,
+                    normal_texture,
+                    occlusion_texture,
+                    emissive_texture,
                 }
             }
         };
@@ -2135,6 +2673,7 @@ impl<'a> GltfImportContext<'a> {
             ));
         }
 
+        let linear_matrix = world_matrix.linear_3x3();
         let (normal_matrix, det) = world_matrix.normal_matrix_and_det().ok_or_else(|| {
             gltf_err(
                 source_gltf,
@@ -2169,12 +2708,12 @@ impl<'a> GltfImportContext<'a> {
 
             for attr_key in prim.attributes.keys() {
                 match attr_key.as_str() {
-                    "POSITION" | "NORMAL" | "TEXCOORD_0" => {}
+                    "POSITION" | "NORMAL" | "TANGENT" | "TEXCOORD_0" | "TEXCOORD_1" => {}
                     other => {
                         return Err(gltf_err(
                             source_gltf,
                             format!(
-                                "meshes[{mesh_idx}].primitives[{prim_idx}] attribute '{other}' is not supported"
+                                "meshes[{mesh_idx}].primitives[{prim_idx}].attributes.{other} is not supported"
                             ),
                         ));
                     }
@@ -2185,7 +2724,7 @@ impl<'a> GltfImportContext<'a> {
                 gltf_err(
                     source_gltf,
                     format!(
-                        "meshes[{mesh_idx}].primitives[{prim_idx}] missing required POSITION attribute"
+                        "meshes[{mesh_idx}].primitives[{prim_idx}].attributes missing required POSITION attribute"
                     ),
                 )
             })?;
@@ -2208,13 +2747,45 @@ impl<'a> GltfImportContext<'a> {
                 None
             };
 
-            let uvs = if let Some(&uv_acc) = prim.attributes.get("TEXCOORD_0") {
-                let u = self.read_uv0(uv_acc)?;
+            let tangents = if let Some(&tan_acc) = prim.attributes.get("TANGENT") {
+                let t = self.read_vec4_tangent(tan_acc)?;
+                if t.len() != vcount {
+                    return Err(gltf_err(
+                        source_gltf,
+                        format!(
+                            "meshes[{mesh_idx}].primitives[{prim_idx}] TANGENT count ({}) != POSITION count ({vcount})",
+                            t.len()
+                        ),
+                    ));
+                }
+                Some(t)
+            } else {
+                None
+            };
+
+            let uv0s = if let Some(&uv_acc) = prim.attributes.get("TEXCOORD_0") {
+                let u = self.read_uv(uv_acc, "TEXCOORD_0")?;
                 if u.len() != vcount {
                     return Err(gltf_err(
                         source_gltf,
                         format!(
                             "meshes[{mesh_idx}].primitives[{prim_idx}] TEXCOORD_0 count ({}) != POSITION count ({vcount})",
+                            u.len()
+                        ),
+                    ));
+                }
+                Some(u)
+            } else {
+                None
+            };
+
+            let uv1s = if let Some(&uv_acc) = prim.attributes.get("TEXCOORD_1") {
+                let u = self.read_uv(uv_acc, "TEXCOORD_1")?;
+                if u.len() != vcount {
+                    return Err(gltf_err(
+                        source_gltf,
+                        format!(
+                            "meshes[{mesh_idx}].primitives[{prim_idx}] TEXCOORD_1 count ({}) != POSITION count ({vcount})",
                             u.len()
                         ),
                     ));
@@ -2240,13 +2811,50 @@ impl<'a> GltfImportContext<'a> {
 
             let material_slot = self.resolve_material(prim.material)?;
 
+            // Strictly validate that every texture slot referenced by the bound material has
+            // its required TEXCOORD_0 / TEXCOORD_1 attribute on this primitive.
+            {
+                let mat = &self.imported_materials[material_slot];
+                let mat_label = mat
+                    .gltf_material_index
+                    .map(|i| format!("materials[{i}]"))
+                    .unwrap_or_else(|| "materials[default]".to_string());
+                for (_slot_name, json_path, tex_ref) in mat.texture_slots() {
+                    let has_uv = match tex_ref.uv_set {
+                        0 => uv0s.is_some(),
+                        1 => uv1s.is_some(),
+                        _ => false,
+                    };
+                    if !has_uv {
+                        return Err(gltf_err(
+                            source_gltf,
+                            format!(
+                                "meshes[{mesh_idx}].primitives[{prim_idx}].attributes missing TEXCOORD_{} required by {mat_label}.{json_path}.texCoord={}",
+                                tex_ref.uv_set, tex_ref.uv_set
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let normal_uv_set = self.imported_materials[material_slot]
+                .normal_texture
+                .as_ref()
+                .map_or(0, |t| t.uv_set);
+            let has_normal_uv = if normal_uv_set == 1 {
+                uv1s.is_some()
+            } else {
+                uv0s.is_some()
+            };
+
             let first_index = u32::try_from(acc.indices.len())
                 .map_err(|_| gltf_err(source_gltf, "combined index count exceeded u32::MAX"))?;
 
+            let mut prim_verts: Vec<GltfVertex>;
+            let mut prim_indices: Vec<u32>;
+
             if let Some(ref raw_normals) = normals {
-                let base_vertex = u32::try_from(acc.vertices.len()).map_err(|_| {
-                    gltf_err(source_gltf, "combined vertex count exceeded u32::MAX")
-                })?;
+                prim_verts = Vec::with_capacity(vcount);
                 for (i, (&p_raw, &n_raw)) in positions.iter().zip(raw_normals.iter()).enumerate() {
                     let p_tr = world_matrix.transform_point([
                         f64::from(p_raw[0]),
@@ -2288,26 +2896,38 @@ impl<'a> GltfImportContext<'a> {
                         canon_f32(n_unit[1] as f32),
                         canon_f32(n_unit[2] as f32),
                     ];
-                    let uv0 = uvs.as_ref().map_or([0.0, 0.0], |u| u[i]);
+                    let tangent = match tangents {
+                        Some(ref raw_t) => {
+                            transform_explicit_tangent(linear_matrix, det, n_unit, raw_t[i])
+                        }
+                        None => [1.0, 0.0, 0.0, 1.0],
+                    };
+                    let uv0 = uv0s.as_ref().map_or([0.0, 0.0], |u| u[i]);
+                    let uv1 = uv1s.as_ref().map_or([0.0, 0.0], |u| u[i]);
 
-                    acc.vertices.push(GltfVertex {
+                    prim_verts.push(GltfVertex {
                         position: pos,
                         normal: norm,
+                        tangent,
                         uv0,
+                        uv1,
                     });
                 }
 
+                prim_indices = Vec::with_capacity(indices.len());
                 for tri in indices.as_chunks::<3>().0 {
                     let (a, b, c) = if flip_winding {
                         (tri[0], tri[2], tri[1])
                     } else {
                         (tri[0], tri[1], tri[2])
                     };
-                    acc.indices.push(base_vertex + a);
-                    acc.indices.push(base_vertex + b);
-                    acc.indices.push(base_vertex + c);
+                    prim_indices.push(a);
+                    prim_indices.push(b);
+                    prim_indices.push(c);
                 }
             } else if self.settings.generate_flat_normals {
+                prim_verts = Vec::with_capacity(indices.len());
+                prim_indices = Vec::with_capacity(indices.len());
                 for tri in indices.as_chunks::<3>().0 {
                     let (ia, ib, ic) = if flip_winding {
                         (tri[0] as usize, tri[2] as usize, tri[1] as usize)
@@ -2337,8 +2957,8 @@ impl<'a> GltfImportContext<'a> {
                         canon_f32(face_n[2] as f32),
                     ];
 
-                    let base = u32::try_from(acc.vertices.len()).map_err(|_| {
-                        gltf_err(source_gltf, "combined vertex count exceeded u32::MAX")
+                    let base = u32::try_from(prim_verts.len()).map_err(|_| {
+                        gltf_err(source_gltf, "primitive vertex count exceeded u32::MAX")
                     })?;
                     for (vi, pt) in [(ia, pa), (ib, pb), (ic, pc)] {
                         let pos = [
@@ -2354,21 +2974,29 @@ impl<'a> GltfImportContext<'a> {
                                 ),
                             ));
                         }
-                        let uv0 = uvs.as_ref().map_or([0.0, 0.0], |u| u[vi]);
-                        acc.vertices.push(GltfVertex {
+                        let tangent = match tangents {
+                            Some(ref raw_t) => {
+                                transform_explicit_tangent(linear_matrix, det, face_n, raw_t[vi])
+                            }
+                            None => [1.0, 0.0, 0.0, 1.0],
+                        };
+                        let uv0 = uv0s.as_ref().map_or([0.0, 0.0], |u| u[vi]);
+                        let uv1 = uv1s.as_ref().map_or([0.0, 0.0], |u| u[vi]);
+                        prim_verts.push(GltfVertex {
                             position: pos,
                             normal: norm,
+                            tangent,
                             uv0,
+                            uv1,
                         });
                     }
-                    acc.indices.push(base);
-                    acc.indices.push(base + 1);
-                    acc.indices.push(base + 2);
+                    prim_indices.push(base);
+                    prim_indices.push(base + 1);
+                    prim_indices.push(base + 2);
                 }
             } else {
-                let base_vertex = u32::try_from(acc.vertices.len()).map_err(|_| {
-                    gltf_err(source_gltf, "combined vertex count exceeded u32::MAX")
-                })?;
+                prim_verts = Vec::with_capacity(vcount);
+                let default_n = [0.0_f64, 1.0, 0.0];
                 for (i, &p_raw) in positions.iter().enumerate() {
                     let p_tr = world_matrix.transform_point([
                         f64::from(p_raw[0]),
@@ -2388,23 +3016,53 @@ impl<'a> GltfImportContext<'a> {
                             ),
                         ));
                     }
-                    let uv0 = uvs.as_ref().map_or([0.0, 0.0], |u| u[i]);
-                    acc.vertices.push(GltfVertex {
+                    let tangent = match tangents {
+                        Some(ref raw_t) => {
+                            transform_explicit_tangent(linear_matrix, det, default_n, raw_t[i])
+                        }
+                        None => [1.0, 0.0, 0.0, 1.0],
+                    };
+                    let uv0 = uv0s.as_ref().map_or([0.0, 0.0], |u| u[i]);
+                    let uv1 = uv1s.as_ref().map_or([0.0, 0.0], |u| u[i]);
+                    prim_verts.push(GltfVertex {
                         position: pos,
                         normal: [0.0, 1.0, 0.0],
+                        tangent,
                         uv0,
+                        uv1,
                     });
                 }
+                prim_indices = Vec::with_capacity(indices.len());
                 for tri in indices.as_chunks::<3>().0 {
                     let (a, b, c) = if flip_winding {
                         (tri[0], tri[2], tri[1])
                     } else {
                         (tri[0], tri[1], tri[2])
                     };
-                    acc.indices.push(base_vertex + a);
-                    acc.indices.push(base_vertex + b);
-                    acc.indices.push(base_vertex + c);
+                    prim_indices.push(a);
+                    prim_indices.push(b);
+                    prim_indices.push(c);
                 }
+            }
+
+            if tangents.is_none() {
+                generate_tangents_with_seam_split(
+                    &mut prim_verts,
+                    &mut prim_indices,
+                    normal_uv_set,
+                    has_normal_uv,
+                );
+            }
+
+            let base_vertex = u32::try_from(acc.vertices.len())
+                .map_err(|_| gltf_err(source_gltf, "combined vertex count exceeded u32::MAX"))?;
+            let _ = base_vertex
+                .checked_add(u32::try_from(prim_verts.len()).unwrap_or(u32::MAX))
+                .ok_or_else(|| gltf_err(source_gltf, "combined vertex count exceeded u32::MAX"))?;
+            acc.vertices.extend_from_slice(&prim_verts);
+            acc.indices.reserve(prim_indices.len());
+            for idx in prim_indices {
+                acc.indices.push(base_vertex + idx);
             }
 
             // An indexed primitive may reference only a subset of its accessor.
@@ -2431,7 +3089,9 @@ impl<'a> GltfImportContext<'a> {
                 material_slot,
                 gltf_material_index: prim.material,
                 had_normals: normals.is_some(),
-                had_texcoord0: uvs.is_some(),
+                had_tangents: tangents.is_some(),
+                had_texcoord0: uv0s.is_some(),
+                had_texcoord1: uv1s.is_some(),
                 reflected_winding: flip_winding,
                 local_bounds,
             });
@@ -2511,21 +3171,62 @@ pub fn import_gltf_static_with_settings(
     }
     reject_extensions(gltf_path, "asset", raw.asset.extensions.as_ref())?;
     reject_extensions(gltf_path, "root", raw.extensions.as_ref())?;
-    if !raw.extensions_required.is_empty() {
+    let collect_material_ext_sites = |ext_name: &str| -> Vec<String> {
+        raw.materials
+            .iter()
+            .enumerate()
+            .filter_map(|(mi, mat)| {
+                mat.extensions
+                    .as_ref()
+                    .and_then(|m| m.contains_key(ext_name).then(|| format!("materials[{mi}].extensions.{ext_name}")))
+            })
+            .collect()
+    };
+    let unsupported_req: Vec<&str> = raw
+        .extensions_required
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !SUPPORTED_GLTF_EXTENSIONS.contains(e))
+        .collect();
+    if !unsupported_req.is_empty() {
+        let mut sites = Vec::new();
+        for ext in &unsupported_req {
+            sites.extend(collect_material_ext_sites(ext));
+        }
+        let detail = if sites.is_empty() {
+            String::new()
+        } else {
+            format!(" (referenced at {})", sites.join(", "))
+        };
         return Err(gltf_err(
             gltf_path,
             format!(
-                "unsupported extensionsRequired: {}",
-                raw.extensions_required.join(", ")
+                "unsupported extensionsRequired: {}{detail}",
+                unsupported_req.join(", ")
             ),
         ));
     }
-    if !raw.extensions_used.is_empty() {
+    let unsupported_used: Vec<&str> = raw
+        .extensions_used
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !SUPPORTED_GLTF_EXTENSIONS.contains(e))
+        .collect();
+    if !unsupported_used.is_empty() {
+        let mut sites = Vec::new();
+        for ext in &unsupported_used {
+            sites.extend(collect_material_ext_sites(ext));
+        }
+        let detail = if sites.is_empty() {
+            String::new()
+        } else {
+            format!(" (referenced at {})", sites.join(", "))
+        };
         return Err(gltf_err(
             gltf_path,
             format!(
-                "unsupported extensionsUsed: {}",
-                raw.extensions_used.join(", ")
+                "unsupported extensionsUsed: {}{detail}",
+                unsupported_used.join(", ")
             ),
         ));
     }
@@ -2535,12 +3236,9 @@ pub fn import_gltf_static_with_settings(
             "glTF `skins` are not supported by the static geometry importer",
         ));
     }
-    if !raw.animations.is_empty() {
-        return Err(gltf_err(
-            gltf_path,
-            "glTF `animations` are not supported by the static geometry importer",
-        ));
-    }
+    // Optional keyframe `animations` (e.g. lantern wind sway in BistroExterior) are ignored
+    // by the static importer, which bakes the canonical rest pose from the node hierarchy.
+    let _ = &raw.animations;
 
     let scene_idx = match raw.scene {
         Some(idx) => {

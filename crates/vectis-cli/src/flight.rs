@@ -73,7 +73,13 @@ impl Flight {
         })
     }
     pub fn prepare_bounds(&mut self) -> Result<()> {
-        self.renderer.set_debug_entities(self.scheduler.entities())
+        let rotations = self.scheduler.entity_rotations();
+        if rotations.is_empty() {
+            self.renderer.set_debug_entities(self.scheduler.entities())
+        } else {
+            self.renderer
+                .set_debug_entities_with_rotations(self.scheduler.entities(), rotations)
+        }
     }
     pub fn cpu_peak(&self) -> u64 {
         self.scheduler.cpu_peak
@@ -168,7 +174,13 @@ impl Flight {
             "resident limit exceeded"
         );
         if changed {
-            self.renderer.update_streaming(s.visible())?;
+            let rotations = s.entity_rotations();
+            if rotations.is_empty() {
+                self.renderer.update_streaming(s.visible())?;
+            } else {
+                self.renderer
+                    .update_streaming_with_rotations(s.visible(), &rotations)?;
+            }
         }
         Ok((delayed.len(), wait))
     }

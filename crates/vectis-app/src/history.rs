@@ -321,6 +321,7 @@ pub fn operate(run: &str, req: &CameraCaptureRequest) -> Result<WorkerPayload> {
     validate_id(run)?;
     validate_id(&req.snapshot_id)?;
     validate_views(&req.views)?;
+    vectis_protocol::validate_v04_views(&req.views)?;
     vectis_protocol::validate_debug_flags(req.enable_debug_layer, req.enable_gbv)?;
     if req.action != Replay && req.replay_build_dir.is_some() {
         return Err(invalid("replay_build_dir requires action=replay"));

@@ -184,13 +184,13 @@ mod jolt_e2e {
 
         // 3. Real Jolt runs at ticks 0, 15, and 180 with side MRT views (WARP).
         let cam = side_camera(32.0, 1.5, 32.0);
-        let side_view = CaptureViewRequest {
-            name: "side".to_string(),
-            width: 128,
-            height: 128,
-            camera: cam,
-            channels: vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
-        };
+        let side_view = CaptureViewRequest::ortho(
+            "side",
+            128,
+            128,
+            cam,
+            vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
+        );
 
         let mut snaps_by_tick = BTreeMap::new();
         for tick in [0u64, 15, 180] {
@@ -511,19 +511,19 @@ mod jolt_e2e {
             backend: PhysicsBackendKind::Jolt,
             ..Default::default()
         };
-        let view = CaptureViewRequest {
-            name: "ramp_diag".to_string(),
-            width: 128,
-            height: 128,
-            camera: OrthoCamera::top_down(34.0, 20.0, 32.0, 28.0, 28.0, 0.1, 60.0),
-            channels: vec![
+        let view = CaptureViewRequest::ortho(
+            "ramp_diag",
+            128,
+            128,
+            OrthoCamera::top_down(34.0, 20.0, 32.0, 28.0, 28.0, 0.1, 60.0),
+            vec![
                 DiagnosticChannel::Rgb,
                 DiagnosticChannel::EntityId,
                 DiagnosticChannel::Depth,
                 DiagnosticChannel::Normal,
                 DiagnosticChannel::WireframeBounds,
             ],
-        };
+        );
 
         let rep = execute_session_run(
             "m13-ramp-t90",

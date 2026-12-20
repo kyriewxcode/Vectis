@@ -13,13 +13,13 @@ use vectis_supervisor::{
 };
 
 fn view(center: f64) -> CaptureViewRequest {
-    CaptureViewRequest {
-        name: "roof".into(),
-        width: 128,
-        height: 128,
-        camera: OrthoCamera::top_down(center, 80., 128., 16., 16., 0.25, 200.),
-        channels: vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
-    }
+    CaptureViewRequest::ortho(
+        "roof",
+        128,
+        128,
+        OrthoCamera::top_down(center, 80., 128., 16., 16., 0.25, 200.),
+        vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
+    )
 }
 
 struct Case {

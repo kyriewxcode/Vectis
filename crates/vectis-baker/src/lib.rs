@@ -19,31 +19,35 @@ use sha2::{Digest, Sha256};
 use vectis_math::{Aabb64, ChunkCoord};
 use vectis_protocol::{ErrorCode, ProtocolError, WorldBuildReport, WorldBuildRequest};
 use vectis_world::{
-    chunk_key, compute_bake_format_versions_hash, compute_import_config_hash,
-    compute_shared_mesh_hash, load_and_merge_world_with_assets, load_and_validate_shared_mesh,
+    build_submesh_material_sources, chunk_key, compute_bake_format_versions_hash,
+    compute_import_config_hash, compute_shared_mesh_hash, encode_geometry_binary,
+    encode_shared_mesh_binary, load_and_merge_world_with_assets, load_and_validate_shared_mesh,
     load_provenance_index, load_world_manifest, sha256_hex, shared_mesh_path,
     validate_baked_chunk_header, validation_report_to_error, BakedChunk, ChunkStaticInstance,
     CrossChunkRef, DependencyEntry, LatestRevisionPointer, MergedWorld, ProvenanceIndex,
-    ResolvedWorldAsset, SharedMeshAsset, WorldManifest, ASSET_CATALOG_FORMAT_VERSION,
+    ResolvedWorldAsset, SharedMeshAsset, SubmeshMaterialSourceInfo, WorldManifest,
     CHUNK_FORMAT_VERSION,
 };
 
 pub use vectis_world::{
     asset_catalog_path, classify_world_asset, compute_geometry_hash, compute_material_hash,
-    compute_texture_hash, decode_png_bytes_rgba8, decode_png_rgba8, home_chunk_for_aabb,
-    import_gltf_static, import_gltf_static_with_settings, load_and_validate_geometry_asset,
+    compute_texture_hash, decode_geometry_bytes, decode_png_bytes_rgba8, decode_png_rgba8,
+    decode_shared_mesh_bytes, home_chunk_for_aabb, import_gltf_static,
+    import_gltf_static_with_settings, load_and_validate_geometry_asset,
     load_and_validate_material_asset, load_and_validate_texture_asset, load_asset_catalog,
     shared_geometry_path, shared_material_path, shared_texture_meta_path,
-    shared_texture_pixels_path, transform_local_bounds_to_world, validate_world,
-    validate_world_with_settings, AlphaMode, ArtifactRefEntry, AssetBindingRecord,
+    shared_texture_pixels_path, texture_slot_channel_roles, transform_local_bounds_to_world,
+    validate_world, validate_world_with_settings, AlphaMode, ArtifactRefEntry, AssetBindingRecord,
     AssetCatalogManifest, ColorSpace, DecodedPng, GeometryAsset, GeometrySubmesh,
     GltfImportSettings, GltfVertex, ImportedGltfAsset, ImportedGltfDependency,
     ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture, ImportedMaterialTextureRef,
     ImportedPrimitive, LoadedCatalogAsset, LoadedGeometryAsset, LoadedTextureAsset, MaterialAsset,
-    MaterialTextureBinding, SharedAssetCache, SharedAssetCacheStats, TextureArtifactRefEntry,
-    TextureAsset, TextureMagFilter, TextureMinFilter, TexturePixelFormat, TextureSamplerDesc,
-    TextureWrap, WorldAssetKind, GEOMETRY_ARTIFACT_VERSION, GLTF_IMPORTER_VERSION,
-    GLTF_VERTEX_STRIDE_BYTES, MATERIAL_ARTIFACT_VERSION, TEXTURE_ARTIFACT_VERSION,
+    MaterialHashParams, MaterialTextureBinding, SharedAssetCache, SharedAssetCacheStats,
+    TextureArtifactRefEntry, TextureAsset, TextureMagFilter, TextureMinFilter, TexturePixelFormat,
+    TextureSamplerDesc, TextureSlotSourceInfo, TextureWrap, WorldAssetKind,
+    ASSET_CATALOG_FORMAT_VERSION, GEOMETRY_ARTIFACT_VERSION, GEOMETRY_BINARY_MAGIC,
+    GLTF_IMPORTER_VERSION, GLTF_VERTEX_STRIDE_BYTES, MATERIAL_ARTIFACT_VERSION,
+    SHARED_MESH_BINARY_MAGIC, SHARED_MESH_BINARY_VERSION, TEXTURE_ARTIFACT_VERSION,
     UNIT_BOX_LOCAL_BOUNDS,
 };
 
@@ -251,7 +255,13 @@ fn stage_imported_gltf(
     imported: &ImportedGltfAsset,
     import_settings: &GltfImportSettings,
     staged: &mut StagedArtifacts,
-) -> (String, String, Vec<String>, Vec<String>) {
+) -> (
+    String,
+    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<SubmeshMaterialSourceInfo>,
+) {
     let geom = GeometryAsset::from_imported_geometry(&imported.geometry, import_settings);
     let geometry_hash = geom.geometry_hash.clone();
     let shared_mesh = geom.to_shared_mesh_asset(&format!("geometry:{geometry_hash}"));
@@ -290,18 +300,21 @@ fn stage_imported_gltf(
     for prim in &imported.geometry.primitives {
         let mat_hash = imported_mat_hashes[prim.material_slot].clone();
         if let Some(mat_asset) = staged.materials.get(&mat_hash) {
-            if let Some(ref tb) = mat_asset.base_color_texture {
+            for (_slot, tb) in mat_asset.all_texture_bindings() {
                 used_textures.insert(tb.texture_hash.clone());
             }
         }
         submesh_materials.push(mat_hash);
     }
+    let submesh_material_sources =
+        build_submesh_material_sources(imported, &imported_mat_hashes, &imported_tex_hashes);
 
     (
         geometry_hash,
         shared_mesh_hash,
         submesh_materials,
         used_textures.into_iter().collect(),
+        submesh_material_sources,
     )
 }
 
@@ -381,11 +394,13 @@ fn write_staged_artifacts(
                 sha256: mat_hash.clone(),
                 disk_bytes,
                 decoded_bytes: std::mem::size_of::<MaterialAsset>() as u64,
+                vertex_count: 0,
+                index_count: 0,
             },
         );
     }
 
-    // 3. Separated geometry artifacts (`.vgeom`)
+    // 3. Separated geometry artifacts (`.vgeom` framed binary v2)
     for (geom_hash, geom_asset) in &staged.geometries {
         let geom_path = shared_geometry_path(build_dir, geom_hash);
         let disk_bytes = if !full_rebake && geom_path.is_file() {
@@ -393,12 +408,7 @@ fn write_staged_artifacts(
             file_disk_bytes(&geom_path)?
         } else {
             maybe_fail(fail_at, BakeFailStage::WriteSharedGeometry)?;
-            let bytes = serde_json::to_vec_pretty(geom_asset).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::BakeFailed,
-                    format!("serialize geometry '{geom_hash}' failed: {e}"),
-                )
-            })?;
+            let bytes = encode_geometry_binary(geom_asset)?;
             write_atomic_bytes(&geom_path, &bytes)?;
             stats.geometries_written += 1;
             bytes.len() as u64
@@ -412,23 +422,20 @@ fn write_staged_artifacts(
                 sha256: geom_hash.clone(),
                 disk_bytes,
                 decoded_bytes: geom_asset.decoded_bytes,
+                vertex_count: geom_asset.vertex_count,
+                index_count: geom_asset.index_count,
             },
         );
     }
 
-    // 4. Backward-compatible SharedMeshAsset (`.vmesh`)
+    // 4. Backward-compatible SharedMeshAsset (`.vmesh` framed binary)
     for (mesh_hash, mesh_asset) in &staged.meshes {
         let mesh_path = shared_mesh_path(build_dir, mesh_hash);
         if !full_rebake && mesh_path.is_file() {
             stats.shared_meshes_reused += 1;
         } else {
             maybe_fail(fail_at, BakeFailStage::WriteSharedGeometry)?;
-            let bytes = serde_json::to_vec_pretty(mesh_asset).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::BakeFailed,
-                    format!("serialize shared mesh '{mesh_hash}' failed: {e}"),
-                )
-            })?;
+            let bytes = encode_shared_mesh_binary(mesh_asset)?;
             write_atomic_bytes(&mesh_path, &bytes)?;
             stats.shared_meshes_written += 1;
         }
@@ -450,7 +457,7 @@ pub fn bake_gltf_artifacts(
 ) -> Result<BakedGltfArtifactsReport, ProtocolError> {
     let imported = import_gltf_static_with_settings(gltf_path, settings)?;
     let mut staged = StagedArtifacts::default();
-    let (geometry_hash, shared_mesh_hash, submesh_materials, texture_hashes) =
+    let (geometry_hash, shared_mesh_hash, submesh_materials, texture_hashes, _sources) =
         stage_imported_gltf(&imported, settings, &mut staged);
 
     let write_stats = write_staged_artifacts(build_dir, false, None, &staged)?;
@@ -537,12 +544,12 @@ fn verify_revision_before_publish(
     }
     for mat_hash in catalog.materials.keys() {
         let (mat, _) = load_and_validate_material_asset(build_dir, mat_hash)?;
-        if let Some(ref tb) = mat.base_color_texture {
+        for (slot_name, tb) in mat.all_texture_bindings() {
             if !catalog.textures.contains_key(&tb.texture_hash) {
                 return Err(ProtocolError::new(
                     ErrorCode::VerificationFailed,
                     format!(
-                        "material '{mat_hash}' references undeclared texture '{}' in catalog '{world_revision}'",
+                        "material '{mat_hash}' slot '{slot_name}' references undeclared texture '{}' in catalog '{world_revision}'",
                         tb.texture_hash
                     ),
                 ));
@@ -774,14 +781,26 @@ pub fn build_with_publish_guard(
                         geometry_hash,
                         shared_mesh_hash,
                         local_bounds: UNIT_BOX_LOCAL_BOUNDS,
-                        submesh_materials: vec![mat_hash],
+                        submesh_materials: vec![mat_hash.clone()],
                         texture_hashes: Vec::new(),
+                        submesh_material_sources: vec![SubmeshMaterialSourceInfo {
+                            submesh_index: 0,
+                            gltf_material_index: None,
+                            material_name: Some("builtin_default_opaque".to_string()),
+                            material_hash: mat_hash,
+                            texture_slots: Vec::new(),
+                        }],
                     },
                 );
             }
             ResolvedWorldAsset::Gltf(imported) => {
-                let (geometry_hash, shared_mesh_hash, submesh_materials, texture_hashes) =
-                    stage_imported_gltf(imported, &opts.import_settings, &mut staged);
+                let (
+                    geometry_hash,
+                    shared_mesh_hash,
+                    submesh_materials,
+                    texture_hashes,
+                    submesh_material_sources,
+                ) = stage_imported_gltf(imported, &opts.import_settings, &mut staged);
 
                 shared_meshes.insert(asset_id.clone(), shared_mesh_hash.clone());
                 asset_bindings.insert(
@@ -794,6 +813,7 @@ pub fn build_with_publish_guard(
                         local_bounds: imported.local_bounds,
                         submesh_materials,
                         texture_hashes,
+                        submesh_material_sources,
                     },
                 );
 

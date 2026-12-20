@@ -31,11 +31,7 @@ fn dimensions(w: u32, h: u32, level: u32) -> [u32; 2] {
 
 impl Occlusion {
     pub fn enabled(v: &View) -> bool {
-        v.hi_z
-            && !v.reference
-            && v.channels
-                .iter()
-                .any(|ch| !matches!(ch, Channel::WireframeBounds | Channel::OverdrawLod))
+        v.hi_z && !v.reference && v.needs_opaque()
     }
     pub fn allocate(
         d: &ID3D12Device,

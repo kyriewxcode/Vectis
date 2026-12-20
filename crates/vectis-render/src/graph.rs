@@ -11,6 +11,7 @@ pub enum State {
     Indirect,
     Target,
     Depth,
+    DepthRead,
     Source,
     Destination,
     Shader,
@@ -101,6 +102,7 @@ impl Graph {
                                 | State::Shader
                                 | State::Source
                                 | State::Uav
+                                | State::DepthRead
                                 | State::Acceleration
                         ),
                         "{pass}: invalid read {n}"

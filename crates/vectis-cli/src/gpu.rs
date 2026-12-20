@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use vectis_math::{Camera, DVec3, OrthoCamera};
 use vectis_protocol::{DiagnosticChannel as Ch, SnapshotEntityRecord, WorldBuildRequest};
 use vectis_render::scene::{Library, Sources};
-use vectis_rhi_dx12::city::{FrameResult, Renderer, View, ALL};
+use vectis_rhi_dx12::city::{ExtraChannel, FrameResult, Renderer, View, ALL};
 use vectis_world::{load_baked_chunk, load_world_manifest, WorldManifest};
 
 pub fn fresh(path: &Path) -> Result<()> {
@@ -38,29 +38,43 @@ pub fn renderer(cli: &Cli, world: &WorldManifest, dir: &Path, budget: u64) -> Re
         budget,
     )
 }
-pub fn records(dir: &Path, world: &WorldManifest) -> Result<Vec<SnapshotEntityRecord>> {
+pub fn records_with_rotations(
+    dir: &Path,
+    world: &WorldManifest,
+) -> Result<(Vec<SnapshotEntityRecord>, BTreeMap<String, [f64; 4]>)> {
     let mut entities = Vec::new();
+    let mut rotations = BTreeMap::new();
     for &c in &world.chunks {
         let chunk = load_baked_chunk(dir, world, c)?.context("missing baked chunk")?;
-        entities.extend(chunk.instances.iter().map(|i| i.to_snapshot_record()));
+        for inst in &chunk.instances {
+            entities.push(inst.to_snapshot_record());
+            if !vectis_protocol::is_identity_rotation(&inst.rotation) {
+                rotations.insert(inst.entity_id.clone(), inst.rotation);
+            }
+        }
     }
     entities.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
     ensure!(
         entities.len() == world.entity_chunk_index.len(),
         "instance count mismatch"
     );
-    Ok(entities)
+    Ok((entities, rotations))
 }
-fn setup(cli: &Cli, world: &Path, out: &Path) -> Result<(Renderer, WorldManifest)> {
+#[allow(dead_code)]
+pub fn records(dir: &Path, world: &WorldManifest) -> Result<Vec<SnapshotEntityRecord>> {
+    Ok(records_with_rotations(dir, world)?.0)
+}
+fn setup(cli: &Cli, world: &Path, out: &Path, budget: u64) -> Result<(Renderer, WorldManifest)> {
     fresh(out)?;
     let dir = out.join("build");
     let manifest = bake(world, &dir)?;
-    let mut engine = renderer(cli, &manifest, &dir, 512 << 20)?;
-    engine.update(
-        &records(&dir, &manifest)?,
-        &manifest.chunks,
-        &Sources::default(),
-    )?;
+    let mut engine = renderer(cli, &manifest, &dir, budget)?;
+    let (entities, rotations) = records_with_rotations(&dir, &manifest)?;
+    if rotations.is_empty() {
+        engine.update(&entities, &manifest.chunks, &Sources::default())?;
+    } else {
+        engine.update_with_rotations(&entities, &rotations, &manifest.chunks, &Sources::default())?;
+    }
     Ok((engine, manifest))
 }
 fn save(out: &Path, report: &Value, cli: &Cli) -> Result<()> {
@@ -103,7 +117,7 @@ fn check_pick(frame: &FrameResult, v: &View, entity: &str) -> Result<Value> {
 
 pub fn verify(cli: &Cli, world: &Path, out: &Path) -> Result<()> {
     ensure!(!cli.no_debug_layer, "verify-gpu requires the Debug Layer");
-    let (mut r, manifest) = setup(cli, world, out)?;
+    let (mut r, manifest) = setup(cli, world, out, 512 << 20)?;
     let ortho = View::new(
         511,
         319,
@@ -201,8 +215,6 @@ pub struct Capture {
     target: Vec<f64>,
     #[arg(long, default_value_t = 34.)]
     fov: f32,
-    #[arg(long, default_value_t = 1.)]
-    exposure: f32,
     #[arg(long, default_value_t = 55.)]
     lod_pixels: f32,
     #[arg(long, default_value = "rgb", value_delimiter = ',')]
@@ -213,6 +225,9 @@ pub struct Capture {
     reference: bool,
     #[arg(long)]
     no_environment: bool,
+    /// GPU VRAM budget in bytes (default 4 GiB for hardware scenes like Bistro).
+    #[arg(long)]
+    gpu_budget: Option<u64>,
 }
 pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
     let xyz = |v: &[f64]| -> Result<_> {
@@ -226,15 +241,21 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
         c.width as f32 / c.height as f32,
     );
     let mut view = View::new(c.width, c.height, camera);
-    view.channels = if c.channels == ["all"] {
-        ALL.into()
-    } else {
-        c.channels
-            .iter()
-            .map(|s| serde_json::from_value(json!(s)))
-            .collect::<Result<_, _>>()?
-    };
     c.appearance.apply(&mut view);
+    view.channels.clear();
+    if c.channels == ["all"] {
+        view.channels = ALL.into();
+    } else {
+        for s in &c.channels {
+            if let Some(ex) = ExtraChannel::parse(s) {
+                view.extra_channels.insert(ex);
+            } else {
+                let ch: Ch = serde_json::from_value(json!(s))
+                    .with_context(|| format!("unsupported diagnostic channel '{s}'"))?;
+                view.channels.insert(ch);
+            }
+        }
+    }
     view.weather = view.weather.at_tick(c.weather_tick);
     if let Some(s) = &c.sun {
         ensure!(
@@ -243,25 +264,42 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
         );
         view.sun = Some([s[0], s[1]]);
     }
-    view.exposure = c.exposure;
     view.lod_pixels = c.lod_pixels;
     view.lod_colors = c.lod_colors;
     view.reference = c.reference;
     view.environment = !c.no_environment;
-    let (mut r, manifest) = setup(cli, &c.world, &c.out)?;
+    let budget = c.gpu_budget.unwrap_or(4 << 30);
+    let (mut r, manifest) = setup(cli, &c.world, &c.out, budget)?;
     if view.hi_z && !view.reference {
         r.capture(&view)?.verify()?;
     }
     let frame = r.capture(&view)?;
     frame.verify()?;
-    let files: BTreeMap<_, _> = frame.export(&view, &c.out)?;
+    let (files, extra_files) = frame.export_extended(&view, &c.out)?;
+    let files: BTreeMap<_, _> = files;
     let messages = r.messages();
     save(
         &c.out,
-        &json!({"adapter":r.adapter(),"revision":manifest.world_revision,"channels":files,"camera":camera,
-        "sun":view.sun.unwrap_or(manifest.sun_angle_deg),"appearance":c.appearance,"path":r.render_path(&view),
-        "weather":view.weather,"weather_tick":c.weather_tick,
-        "exposure":view.exposure,"environment":view.environment,"draws":frame.telemetry,"debug_messages":messages,"memory":r.memory()}),
+        &json!({
+            "adapter": r.adapter(),
+            "revision": manifest.world_revision,
+            "channels": files,
+            "extra_channels": extra_files,
+            "short_id_to_entity": frame.mapping,
+            "camera": camera,
+            "sun": view.sun.unwrap_or(manifest.sun_angle_deg),
+            "appearance": c.appearance,
+            "shading_mode": view.shading_mode.as_str(),
+            "fxaa": view.fxaa,
+            "path": r.render_path(&view),
+            "weather": view.weather,
+            "weather_tick": c.weather_tick,
+            "exposure": view.exposure,
+            "environment": view.environment,
+            "draws": frame.telemetry,
+            "debug_messages": messages,
+            "memory": r.memory()
+        }),
         cli,
     )?;
     ensure!(messages.is_empty(), "DX12 diagnostics: {messages:?}");

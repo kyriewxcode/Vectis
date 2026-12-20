@@ -1,0 +1,44 @@
+// Vectis V0.4 Bistro Exterior + Street-Corner LookDev Calibration Props (Base Layer)
+// Vectis transform contract: v_world = position + rotation.rotate_vec3(v_local * half_extents)
+// Explicit neutral `color r=1.0 g=1.0 b=1.0` is set on every textured glTF entity so albedo is never tinted.
+// All 4 LookDev props sit flush on Bistro West Cobblestone Plaza at exact y = 0.231617 m (max error <= 0.0002 mm).
+schema_version 1
+
+entity "bistro_exterior" {
+    asset "../../artifacts/bistro/gltf/BistroExterior_no_blend.gltf"
+    position x=0.0 y=0.0 z=0.0
+    half_extents x=0.625 y=0.625 z=0.625
+    color r=1.0 g=1.0 b=1.0
+}
+
+entity "prop_gray_sphere" {
+    asset "../../artifacts/v04/assets/street_props/prop_gray_sphere.gltf"
+    position x=-10.535 y=0.231617 z=-4.784
+    half_extents x=1.0 y=1.0 z=1.0
+    rotation pitch=0.0 yaw=-93.5 roll=0.0
+    color r=1.0 g=1.0 b=1.0
+}
+
+entity "prop_metal_sphere" {
+    asset "../../artifacts/v04/assets/street_props/prop_metal_sphere.gltf"
+    position x=-10.762 y=0.231617 z=-3.965
+    half_extents x=1.0 y=1.0 z=1.0
+    rotation pitch=0.0 yaw=-99.5 roll=0.0
+    color r=1.0 g=1.0 b=1.0
+}
+
+entity "prop_roughness_ladder" {
+    asset "../../artifacts/v04/assets/street_props/prop_roughness_ladder.gltf"
+    position x=-10.751 y=0.231617 z=-2.509
+    half_extents x=1.0 y=1.0 z=1.0
+    rotation pitch=0.0 yaw=-107.5 roll=0.0
+    color r=1.0 g=1.0 b=1.0
+}
+
+entity "prop_m23_matte_panel" {
+    asset "../../artifacts/v04/assets/street_props/prop_m23_matte_panel.gltf"
+    position x=-11.31 y=0.231617 z=-1.056
+    half_extents x=1.0 y=1.0 z=1.0
+    rotation pitch=0.0 yaw=-105.5 roll=0.0
+    color r=1.0 g=1.0 b=1.0
+}

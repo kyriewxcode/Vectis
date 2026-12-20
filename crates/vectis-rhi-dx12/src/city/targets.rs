@@ -9,15 +9,27 @@ pub(super) struct Targets {
     pub plan: Plan,
     pub resources: BTreeMap<Name, ID3D12Resource>,
     pub channels: BTreeSet<Channel>,
+    pub extra_channels: BTreeSet<ExtraChannel>,
     pub width: u32,
     pub height: u32,
-    pub mask: u32,
+    pub mask: u64,
     pub mesh: Option<mesh::Cache>,
     mesh_budget: u64,
     virtual_geometry: bool,
     pub capture: bool,
     pub max_commands: u32,
-    pub colors: Vec<(Channel, Name)>,
+    pub opaque_rtv_count: u32,
+    pub has_hdr: bool,
+    pub hdr_fp32: bool,
+    pub ao_in_ambient: bool,
+    pub fxaa: bool,
+    pub shading_mode: ShadingMode,
+    pub hdr_srv: u32,
+    pub fxaa_src_srv: u32,
+    pub core_targets: Vec<(Channel, Name)>,
+    pub extra_targets: Vec<(ExtraChannel, Name)>,
+    rgb_rtv_slot: Option<u32>,
+    tonemap_rtv_slot: Option<u32>,
     rtv: Heap,
     pub(super) dsv: Heap,
     pub lighting: Lighting,
@@ -28,30 +40,39 @@ pub(super) struct Targets {
 impl Targets {
     pub fn matches(&self, v: &View, required_commands: u32) -> bool {
         self.width == v.width
-            && (self.mask & (1 << 8) != 0) == v.dxr
+            && self.height == v.height
+            && (self.mask & MASK_DXR != 0) == v.dxr
             && self.mesh.is_some() == v.mesh_shaders
             && self.mesh_budget == v.mesh_budget
             && self.virtual_geometry == v.virtual_geometry
-            && self.height == v.height
             && self.channels == v.channels
+            && self.extra_channels == v.extra_channels
+            && self.fxaa == v.fxaa
+            && self.shading_mode == v.shading_mode
             && self.capture == v.capture
             && self.lighting == Lighting::from_view(v)
             && self.hiz.is_some() == Occlusion::enabled(v)
             && self.max_commands >= required_commands
     }
+
     pub fn new(
         d: &ID3D12Device,
         scene: &Storage,
         view: &View,
-        mask: u32,
+        mask: u64,
         max_commands: u32,
     ) -> Result<Self> {
         let (w, h) = (view.width, view.height);
-        let rtv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, false, "view RTV")?;
-        let dsv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 3, false, "view DSV")?;
+        // Up to 8 opaque RTVs + final rgb + optional pre-FXAA tonemap_rgb = 10 RTV slots.
+        let rtv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 10, false, "view RTV")?;
+        let dsv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4, false, "view DSV")?;
         let mut graph = Graph::default();
         let mut resources = BTreeMap::new();
-        let mut colors = Vec::new();
+        let mut core_targets = Vec::new();
+        let mut extra_targets = Vec::new();
+        let hdr_srv = scene.view_base + lighting::LIGHT_VIEWS + 1;
+        let fxaa_src_srv = scene.view_base + lighting::LIGHT_VIEWS + 2;
+
         resources.insert(
             "commands",
             uav(
@@ -70,7 +91,7 @@ impl Targets {
         graph.pass("cull", [Update("stats"), Write("commands", Uav)]);
         let dependencies = [Read("commands", Indirect), Read("stats", Indirect)];
         let mut outputs = Vec::new();
-        if view.dxr && view.channels.contains(&Channel::Rgb) {
+        if view.dxr && view.needs_lighting() && view.shading_mode == ShadingMode::Pbr {
             graph.import("tlas", Acceleration);
             graph.pass("dxr_build", [Write("tlas", Acceleration)]);
             outputs.push(Read("tlas", Acceleration));
@@ -99,10 +120,18 @@ impl Targets {
             outputs.push(Update("mesh_stats"));
             copy.push(Read("mesh_stats", Source));
         }
-        for (channel, name, _, format) in COLORS {
-            if !view.channels.contains(&channel) {
-                continue;
-            }
+
+        let mut next_rtv = 0u32;
+        let has_hdr = view.needs_hdr();
+        let hdr_fp32 = view.extra_channels.contains(&ExtraChannel::Hdr);
+        let want_amb = view.extra_channels.contains(&ExtraChannel::Ambient);
+        let want_ao = view.extra_channels.contains(&ExtraChannel::Ao);
+        let ao_in_ambient = want_amb && want_ao;
+
+        let alloc_rtv = |next_rtv: &mut u32,
+                         name: Name,
+                         format: DXGI_FORMAT|
+         -> Result<(u32, ID3D12Resource)> {
             let desc = texture_desc(w, h, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
             let tex = allocate(
                 d,
@@ -111,15 +140,94 @@ impl Targets {
                 D3D12_RESOURCE_STATE_COMMON,
                 name,
             )?;
-            unsafe { d.CreateRenderTargetView(&tex, None, rtv.at(colors.len() as u32)) };
-            colors.push((channel, name));
+            let slot = *next_rtv;
+            unsafe { d.CreateRenderTargetView(&tex, None, rtv.at(slot)) };
+            *next_rtv += 1;
+            Ok((slot, tex))
+        };
+
+        // Allocate opaque-pass RTVs in the exact SV_TargetN order compiled by Pipelines::prepare.
+        if has_hdr {
+            let fmt = if hdr_fp32 {
+                DXGI_FORMAT_R32G32B32A32_FLOAT
+            } else {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            };
+            let (_, tex) = alloc_rtv(&mut next_rtv, "hdr", fmt)?;
+            unsafe {
+                d.CreateShaderResourceView(&tex, None, scene.texture_heap.at(hdr_srv));
+            }
+            resources.insert("hdr", tex);
+            outputs.push(Write("hdr", Target));
+            if hdr_fp32 {
+                extra_targets.push((ExtraChannel::Hdr, "hdr"));
+                if view.capture {
+                    copy.push(Read("hdr", Source));
+                }
+            }
+        }
+        for (ch, name, fmt) in [
+            (Channel::EntityId, "entity_id", DXGI_FORMAT_R32_UINT),
+            (Channel::Albedo, "albedo", DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (Channel::Normal, "normal", DXGI_FORMAT_R32G32B32A32_FLOAT),
+        ] {
+            if !view.channels.contains(&ch) {
+                continue;
+            }
+            let (_, tex) = alloc_rtv(&mut next_rtv, name, fmt)?;
             resources.insert(name, tex);
             outputs.push(Write(name, Target));
+            core_targets.push((ch, name));
             if view.capture {
                 copy.push(Read(name, Source));
             }
         }
-        if !colors.is_empty() || view.channels.contains(&Channel::Depth) {
+        for (ech, name, fmt) in [
+            (ExtraChannel::Direct, "direct", DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (
+                ExtraChannel::Ambient,
+                "ambient",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ),
+            (
+                ExtraChannel::Reflection,
+                "reflection",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ),
+            (
+                ExtraChannel::Emissive,
+                "emissive",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ),
+        ] {
+            if !view.extra_channels.contains(&ech) {
+                continue;
+            }
+            let (_, tex) = alloc_rtv(&mut next_rtv, name, fmt)?;
+            resources.insert(name, tex);
+            outputs.push(Write(name, Target));
+            extra_targets.push((ech, name));
+            if view.capture {
+                copy.push(Read(name, Source));
+            }
+        }
+        if want_ao && !want_amb {
+            let (_, tex) = alloc_rtv(&mut next_rtv, "ao", DXGI_FORMAT_R32_FLOAT)?;
+            resources.insert("ao", tex);
+            outputs.push(Write("ao", Target));
+            extra_targets.push((ExtraChannel::Ao, "ao"));
+            if view.capture {
+                copy.push(Read("ao", Source));
+            }
+        }
+        let opaque_rtv_count = next_rtv;
+        ensure!(
+            opaque_rtv_count <= 8,
+            "opaque pass exceeded 8 RTVs ({opaque_rtv_count})"
+        );
+
+        let has_depth = opaque_rtv_count > 0 || view.channels.contains(&Channel::Depth);
+        if has_depth {
             let desc = texture_desc(
                 w,
                 h,
@@ -133,7 +241,16 @@ impl Targets {
                 D3D12_RESOURCE_STATE_COMMON,
                 "depth",
             )?;
-            unsafe { d.CreateDepthStencilView(&depth, None, dsv.at(0)) };
+            unsafe {
+                d.CreateDepthStencilView(&depth, None, dsv.at(0));
+                let ro_dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+                    ..Default::default()
+                };
+                d.CreateDepthStencilView(&depth, Some(&ro_dsv), dsv.at(3));
+            }
             resources.insert("depth", depth);
             outputs.push(Write("depth", Depth));
             if view.capture && view.channels.contains(&Channel::Depth) {
@@ -141,6 +258,47 @@ impl Targets {
             }
             graph.pass("opaque", outputs);
         }
+
+        let mut rgb_rtv_slot = None;
+        let mut tonemap_rtv_slot = None;
+        if view.channels.contains(&Channel::Rgb) {
+            let (rgb_slot, rgb_tex) = alloc_rtv(&mut next_rtv, "rgb", DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            resources.insert("rgb", rgb_tex);
+            rgb_rtv_slot = Some(rgb_slot);
+            core_targets.push((Channel::Rgb, "rgb"));
+            if view.capture {
+                copy.push(Read("rgb", Source));
+            }
+
+            if view.fxaa {
+                let (tm_slot, tm_tex) =
+                    alloc_rtv(&mut next_rtv, "tonemap_rgb", DXGI_FORMAT_R8G8B8A8_UNORM)?;
+                unsafe {
+                    d.CreateShaderResourceView(&tm_tex, None, scene.texture_heap.at(fxaa_src_srv));
+                }
+                resources.insert("tonemap_rgb", tm_tex);
+                tonemap_rtv_slot = Some(tm_slot);
+                graph.pass("tonemap", [Read("hdr", Shader), Write("tonemap_rgb", Target)]);
+                graph.pass(
+                    "fxaa",
+                    [
+                        Read("tonemap_rgb", Shader),
+                        Read("depth", DepthRead),
+                        Write("rgb", Target),
+                    ],
+                );
+            } else {
+                graph.pass(
+                    "tonemap",
+                    [
+                        Read("hdr", Shader),
+                        Read("depth", DepthRead),
+                        Write("rgb", Target),
+                    ],
+                );
+            }
+        }
+
         if view.channels.contains(&Channel::OverdrawLod) {
             resources.insert("fragments", uav(d, w as u64 * h as u64 * 4, "fragments")?);
             graph.pass("clear_heat", [Write("fragments", Uav)]);
@@ -166,13 +324,25 @@ impl Targets {
             lighting,
             hiz,
             resources,
-            colors,
+            opaque_rtv_count,
+            has_hdr,
+            hdr_fp32,
+            ao_in_ambient,
+            fxaa: view.fxaa,
+            shading_mode: view.shading_mode,
+            hdr_srv,
+            fxaa_src_srv,
+            core_targets,
+            extra_targets,
+            rgb_rtv_slot,
+            tonemap_rtv_slot,
             mask,
             rtv,
             dsv,
             width: w,
             height: h,
             channels: view.channels.clone(),
+            extra_channels: view.extra_channels.clone(),
             capture: view.capture,
             max_commands,
         })
@@ -194,6 +364,7 @@ impl Targets {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
     }
+
     fn draw(&self, list: &ID3D12GraphicsCommandList, p: &Pipelines, reference: Option<&[Command]>) {
         unsafe {
             if let Some(cmds) = reference {
@@ -206,6 +377,7 @@ impl Targets {
             }
         }
     }
+
     pub fn opaque(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -213,29 +385,32 @@ impl Targets {
         reference: Option<&[Command]>,
         environment: bool,
     ) -> Result<()> {
-        let clear = [16. / 255., 24. / 255., 40. / 255., 1.];
+        let zero = [0.0f32; 4];
         unsafe {
-            for (i, (channel, _)) in self.colors.iter().enumerate() {
-                let value = if *channel == Channel::Rgb {
-                    &clear
-                } else {
-                    &[0.; 4]
-                };
-                list.ClearRenderTargetView(self.rtv.at(i as u32), value, None);
+            for i in 0..self.opaque_rtv_count {
+                list.ClearRenderTargetView(self.rtv.at(i), &zero, None);
             }
             let start = self.rtv.at(0);
-            if self.channels.contains(&Channel::Rgb) && environment {
+            if self.has_hdr && environment && self.shading_mode == ShadingMode::Pbr {
                 list.OMSetRenderTargets(1, Some(&start), true, None);
-                list.SetPipelineState(&p.sky);
+                list.SetPipelineState(if self.hdr_fp32 {
+                    &p.sky_fp32
+                } else {
+                    &p.sky_fp16
+                });
                 list.DrawInstanced(3, 1, 0, 0);
             }
             list.ClearDepthStencilView(self.dsv.at(0), D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
-            list.OMSetRenderTargets(
-                self.colors.len() as u32,
-                Some(&start),
-                true,
-                Some(&self.dsv.at(0)),
-            );
+            if self.opaque_rtv_count > 0 {
+                list.OMSetRenderTargets(
+                    self.opaque_rtv_count,
+                    Some(&start),
+                    true,
+                    Some(&self.dsv.at(0)),
+                );
+            } else {
+                list.OMSetRenderTargets(0, None, false, Some(&self.dsv.at(0)));
+            }
             list.SetPipelineState(&p.opaque[&self.mask]);
         }
         if self.mesh.is_some() {
@@ -248,9 +423,42 @@ impl Targets {
         }
         Ok(())
     }
-    /// Draw opt-in collision debug line segments onto RT0 (`Rgb`) only, using
+
+    pub fn tonemap(&self, list: &ID3D12GraphicsCommandList, p: &Pipelines) -> Result<()> {
+        let slot = if self.fxaa {
+            self.tonemap_rtv_slot.context("missing tonemap_rgb RTV")?
+        } else {
+            self.rgb_rtv_slot.context("missing rgb RTV")?
+        };
+        let pso = if self.fxaa {
+            p.tonemap_fxaa.as_ref().context("missing tonemap_fxaa PSO")?
+        } else {
+            &p.tonemap_direct
+        };
+        let rt = self.rtv.at(slot);
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&rt), true, None);
+            list.SetPipelineState(pso);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        Ok(())
+    }
+
+    pub fn fxaa(&self, list: &ID3D12GraphicsCommandList, p: &Pipelines) -> Result<()> {
+        let slot = self.rgb_rtv_slot.context("missing rgb RTV")?;
+        let pso = p.fxaa.as_ref().context("missing fxaa PSO")?;
+        let rt = self.rtv.at(slot);
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&rt), true, None);
+            list.SetPipelineState(pso);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Draw opt-in collision debug line segments onto final `rgb` only, using
     /// read-only Reversed-Z depth testing so `EntityId`/`Albedo`/`Normal`/`Depth`
-    /// remain bit-exact untouched.
+    /// and pre-exposure HDR attachments remain bit-exact untouched.
     pub fn wireframe_overlay(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -258,15 +466,18 @@ impl Targets {
         vertices: &ID3D12Resource,
         vertex_count: u32,
     ) -> Result<()> {
-        if vertex_count == 0 || !self.channels.contains(&Channel::Rgb) {
+        let Some(rgb_slot) = self.rgb_rtv_slot else {
+            return Ok(());
+        };
+        if vertex_count == 0 {
             return Ok(());
         }
         let (occluded, visible) = p
             .wire
             .as_ref()
             .context("wireframe overlay pipeline missing")?;
-        let rgb = self.rtv.at(0);
-        let dsv = self.dsv.at(0);
+        let rgb = self.rtv.at(rgb_slot);
+        let dsv = self.dsv.at(3);
         let occluded_alpha = [0.28_f32.to_bits(), 0u32];
         let visible_alpha = [1.0_f32.to_bits(), 0u32];
         unsafe {
@@ -286,6 +497,7 @@ impl Targets {
         }
         Ok(())
     }
+
     pub fn overdraw(
         &self,
         list: &ID3D12GraphicsCommandList,

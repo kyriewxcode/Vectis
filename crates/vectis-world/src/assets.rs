@@ -14,18 +14,24 @@ use vectis_protocol::{ErrorCode, ProtocolError};
 
 use crate::format::{SharedMeshAsset, CHUNK_FORMAT_VERSION};
 use crate::gltf_import::{
-    AlphaMode, ColorSpace, GltfImportSettings, GltfVertex, ImportedGltfGeometry,
-    ImportedGltfMaterial, ImportedGltfTexture, TextureMagFilter, TextureMinFilter,
-    TexturePixelFormat, TextureSamplerDesc, TextureWrap, GLTF_IMPORTER_VERSION,
+    AlphaMode, ColorSpace, GltfImportSettings, GltfVertex, ImportedGltfAsset,
+    ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture, TextureMagFilter,
+    TextureMinFilter, TexturePixelFormat, TextureSamplerDesc, TextureWrap, GLTF_IMPORTER_VERSION,
     GLTF_VERTEX_STRIDE_BYTES,
 };
 use crate::kdl_parse::sha256_hex;
 use crate::residency::compute_shared_mesh_hash;
 
-pub const GEOMETRY_ARTIFACT_VERSION: u32 = 1;
-pub const MATERIAL_ARTIFACT_VERSION: u32 = 1;
+pub const GEOMETRY_ARTIFACT_VERSION: u32 = 2;
+pub const MATERIAL_ARTIFACT_VERSION: u32 = 2;
 pub const TEXTURE_ARTIFACT_VERSION: u32 = 1;
-pub const ASSET_CATALOG_FORMAT_VERSION: u32 = 1;
+pub const ASSET_CATALOG_FORMAT_VERSION: u32 = 2;
+
+const LEGACY_ARTIFACT_VERSION_V1: u32 = 1;
+const LEGACY_GEOMETRY_VERTEX_STRIDE_BYTES: u64 = 32;
+
+/// Binary magic header for framed `.vgeom` v2 geometry artifacts.
+pub const GEOMETRY_BINARY_MAGIC: &[u8; 4] = b"VGEO";
 
 /// Canonical asset-local bounds of `builtin:box` (`[-1, 1]^3`).
 pub const UNIT_BOX_LOCAL_BOUNDS: Aabb64 = Aabb64 {
@@ -230,7 +236,20 @@ fn pixel_format_tag(pf: TexturePixelFormat) -> u8 {
 fn alpha_mode_tag(mode: AlphaMode) -> u8 {
     match mode {
         AlphaMode::Opaque => 0,
+        AlphaMode::Mask => 1,
     }
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 fn mag_filter_tag(f: TextureMagFilter) -> u8 {
@@ -288,7 +307,7 @@ pub fn compute_geometry_hash(
     submeshes: &[GeometrySubmesh],
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"VECTIS_GEOMETRY_ASSET_V1");
+    hasher.update(b"VECTIS_GEOMETRY_ASSET_V2");
     hasher.update(GEOMETRY_ARTIFACT_VERSION.to_le_bytes());
     hasher.update(import_settings.importer_version.to_le_bytes());
     hasher.update([
@@ -296,22 +315,110 @@ pub fn compute_geometry_hash(
         u8::from(import_settings.bake_node_transforms),
     ]);
 
+    // Batch vertex and index payloads into a 64 KiB scratch buffer so 2.83M-tri assets
+    // hash at full SHA-256 throughput without millions of tiny update() calls.
+    let mut scratch = Vec::with_capacity(64 * 1024);
+
     hasher.update((vertices.len() as u64).to_le_bytes());
     for v in vertices {
+        if scratch.len() + GLTF_VERTEX_STRIDE_BYTES > scratch.capacity() {
+            hasher.update(&scratch);
+            scratch.clear();
+        }
         for c in v.position {
-            hasher.update(canonical_f32_bits(c));
+            scratch.extend_from_slice(&canonical_f32_bits(c));
         }
         for c in v.normal {
-            hasher.update(canonical_f32_bits(c));
+            scratch.extend_from_slice(&canonical_f32_bits(c));
+        }
+        for c in v.tangent {
+            scratch.extend_from_slice(&canonical_f32_bits(c));
         }
         for c in v.uv0 {
-            hasher.update(canonical_f32_bits(c));
+            scratch.extend_from_slice(&canonical_f32_bits(c));
         }
+        for c in v.uv1 {
+            scratch.extend_from_slice(&canonical_f32_bits(c));
+        }
+    }
+    if !scratch.is_empty() {
+        hasher.update(&scratch);
+        scratch.clear();
     }
 
     hasher.update((indices.len() as u64).to_le_bytes());
     for &idx in indices {
-        hasher.update(idx.to_le_bytes());
+        if scratch.len() + 4 > scratch.capacity() {
+            hasher.update(&scratch);
+            scratch.clear();
+        }
+        scratch.extend_from_slice(&idx.to_le_bytes());
+    }
+    if !scratch.is_empty() {
+        hasher.update(&scratch);
+        scratch.clear();
+    }
+
+    hasher.update((submeshes.len() as u64).to_le_bytes());
+    for sm in submeshes {
+        hasher.update(sm.first_index.to_le_bytes());
+        hasher.update(sm.index_count.to_le_bytes());
+    }
+
+    finish_hex(hasher)
+}
+
+/// Legacy V0.2/V0.3 (`format_version == 1`) geometry content SHA-256 formula for read-only
+/// validation of archived v1 `.vgeom` artifacts (`position + normal + uv0`, 32 B/vertex).
+fn compute_geometry_hash_v1(
+    import_settings: &GltfImportSettings,
+    vertices: &[GltfVertex],
+    indices: &[u32],
+    submeshes: &[GeometrySubmesh],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_GEOMETRY_ASSET_V1");
+    hasher.update(LEGACY_ARTIFACT_VERSION_V1.to_le_bytes());
+    hasher.update(import_settings.importer_version.to_le_bytes());
+    hasher.update([
+        u8::from(import_settings.generate_flat_normals),
+        u8::from(import_settings.bake_node_transforms),
+    ]);
+
+    let mut scratch = Vec::with_capacity(64 * 1024);
+
+    hasher.update((vertices.len() as u64).to_le_bytes());
+    for v in vertices {
+        if scratch.len() + 32 > scratch.capacity() {
+            hasher.update(&scratch);
+            scratch.clear();
+        }
+        for c in v.position {
+            scratch.extend_from_slice(&canonical_f32_bits(c));
+        }
+        for c in v.normal {
+            scratch.extend_from_slice(&canonical_f32_bits(c));
+        }
+        for c in v.uv0 {
+            scratch.extend_from_slice(&canonical_f32_bits(c));
+        }
+    }
+    if !scratch.is_empty() {
+        hasher.update(&scratch);
+        scratch.clear();
+    }
+
+    hasher.update((indices.len() as u64).to_le_bytes());
+    for &idx in indices {
+        if scratch.len() + 4 > scratch.capacity() {
+            hasher.update(&scratch);
+            scratch.clear();
+        }
+        scratch.extend_from_slice(&idx.to_le_bytes());
+    }
+    if !scratch.is_empty() {
+        hasher.update(&scratch);
+        scratch.clear();
     }
 
     hasher.update((submeshes.len() as u64).to_le_bytes());
@@ -353,32 +460,30 @@ pub struct MaterialTextureBinding {
     pub sampler: TextureSamplerDesc,
 }
 
-/// Compute the content hash of an opaque metallic-roughness material from its values and
-/// referenced `texture_hash` + sampling parameters (excluding source filenames and names).
-pub fn compute_material_hash(
-    alpha_mode: AlphaMode,
-    double_sided: bool,
-    base_color_factor: [f32; 4],
-    base_color_factor_color_space: ColorSpace,
-    metallic_factor: f32,
-    roughness_factor: f32,
-    base_color_texture: Option<&MaterialTextureBinding>,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"VECTIS_MATERIAL_ASSET_V1");
-    hasher.update(MATERIAL_ARTIFACT_VERSION.to_le_bytes());
-    hasher.update([
-        alpha_mode_tag(alpha_mode),
-        u8::from(double_sided),
-        color_space_tag(base_color_factor_color_space),
-    ]);
-    for c in base_color_factor {
-        hasher.update(canonical_f32_bits(c));
-    }
-    hasher.update(canonical_f32_bits(metallic_factor));
-    hasher.update(canonical_f32_bits(roughness_factor));
+/// Parameters hashed into [`MaterialAsset::material_hash`].
+/// Explicitly excludes display names, source glTF paths, and texture filenames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialHashParams<'a> {
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub base_color_factor: [f32; 4],
+    pub base_color_factor_color_space: ColorSpace,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub emissive_strength: f32,
+    pub base_color_texture: Option<&'a MaterialTextureBinding>,
+    pub metallic_roughness_texture: Option<&'a MaterialTextureBinding>,
+    pub normal_texture: Option<&'a MaterialTextureBinding>,
+    pub occlusion_texture: Option<&'a MaterialTextureBinding>,
+    pub emissive_texture: Option<&'a MaterialTextureBinding>,
+}
 
-    match base_color_texture {
+fn hash_texture_binding(hasher: &mut Sha256, binding: Option<&MaterialTextureBinding>) {
+    match binding {
         None => hasher.update([0u8]),
         Some(binding) => {
             hasher.update([1u8]);
@@ -394,6 +499,62 @@ pub fn compute_material_hash(
             ]);
         }
     }
+}
+
+/// Compute the content hash of a PBR metallic-roughness material from its values and
+/// referenced `texture_hash` + sampling parameters (excluding source filenames and names).
+pub fn compute_material_hash(params: &MaterialHashParams<'_>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_MATERIAL_ASSET_V2");
+    hasher.update(MATERIAL_ARTIFACT_VERSION.to_le_bytes());
+    let eff_cutoff = if params.alpha_mode == AlphaMode::Mask {
+        params.alpha_cutoff
+    } else {
+        0.5
+    };
+    hasher.update([
+        alpha_mode_tag(params.alpha_mode),
+        u8::from(params.double_sided),
+        color_space_tag(params.base_color_factor_color_space),
+    ]);
+    hasher.update(canonical_f32_bits(eff_cutoff));
+    for c in params.base_color_factor {
+        hasher.update(canonical_f32_bits(c));
+    }
+    hasher.update(canonical_f32_bits(params.metallic_factor));
+    hasher.update(canonical_f32_bits(params.roughness_factor));
+    hasher.update(canonical_f32_bits(params.normal_scale));
+    hasher.update(canonical_f32_bits(params.occlusion_strength));
+    for c in params.emissive_factor {
+        hasher.update(canonical_f32_bits(c));
+    }
+    hasher.update(canonical_f32_bits(params.emissive_strength));
+
+    hash_texture_binding(&mut hasher, params.base_color_texture);
+    hash_texture_binding(&mut hasher, params.metallic_roughness_texture);
+    hash_texture_binding(&mut hasher, params.normal_texture);
+    hash_texture_binding(&mut hasher, params.occlusion_texture);
+    hash_texture_binding(&mut hasher, params.emissive_texture);
+    finish_hex(hasher)
+}
+
+/// Legacy V0.2/V0.3 (`format_version == 1`) material content SHA-256 formula for read-only
+/// validation of archived v1 `.vmat` artifacts.
+fn compute_material_hash_v1(asset: &MaterialAsset) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_MATERIAL_ASSET_V1");
+    hasher.update(LEGACY_ARTIFACT_VERSION_V1.to_le_bytes());
+    hasher.update([
+        alpha_mode_tag(asset.alpha_mode),
+        u8::from(asset.double_sided),
+        color_space_tag(asset.base_color_factor_color_space),
+    ]);
+    for c in asset.base_color_factor {
+        hasher.update(canonical_f32_bits(c));
+    }
+    hasher.update(canonical_f32_bits(asset.metallic_factor));
+    hasher.update(canonical_f32_bits(asset.roughness_factor));
+    hash_texture_binding(&mut hasher, asset.base_color_texture.as_ref());
     finish_hex(hasher)
 }
 
@@ -525,14 +686,27 @@ impl GeometryAsset {
             [-1.0, 1.0, -1.0, 0.0, 0.0, -1.0],
             [1.0, 1.0, -1.0, 0.0, 0.0, -1.0],
         ];
+        let face_tangents: [[f32; 4]; 6] = [
+            [1.0, 0.0, 0.0, 1.0],  // +Y
+            [1.0, 0.0, 0.0, 1.0],  // -Y
+            [0.0, 0.0, 1.0, 1.0],  // +X
+            [0.0, 0.0, -1.0, 1.0], // -X
+            [1.0, 0.0, 0.0, -1.0], // +Z
+            [-1.0, 0.0, 0.0, -1.0], // -Z
+        ];
         let quad_uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let vertices: Vec<GltfVertex> = raw_pn
             .iter()
             .enumerate()
-            .map(|(i, pn)| GltfVertex {
-                position: [pn[0], pn[1], pn[2]],
-                normal: [pn[3], pn[4], pn[5]],
-                uv0: quad_uvs[i % 4],
+            .map(|(i, pn)| {
+                let uv = quad_uvs[i % 4];
+                GltfVertex {
+                    position: [pn[0], pn[1], pn[2]],
+                    normal: [pn[3], pn[4], pn[5]],
+                    tangent: face_tangents[i / 4],
+                    uv0: uv,
+                    uv1: uv,
+                }
             })
             .collect();
         let mut indices = Vec::with_capacity(36);
@@ -604,52 +778,144 @@ pub struct LoadedGeometryAsset {
     pub decoded_bytes: u64,
 }
 
-/// Content-addressed opaque metallic-roughness material (`shared/materials/<material_hash>.vmat`).
+/// Content-addressed glTF 2.0 PBR metallic-roughness material (`shared/materials/<material_hash>.vmat`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialAsset {
     pub format_version: u32,
     pub material_hash: String,
     pub alpha_mode: AlphaMode,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
     pub double_sided: bool,
     pub base_color_factor: [f32; 4],
     pub base_color_factor_color_space: ColorSpace,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
+    #[serde(default = "default_one_f32")]
+    pub normal_scale: f32,
+    #[serde(default = "default_one_f32")]
+    pub occlusion_strength: f32,
+    #[serde(default)]
+    pub emissive_factor: [f32; 3],
+    #[serde(default = "default_one_f32")]
+    pub emissive_strength: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_color_texture: Option<MaterialTextureBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_texture: Option<MaterialTextureBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture: Option<MaterialTextureBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion_texture: Option<MaterialTextureBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_texture: Option<MaterialTextureBinding>,
 }
 
 impl MaterialAsset {
+    fn map_tex_ref(
+        tref: &Option<crate::gltf_import::ImportedMaterialTextureRef>,
+        texture_hashes: &[String],
+    ) -> Option<MaterialTextureBinding> {
+        tref.as_ref().map(|r| MaterialTextureBinding {
+            texture_hash: texture_hashes[r.imported_texture_index].clone(),
+            uv_set: r.uv_set,
+            color_space: r.color_space,
+            sampler: r.sampler,
+        })
+    }
+
     pub fn from_imported(mat: &ImportedGltfMaterial, texture_hashes: &[String]) -> Self {
-        let base_color_texture =
-            mat.base_color_texture
-                .as_ref()
-                .map(|tref| MaterialTextureBinding {
-                    texture_hash: texture_hashes[tref.imported_texture_index].clone(),
-                    uv_set: tref.uv_set,
-                    color_space: tref.color_space,
-                    sampler: tref.sampler,
-                });
-        let material_hash = compute_material_hash(
-            mat.alpha_mode,
-            mat.double_sided,
-            mat.base_color_factor,
-            mat.base_color_factor_color_space,
-            mat.metallic_factor,
-            mat.roughness_factor,
-            base_color_texture.as_ref(),
-        );
-        Self {
-            format_version: MATERIAL_ARTIFACT_VERSION,
-            material_hash,
+        let base_color_texture = Self::map_tex_ref(&mat.base_color_texture, texture_hashes);
+        let metallic_roughness_texture =
+            Self::map_tex_ref(&mat.metallic_roughness_texture, texture_hashes);
+        let normal_texture = Self::map_tex_ref(&mat.normal_texture, texture_hashes);
+        let occlusion_texture = Self::map_tex_ref(&mat.occlusion_texture, texture_hashes);
+        let emissive_texture = Self::map_tex_ref(&mat.emissive_texture, texture_hashes);
+        let alpha_cutoff = if mat.alpha_mode == AlphaMode::Mask {
+            mat.alpha_cutoff
+        } else {
+            0.5
+        };
+        let material_hash = compute_material_hash(&MaterialHashParams {
             alpha_mode: mat.alpha_mode,
+            alpha_cutoff,
             double_sided: mat.double_sided,
             base_color_factor: mat.base_color_factor,
             base_color_factor_color_space: mat.base_color_factor_color_space,
             metallic_factor: mat.metallic_factor,
             roughness_factor: mat.roughness_factor,
+            normal_scale: mat.normal_scale,
+            occlusion_strength: mat.occlusion_strength,
+            emissive_factor: mat.emissive_factor,
+            emissive_strength: mat.emissive_strength,
+            base_color_texture: base_color_texture.as_ref(),
+            metallic_roughness_texture: metallic_roughness_texture.as_ref(),
+            normal_texture: normal_texture.as_ref(),
+            occlusion_texture: occlusion_texture.as_ref(),
+            emissive_texture: emissive_texture.as_ref(),
+        });
+        Self {
+            format_version: MATERIAL_ARTIFACT_VERSION,
+            material_hash,
+            alpha_mode: mat.alpha_mode,
+            alpha_cutoff,
+            double_sided: mat.double_sided,
+            base_color_factor: mat.base_color_factor,
+            base_color_factor_color_space: mat.base_color_factor_color_space,
+            metallic_factor: mat.metallic_factor,
+            roughness_factor: mat.roughness_factor,
+            normal_scale: mat.normal_scale,
+            occlusion_strength: mat.occlusion_strength,
+            emissive_factor: mat.emissive_factor,
+            emissive_strength: mat.emissive_strength,
             base_color_texture,
+            metallic_roughness_texture,
+            normal_texture,
+            occlusion_texture,
+            emissive_texture,
         }
+    }
+
+    pub fn hash_params(&self) -> MaterialHashParams<'_> {
+        MaterialHashParams {
+            alpha_mode: self.alpha_mode,
+            alpha_cutoff: self.alpha_cutoff,
+            double_sided: self.double_sided,
+            base_color_factor: self.base_color_factor,
+            base_color_factor_color_space: self.base_color_factor_color_space,
+            metallic_factor: self.metallic_factor,
+            roughness_factor: self.roughness_factor,
+            normal_scale: self.normal_scale,
+            occlusion_strength: self.occlusion_strength,
+            emissive_factor: self.emissive_factor,
+            emissive_strength: self.emissive_strength,
+            base_color_texture: self.base_color_texture.as_ref(),
+            metallic_roughness_texture: self.metallic_roughness_texture.as_ref(),
+            normal_texture: self.normal_texture.as_ref(),
+            occlusion_texture: self.occlusion_texture.as_ref(),
+            emissive_texture: self.emissive_texture.as_ref(),
+        }
+    }
+
+    /// Return all active `(slot_name, binding)` pairs across the 5 glTF 2.0 PBR texture slots.
+    pub fn all_texture_bindings(&self) -> Vec<(&'static str, &MaterialTextureBinding)> {
+        let mut out = Vec::with_capacity(5);
+        if let Some(ref b) = self.base_color_texture {
+            out.push(("baseColorTexture", b));
+        }
+        if let Some(ref b) = self.metallic_roughness_texture {
+            out.push(("metallicRoughnessTexture", b));
+        }
+        if let Some(ref b) = self.normal_texture {
+            out.push(("normalTexture", b));
+        }
+        if let Some(ref b) = self.occlusion_texture {
+            out.push(("occlusionTexture", b));
+        }
+        if let Some(ref b) = self.emissive_texture {
+            out.push(("emissiveTexture", b));
+        }
+        out
     }
 
     pub fn default_opaque() -> Self {
@@ -722,6 +988,106 @@ impl LoadedTextureAsset {
     }
 }
 
+/// Non-hashed source metadata for one glTF texture slot, recorded in `assets.json`
+/// so M23 pixel tracing can report exact source texture filenames & channel roles
+/// without breaking content-addressed deduplication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureSlotSourceInfo {
+    /// glTF slot name: `"baseColorTexture"`, `"metallicRoughnessTexture"`,
+    /// `"normalTexture"`, `"occlusionTexture"`, or `"emissiveTexture"`.
+    pub slot: String,
+    /// Relative URI as written in the glTF `images[i].uri`.
+    pub source_uri: String,
+    /// Resolved filesystem path of the source PNG at import time.
+    pub resolved_path: PathBuf,
+    pub texture_hash: String,
+    pub uv_set: u32,
+    pub color_space: ColorSpace,
+    /// Explicit channel semantics (e.g. `"R=occlusion, G=roughness, B=metallic"`).
+    pub channel_roles: String,
+}
+
+/// Non-hashed per-submesh material source metadata preserved in `assets.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmeshMaterialSourceInfo {
+    pub submesh_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gltf_material_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_name: Option<String>,
+    pub material_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texture_slots: Vec<TextureSlotSourceInfo>,
+}
+
+/// Describe explicit channel semantics for a glTF 2.0 PBR texture slot.
+pub fn texture_slot_channel_roles(slot: &str, shared_orm: bool) -> &'static str {
+    match slot {
+        "baseColorTexture" => "RGB=baseColor(sRGB), A=alpha(linear)",
+        "metallicRoughnessTexture" => {
+            if shared_orm {
+                "R=occlusion, G=roughness, B=metallic"
+            } else {
+                "G=roughness(linear), B=metallic(linear)"
+            }
+        }
+        "occlusionTexture" => {
+            if shared_orm {
+                "R=occlusion, G=roughness, B=metallic"
+            } else {
+                "R=occlusion(linear)"
+            }
+        }
+        "normalTexture" => "RGB=tangentNormal(linear, +X right, +Y up, +Z out)",
+        "emissiveTexture" => "RGB=emissive(sRGB)",
+        _ => "RGBA",
+    }
+}
+
+/// Build non-hashed per-submesh source metadata for an imported glTF asset.
+pub fn build_submesh_material_sources(
+    imported: &ImportedGltfAsset,
+    material_hashes: &[String],
+    texture_hashes: &[String],
+) -> Vec<SubmeshMaterialSourceInfo> {
+    let mut out = Vec::with_capacity(imported.geometry.primitives.len());
+    for (submesh_index, prim) in imported.geometry.primitives.iter().enumerate() {
+        let mat = &imported.materials[prim.material_slot];
+        let material_hash = material_hashes[prim.material_slot].clone();
+        let mr_hash = mat
+            .metallic_roughness_texture
+            .as_ref()
+            .map(|r| texture_hashes[r.imported_texture_index].as_str());
+        let occ_hash = mat
+            .occlusion_texture
+            .as_ref()
+            .map(|r| texture_hashes[r.imported_texture_index].as_str());
+        let shared_orm = mr_hash.is_some() && mr_hash == occ_hash;
+
+        let mut texture_slots = Vec::new();
+        for (slot_name, _json_path, tref) in mat.texture_slots() {
+            let tex = &imported.textures[tref.imported_texture_index];
+            texture_slots.push(TextureSlotSourceInfo {
+                slot: slot_name.to_string(),
+                source_uri: tex.uri.clone(),
+                resolved_path: tex.resolved_path.clone(),
+                texture_hash: texture_hashes[tref.imported_texture_index].clone(),
+                uv_set: tref.uv_set,
+                color_space: tref.color_space,
+                channel_roles: texture_slot_channel_roles(slot_name, shared_orm).to_string(),
+            });
+        }
+        out.push(SubmeshMaterialSourceInfo {
+            submesh_index,
+            gltf_material_index: mat.gltf_material_index,
+            material_name: mat.name.clone(),
+            material_hash,
+            texture_slots,
+        });
+    }
+    out
+}
+
 /// Per-logical-asset binding inside a versioned [`AssetCatalogManifest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetBindingRecord {
@@ -734,6 +1100,9 @@ pub struct AssetBindingRecord {
     pub submesh_materials: Vec<String>,
     /// Deduplicated sorted list of texture hashes referenced by `submesh_materials`.
     pub texture_hashes: Vec<String>,
+    /// Non-hashed per-submesh material & texture source metadata for M23 pixel provenance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submesh_material_sources: Vec<SubmeshMaterialSourceInfo>,
 }
 
 /// Versioned reference entry for a geometry or material artifact.
@@ -743,6 +1112,12 @@ pub struct ArtifactRefEntry {
     pub sha256: String,
     pub disk_bytes: u64,
     pub decoded_bytes: u64,
+    /// Exact vertex count (populated for geometry artifacts so GPU arenas size accurately).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub vertex_count: u32,
+    /// Exact index count (populated for geometry artifacts so GPU arenas size accurately).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub index_count: u32,
 }
 
 /// Versioned reference entry for a texture artifact distinguishing source PNG disk bytes,
@@ -827,6 +1202,292 @@ fn validate_hash_token(kind: &str, hash: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GeometryBinaryHeader {
+    format_version: u32,
+    geometry_hash: String,
+    shared_mesh_hash: String,
+    import_settings: GltfImportSettings,
+    vertex_count: u32,
+    index_count: u32,
+    local_bounds: Aabb64,
+    decoded_vertex_bytes: u64,
+    decoded_index_bytes: u64,
+    decoded_bytes: u64,
+    submeshes: Vec<GeometrySubmesh>,
+}
+
+/// Serialize a [`GeometryAsset`] into framed binary `.vgeom` v2 format:
+/// `b"VGEO"` + `u32 LE version(2)` + `u32 LE header_json_len` + compact JSON header
+/// + raw LE `GltfVertex` payload (56 B/vert) + raw LE `u32` indices.
+pub fn encode_geometry_binary(asset: &GeometryAsset) -> Result<Vec<u8>, ProtocolError> {
+    let header = GeometryBinaryHeader {
+        format_version: asset.format_version,
+        geometry_hash: asset.geometry_hash.clone(),
+        shared_mesh_hash: asset.shared_mesh_hash.clone(),
+        import_settings: asset.import_settings.clone(),
+        vertex_count: asset.vertex_count,
+        index_count: asset.index_count,
+        local_bounds: asset.local_bounds,
+        decoded_vertex_bytes: asset.decoded_vertex_bytes,
+        decoded_index_bytes: asset.decoded_index_bytes,
+        decoded_bytes: asset.decoded_bytes,
+        submeshes: asset.submeshes.clone(),
+    };
+    let header_json = serde_json::to_vec(&header).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::BakeFailed,
+            format!("serialize binary geometry header failed: {e}"),
+        )
+    })?;
+    let header_len = u32::try_from(header_json.len()).map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::BakeFailed,
+            "binary geometry header length exceeded u32::MAX",
+        )
+    })?;
+
+    let vertex_bytes = asset.vertices.len() * GLTF_VERTEX_STRIDE_BYTES;
+    let index_bytes = asset.indices.len() * std::mem::size_of::<u32>();
+    let total = 12usize
+        .checked_add(header_json.len())
+        .and_then(|n| n.checked_add(vertex_bytes))
+        .and_then(|n| n.checked_add(index_bytes))
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::BakeFailed,
+                "binary geometry payload byte size overflow",
+            )
+        })?;
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(GEOMETRY_BINARY_MAGIC);
+    out.extend_from_slice(&asset.format_version.to_le_bytes());
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&header_json);
+
+    for v in &asset.vertices {
+        for c in v.position {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in v.normal {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in v.tangent {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in v.uv0 {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        for c in v.uv1 {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    for &idx in &asset.indices {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyGltfVertexV1 {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv0: [f32; 2],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyGeometryAssetV1 {
+    format_version: u32,
+    geometry_hash: String,
+    shared_mesh_hash: String,
+    import_settings: GltfImportSettings,
+    vertex_count: u32,
+    index_count: u32,
+    local_bounds: Aabb64,
+    decoded_vertex_bytes: u64,
+    decoded_index_bytes: u64,
+    decoded_bytes: u64,
+    vertices: Vec<LegacyGltfVertexV1>,
+    indices: Vec<u32>,
+    submeshes: Vec<GeometrySubmesh>,
+}
+
+/// Decode a `.vgeom` payload from either framed binary (`b"VGEO"`) or legacy JSON (`'{'`).
+pub fn decode_geometry_bytes(
+    raw_bytes: &[u8],
+    path_label: &str,
+) -> Result<GeometryAsset, ProtocolError> {
+    let first_non_ws = raw_bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    if first_non_ws == Some(b'{') {
+        match serde_json::from_slice::<GeometryAsset>(raw_bytes) {
+            Ok(asset) => return Ok(asset),
+            Err(v2_err) => {
+                if let Ok(v1) = serde_json::from_slice::<LegacyGeometryAssetV1>(raw_bytes) {
+                    if v1.format_version == LEGACY_ARTIFACT_VERSION_V1 {
+                        // Match `shaders/mesh.hlsli`'s legacy VMS1 vertex defaults bit-for-bit:
+                        // tangent = [1, 0, 0, 1], uv1 = uv0.
+                        let vertices = v1
+                            .vertices
+                            .into_iter()
+                            .map(|v| GltfVertex {
+                                position: v.position,
+                                normal: v.normal,
+                                tangent: [1.0, 0.0, 0.0, 1.0],
+                                uv0: v.uv0,
+                                uv1: v.uv0,
+                            })
+                            .collect();
+                        return Ok(GeometryAsset {
+                            format_version: v1.format_version,
+                            geometry_hash: v1.geometry_hash,
+                            shared_mesh_hash: v1.shared_mesh_hash,
+                            import_settings: v1.import_settings,
+                            vertex_count: v1.vertex_count,
+                            index_count: v1.index_count,
+                            local_bounds: v1.local_bounds,
+                            decoded_vertex_bytes: v1.decoded_vertex_bytes,
+                            decoded_index_bytes: v1.decoded_index_bytes,
+                            decoded_bytes: v1.decoded_bytes,
+                            vertices,
+                            indices: v1.indices,
+                            submeshes: v1.submeshes,
+                        });
+                    }
+                }
+                return Err(ProtocolError::new(
+                    ErrorCode::InternalError,
+                    format!("invalid JSON geometry artifact {path_label}: {v2_err}"),
+                ));
+            }
+        }
+    }
+
+    if raw_bytes.len() < 12 || &raw_bytes[0..4] != GEOMETRY_BINARY_MAGIC {
+        return Err(ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("invalid geometry artifact {path_label}: unrecognized header magic"),
+        ));
+    }
+    let version = u32::from_le_bytes([raw_bytes[4], raw_bytes[5], raw_bytes[6], raw_bytes[7]]);
+    if version != GEOMETRY_ARTIFACT_VERSION {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "geometry {path_label} binary header has unsupported version {version}, expected {GEOMETRY_ARTIFACT_VERSION}"
+            ),
+        ));
+    }
+    let header_len =
+        u32::from_le_bytes([raw_bytes[8], raw_bytes[9], raw_bytes[10], raw_bytes[11]]) as usize;
+    let header_end = 12usize.checked_add(header_len).ok_or_else(|| {
+        ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("geometry {path_label} header length overflow"),
+        )
+    })?;
+    if raw_bytes.len() < header_end {
+        return Err(ProtocolError::new(
+            ErrorCode::InternalError,
+            format!("truncated binary geometry header in {path_label}"),
+        ));
+    }
+
+    let header: GeometryBinaryHeader =
+        serde_json::from_slice(&raw_bytes[12..header_end]).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::InternalError,
+                format!("invalid binary geometry JSON header in {path_label}: {e}"),
+            )
+        })?;
+
+    let vcount = header.vertex_count as usize;
+    let icount = header.index_count as usize;
+    let vertex_bytes = vcount.checked_mul(GLTF_VERTEX_STRIDE_BYTES).ok_or_else(|| {
+        ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!("geometry {path_label} vertex byte length overflow"),
+        )
+    })?;
+    let index_bytes = icount
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("geometry {path_label} index byte length overflow"),
+            )
+        })?;
+    let expected_total = header_end
+        .checked_add(vertex_bytes)
+        .and_then(|n| n.checked_add(index_bytes))
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("geometry {path_label} total payload overflow"),
+            )
+        })?;
+    if raw_bytes.len() != expected_total {
+        return Err(ProtocolError::new(
+            ErrorCode::VerificationFailed,
+            format!(
+                "geometry {path_label} binary payload length mismatch: actual={}, expected={expected_total}",
+                raw_bytes.len()
+            ),
+        ));
+    }
+
+    let v_slice = &raw_bytes[header_end..header_end + vertex_bytes];
+    let i_slice = &raw_bytes[header_end + vertex_bytes..expected_total];
+
+    let read_f32 = |buf: &[u8], off: usize| -> f32 {
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+
+    let mut vertices = Vec::with_capacity(vcount);
+    for chunk in v_slice.chunks_exact(GLTF_VERTEX_STRIDE_BYTES) {
+        vertices.push(GltfVertex {
+            position: [read_f32(chunk, 0), read_f32(chunk, 4), read_f32(chunk, 8)],
+            normal: [
+                read_f32(chunk, 12),
+                read_f32(chunk, 16),
+                read_f32(chunk, 20),
+            ],
+            tangent: [
+                read_f32(chunk, 24),
+                read_f32(chunk, 28),
+                read_f32(chunk, 32),
+                read_f32(chunk, 36),
+            ],
+            uv0: [read_f32(chunk, 40), read_f32(chunk, 44)],
+            uv1: [read_f32(chunk, 48), read_f32(chunk, 52)],
+        });
+    }
+
+    let mut indices = Vec::with_capacity(icount);
+    for chunk in i_slice.chunks_exact(4) {
+        indices.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+
+    Ok(GeometryAsset {
+        format_version: header.format_version,
+        geometry_hash: header.geometry_hash,
+        shared_mesh_hash: header.shared_mesh_hash,
+        import_settings: header.import_settings,
+        vertex_count: header.vertex_count,
+        index_count: header.index_count,
+        local_bounds: header.local_bounds,
+        decoded_vertex_bytes: header.decoded_vertex_bytes,
+        decoded_index_bytes: header.decoded_index_bytes,
+        decoded_bytes: header.decoded_bytes,
+        vertices,
+        indices,
+        submeshes: header.submeshes,
+    })
+}
+
 /// Load and strictly validate `shared/geometries/<expected_hash>.vgeom`.
 pub fn load_and_validate_geometry_asset(
     build_dir: &Path,
@@ -850,18 +1511,15 @@ pub fn load_geometry_with_reader(
         )
     })?;
     let disk_bytes = raw_bytes.len() as u64;
-    let mut asset: GeometryAsset = serde_json::from_slice(&raw_bytes).map_err(|e| {
-        ProtocolError::new(
-            ErrorCode::InternalError,
-            format!("invalid geometry artifact {}: {e}", path.display()),
-        )
-    })?;
+    let mut asset = decode_geometry_bytes(&raw_bytes, &path.display().to_string())?;
 
-    if asset.format_version != GEOMETRY_ARTIFACT_VERSION {
+    if asset.format_version != GEOMETRY_ARTIFACT_VERSION
+        && asset.format_version != LEGACY_ARTIFACT_VERSION_V1
+    {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
             format!(
-                "geometry {} has unsupported format_version {}, expected {GEOMETRY_ARTIFACT_VERSION}",
+                "geometry {} has unsupported format_version {}, expected {GEOMETRY_ARTIFACT_VERSION} (or legacy {LEGACY_ARTIFACT_VERSION_V1})",
                 path.display(),
                 asset.format_version
             ),
@@ -902,13 +1560,25 @@ pub fn load_geometry_with_reader(
     for (v_idx, v) in asset.vertices.iter().enumerate() {
         if !v.position.iter().all(|c| c.is_finite())
             || !v.normal.iter().all(|c| c.is_finite())
+            || !v.tangent.iter().all(|c| c.is_finite())
             || !v.uv0.iter().all(|c| c.is_finite())
+            || !v.uv1.iter().all(|c| c.is_finite())
         {
             return Err(ProtocolError::new(
                 ErrorCode::VerificationFailed,
                 format!(
                     "geometry {} vertex {v_idx} contains non-finite float",
                     path.display()
+                ),
+            ));
+        }
+        if (v.tangent[3].abs() - 1.0).abs() > 1e-5 {
+            return Err(ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!(
+                    "geometry {} vertex {v_idx} has invalid tangent handedness w={}",
+                    path.display(),
+                    v.tangent[3]
                 ),
             ));
         }
@@ -945,7 +1615,12 @@ pub fn load_geometry_with_reader(
             ));
         }
     }
-    let expected_vb = (asset.vertices.len() as u64) * (GLTF_VERTEX_STRIDE_BYTES as u64);
+    let vertex_stride = if asset.format_version == LEGACY_ARTIFACT_VERSION_V1 {
+        LEGACY_GEOMETRY_VERTEX_STRIDE_BYTES
+    } else {
+        GLTF_VERTEX_STRIDE_BYTES as u64
+    };
+    let expected_vb = (asset.vertices.len() as u64) * vertex_stride;
     let expected_ib = (asset.indices.len() as u64) * (std::mem::size_of::<u32>() as u64);
     let expected_decoded = expected_vb + expected_ib;
     if asset.decoded_vertex_bytes != expected_vb
@@ -962,12 +1637,21 @@ pub fn load_geometry_with_reader(
         ));
     }
 
-    let recomputed = compute_geometry_hash(
-        &asset.import_settings,
-        &asset.vertices,
-        &asset.indices,
-        &asset.submeshes,
-    );
+    let recomputed = if asset.format_version == LEGACY_ARTIFACT_VERSION_V1 {
+        compute_geometry_hash_v1(
+            &asset.import_settings,
+            &asset.vertices,
+            &asset.indices,
+            &asset.submeshes,
+        )
+    } else {
+        compute_geometry_hash(
+            &asset.import_settings,
+            &asset.vertices,
+            &asset.indices,
+            &asset.submeshes,
+        )
+    };
     if recomputed != expected_hash {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
@@ -1044,11 +1728,13 @@ pub fn load_material_with_reader(
         )
     })?;
 
-    if asset.format_version != MATERIAL_ARTIFACT_VERSION {
+    if asset.format_version != MATERIAL_ARTIFACT_VERSION
+        && asset.format_version != LEGACY_ARTIFACT_VERSION_V1
+    {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
             format!(
-                "material {} has unsupported format_version {}, expected {MATERIAL_ARTIFACT_VERSION}",
+                "material {} has unsupported format_version {}, expected {MATERIAL_ARTIFACT_VERSION} (or legacy {LEGACY_ARTIFACT_VERSION_V1})",
                 path.display(),
                 asset.format_version
             ),
@@ -1072,19 +1758,30 @@ pub fn load_material_with_reader(
         || !(0.0..=1.0).contains(&asset.metallic_factor)
         || !asset.roughness_factor.is_finite()
         || !(0.0..=1.0).contains(&asset.roughness_factor)
+        || !asset.alpha_cutoff.is_finite()
+        || asset.alpha_cutoff < 0.0
+        || !asset.normal_scale.is_finite()
+        || !asset.occlusion_strength.is_finite()
+        || !(0.0..=1.0).contains(&asset.occlusion_strength)
+        || !asset
+            .emissive_factor
+            .iter()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+        || !asset.emissive_strength.is_finite()
+        || asset.emissive_strength < 0.0
     {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
             format!("material {} has out-of-range PBR factor", path.display()),
         ));
     }
-    if let Some(ref tex) = asset.base_color_texture {
+    for (slot_name, tex) in asset.all_texture_bindings() {
         validate_hash_token("texture", &tex.texture_hash)?;
-        if tex.uv_set != 0 {
+        if tex.uv_set >= 2 {
             return Err(ProtocolError::new(
                 ErrorCode::VerificationFailed,
                 format!(
-                    "material {} references unsupported uv_set {}",
+                    "material {} slot '{slot_name}' references unsupported uv_set {}",
                     path.display(),
                     tex.uv_set
                 ),
@@ -1092,15 +1789,11 @@ pub fn load_material_with_reader(
         }
     }
 
-    let recomputed = compute_material_hash(
-        asset.alpha_mode,
-        asset.double_sided,
-        asset.base_color_factor,
-        asset.base_color_factor_color_space,
-        asset.metallic_factor,
-        asset.roughness_factor,
-        asset.base_color_texture.as_ref(),
-    );
+    let recomputed = if asset.format_version == LEGACY_ARTIFACT_VERSION_V1 {
+        compute_material_hash_v1(&asset)
+    } else {
+        compute_material_hash(&asset.hash_params())
+    };
     if recomputed != expected_hash {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
@@ -1274,6 +1967,82 @@ pub fn load_texture_with_reader(
     })
 }
 
+fn parse_json_u32_field(prefix: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let pos = prefix.find(&needle)?;
+    let rest = prefix[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u32>().ok()
+}
+
+fn fill_legacy_geometry_counts(build_dir: &Path, entry: &mut ArtifactRefEntry) {
+    use std::io::Read;
+
+    if entry.vertex_count > 0 && entry.index_count > 0 {
+        return;
+    }
+
+    let candidate_paths = [
+        build_dir.join(&entry.path),
+        shared_geometry_path(build_dir, &entry.sha256),
+    ];
+    for path in candidate_paths {
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut head = [0u8; 4096];
+        let Ok(n) = file.read(&mut head) else {
+            continue;
+        };
+        if let Ok(prefix) = std::str::from_utf8(&head[..n]) {
+            if let (Some(vc), Some(ic)) = (
+                parse_json_u32_field(prefix, "vertex_count"),
+                parse_json_u32_field(prefix, "index_count"),
+            ) {
+                if entry.vertex_count == 0 {
+                    entry.vertex_count = vc;
+                }
+                if entry.index_count == 0 {
+                    entry.index_count = ic;
+                }
+                return;
+            }
+        }
+        #[derive(Deserialize)]
+        struct LegacyCountsOnly {
+            vertex_count: u32,
+            index_count: u32,
+        }
+        if let Ok(raw) = fs::read(&path) {
+            if let Ok(counts) = serde_json::from_slice::<LegacyCountsOnly>(&raw) {
+                if entry.vertex_count == 0 {
+                    entry.vertex_count = counts.vertex_count;
+                }
+                if entry.index_count == 0 {
+                    entry.index_count = counts.index_count;
+                }
+                return;
+            }
+        }
+    }
+
+    // Fallback when only `assets.json` exists without geometry files on disk:
+    // v1 geometry used 32-byte vertices, so `decoded_bytes / 32` is a safe upper bound.
+    if entry.vertex_count == 0 && entry.decoded_bytes > 0 {
+        entry.vertex_count = (entry.decoded_bytes / LEGACY_GEOMETRY_VERTEX_STRIDE_BYTES)
+            .clamp(1, u32::MAX as u64) as u32;
+    }
+    if entry.index_count == 0 && entry.decoded_bytes > 0 {
+        entry.index_count = (entry.decoded_bytes / 4).clamp(1, u32::MAX as u64) as u32;
+    }
+}
+
 /// Load the versioned asset reference table `revisions/<world_revision>/assets.json`.
 pub fn load_asset_catalog(
     build_dir: &Path,
@@ -1286,17 +2055,19 @@ pub fn load_asset_catalog(
             format!("failed to read asset catalog {}: {e}", path.display()),
         )
     })?;
-    let catalog: AssetCatalogManifest = serde_json::from_str(&raw).map_err(|e| {
+    let mut catalog: AssetCatalogManifest = serde_json::from_str(&raw).map_err(|e| {
         ProtocolError::new(
             ErrorCode::InternalError,
             format!("invalid asset catalog {}: {e}", path.display()),
         )
     })?;
-    if catalog.format_version != ASSET_CATALOG_FORMAT_VERSION {
+    if catalog.format_version != ASSET_CATALOG_FORMAT_VERSION
+        && catalog.format_version != LEGACY_ARTIFACT_VERSION_V1
+    {
         return Err(ProtocolError::new(
             ErrorCode::VerificationFailed,
             format!(
-                "asset catalog {} has unsupported format_version {}, expected {ASSET_CATALOG_FORMAT_VERSION}",
+                "asset catalog {} has unsupported format_version {}, expected {ASSET_CATALOG_FORMAT_VERSION} (or legacy {LEGACY_ARTIFACT_VERSION_V1})",
                 path.display(),
                 catalog.format_version
             ),
@@ -1311,6 +2082,11 @@ pub fn load_asset_catalog(
                 catalog.world_revision
             ),
         ));
+    }
+    if catalog.format_version == LEGACY_ARTIFACT_VERSION_V1 {
+        for entry in catalog.geometries.values_mut() {
+            fill_legacy_geometry_counts(build_dir, entry);
+        }
     }
     Ok(catalog)
 }
@@ -1460,7 +2236,7 @@ impl SharedAssetCache {
         let mut textures = BTreeMap::new();
         for mat_hash in &binding.submesh_materials {
             let mat = self.load_material(build_dir, mat_hash)?;
-            if let Some(ref tex_binding) = mat.base_color_texture {
+            for (_slot, tex_binding) in mat.all_texture_bindings() {
                 let tex = self.load_texture(build_dir, &tex_binding.texture_hash)?;
                 textures.insert(tex_binding.texture_hash.clone(), tex);
             }

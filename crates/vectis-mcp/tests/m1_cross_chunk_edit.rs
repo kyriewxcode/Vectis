@@ -220,13 +220,13 @@ fn run_m1_session(
     adapter: AdapterSelection,
     hold_ready_file: Option<PathBuf>,
 ) -> (bool, Value) {
-    let view = CaptureViewRequest {
-        name: "top_down".to_string(),
-        width: 512,
-        height: 512,
-        camera: m1_top_down_camera(),
-        channels: vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
-    };
+    let view = CaptureViewRequest::ortho(
+        "top_down",
+        512,
+        512,
+        m1_top_down_camera(),
+        vec![DiagnosticChannel::Rgb, DiagnosticChannel::EntityId],
+    );
 
     let mut args = json!({
         "build_dir": build_dir,

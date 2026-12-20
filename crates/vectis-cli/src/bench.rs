@@ -52,6 +52,126 @@ pub struct Bench {
     cpu_budget: Option<u64>,
     #[arg(long)]
     gpu_budget: Option<u64>,
+    /// Optional perspective camera waypoint track JSON (e.g. Bistro descent_track.json).
+    #[arg(long)]
+    track: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct TrackWaypoint {
+    t_norm: f64,
+    eye: [f64; 3],
+    target: [f64; 3],
+    #[serde(default)]
+    up: Option<[f64; 3]>,
+    #[serde(default)]
+    fov_y_deg: Option<f32>,
+    #[serde(default)]
+    near: Option<f32>,
+    #[serde(default)]
+    far: Option<f32>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct CameraTrack {
+    #[serde(default)]
+    name: Option<String>,
+    waypoints: Vec<TrackWaypoint>,
+}
+
+impl CameraTrack {
+    fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading camera track {}", path.display()))?;
+        let mut track: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing camera track {}", path.display()))?;
+        ensure!(
+            !track.waypoints.is_empty(),
+            "camera track {} has no waypoints",
+            path.display()
+        );
+        track.waypoints.sort_by(|a, b| a.t_norm.total_cmp(&b.t_norm));
+        Ok(track)
+    }
+
+    fn sample(&self, i: u64, n: u64) -> ([f64; 3], [f64; 3], [f64; 3], f32, f32, f32) {
+        let t = if n <= 1 {
+            0.0
+        } else {
+            (i as f64 / (n - 1) as f64).clamp(0.0, 1.0)
+        };
+        let wps = &self.waypoints;
+        if wps.len() == 1 || t <= wps[0].t_norm {
+            let w = &wps[0];
+            return (
+                w.eye,
+                w.target,
+                w.up.unwrap_or([0.0, 1.0, 0.0]),
+                w.fov_y_deg.unwrap_or(50.0),
+                w.near.unwrap_or(0.25),
+                w.far.unwrap_or(2048.0),
+            );
+        }
+        let last = wps.last().unwrap();
+        if t >= last.t_norm {
+            return (
+                last.eye,
+                last.target,
+                last.up.unwrap_or([0.0, 1.0, 0.0]),
+                last.fov_y_deg.unwrap_or(50.0),
+                last.near.unwrap_or(0.25),
+                last.far.unwrap_or(2048.0),
+            );
+        }
+        let mut idx = 0usize;
+        while idx + 2 < wps.len() && wps[idx + 1].t_norm < t {
+            idx += 1;
+        }
+        let a = &wps[idx];
+        let b = &wps[idx + 1];
+        let span = (b.t_norm - a.t_norm).max(1e-9);
+        let u = ((t - a.t_norm) / span).clamp(0.0, 1.0);
+        let lerp3 = |p: [f64; 3], q: [f64; 3]| {
+            [
+                p[0] + (q[0] - p[0]) * u,
+                p[1] + (q[1] - p[1]) * u,
+                p[2] + (q[2] - p[2]) * u,
+            ]
+        };
+        let lerp_f32 = |p: f32, q: f32| p + (q - p) * u as f32;
+        (
+            lerp3(a.eye, b.eye),
+            lerp3(a.target, b.target),
+            lerp3(a.up.unwrap_or([0.0, 1.0, 0.0]), b.up.unwrap_or([0.0, 1.0, 0.0])),
+            lerp_f32(a.fov_y_deg.unwrap_or(50.0), b.fov_y_deg.unwrap_or(50.0)),
+            lerp_f32(a.near.unwrap_or(0.25), b.near.unwrap_or(0.25)),
+            lerp_f32(a.far.unwrap_or(2048.0), b.far.unwrap_or(2048.0)),
+        )
+    }
+
+    fn position(&self, i: u64, n: u64) -> DVec3 {
+        let (eye, ..) = self.sample(i, n);
+        DVec3::new(eye[0], eye[1], eye[2])
+    }
+
+    fn view(&self, i: u64, n: u64, width: u32, height: u32) -> Result<View> {
+        let (eye, target, up, fov_y_deg, near, far) = self.sample(i, n);
+        let pc = vectis_protocol::PerspectiveCamera {
+            eye,
+            target,
+            up: [up[0] as f32, up[1] as f32, up[2] as f32],
+            fov_y_deg,
+            near,
+            far,
+        };
+        let camera = pc
+            .to_math_camera(width, height)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut v = View::new(width, height, camera);
+        v.capture = false;
+        v.lod_pixels = 32.;
+        Ok(v)
+    }
 }
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.
@@ -126,18 +246,30 @@ fn prefetch_steps(frames: u64) -> u64 {
         .clamp(1, 18)
 }
 
-fn run_frames(f: &mut Flight, b: &Bench, n: u64) -> Result<Vec<Frame>> {
+fn run_frames(
+    f: &mut Flight,
+    b: &Bench,
+    track: Option<&CameraTrack>,
+    n: u64,
+) -> Result<Vec<Frame>> {
     let mut samples = Samples::default();
     let mut previous = Instant::now();
     for i in 0..n {
-        let mut v = b.scenario.view(i, b.frames, b.width, b.height);
+        let mut v = if let Some(tr) = track {
+            tr.view(i, b.frames, b.width, b.height)?
+        } else {
+            b.scenario.view(i, b.frames, b.width, b.height)
+        };
         b.appearance.apply(&mut v);
         // Repeat the same weather clock on warmup and measured flights.
         v.weather = v.weather.at_tick(i);
         let p = v.camera.position;
-        let predicted = b
-            .scenario
-            .position((i + prefetch_steps(b.frames)).min(b.frames - 1), b.frames);
+        let next_i = (i + prefetch_steps(b.frames)).min(b.frames - 1);
+        let predicted = if let Some(tr) = track {
+            tr.position(next_i, b.frames)
+        } else {
+            b.scenario.position(next_i, b.frames)
+        };
         let tick = f.tick + 1;
         let prev_wait = f.renderer.queue_wait();
         let step = f.step(tick, p, predicted)?;
@@ -202,12 +334,17 @@ pub(super) fn check_cycle(events: &[Value]) -> Result<String> {
     anyhow::bail!("no physical texture eviction and reload at (0,0)")
 }
 
-fn diagnostic(f: &mut Flight, b: &Bench) -> Result<Value> {
-    let mut v = b.scenario.view(b.frames - 1, b.frames, b.width, b.height);
-    // Return to the initial viewing direction for a reproducible comparison.
-    if b.scenario == Scenario::Low {
-        v = b.scenario.view(0, b.frames, b.width, b.height);
-    }
+fn diagnostic(f: &mut Flight, b: &Bench, track: Option<&CameraTrack>) -> Result<Value> {
+    let mut v = if let Some(tr) = track {
+        tr.view(b.frames - 1, b.frames, b.width, b.height)?
+    } else {
+        let mut v = b.scenario.view(b.frames - 1, b.frames, b.width, b.height);
+        // Return to the initial viewing direction for a reproducible comparison.
+        if b.scenario == Scenario::Low {
+            v = b.scenario.view(0, b.frames, b.width, b.height);
+        }
+        v
+    };
     b.appearance.apply(&mut v);
     v.capture = true;
     v.channels = [Ch::Rgb, Ch::EntityId].into();
@@ -240,11 +377,24 @@ fn diagnostic(f: &mut Flight, b: &Bench) -> Result<Value> {
     )
 }
 
-fn quality(a: super::gpu::Appearance) -> Value {
-    json!({"pipeline":"ggx-metallic-roughness","exposure":1.0,"vertical_fov_deg":60.0,"lod_pixels":32.0,
-        "tone_curve":"ACES fitted / sRGB","culling":if a.hi_z{"frustum + two-phase Hi-Z"}else{"current frustum"},"environment":if a.physical_sky{"single-scattering atmosphere"}else{"analytic grid and horizon"},
-        "hi_z":a.hi_z,"cascaded_shadows":a.shadows,"physical_sky":a.physical_sky,
-        "requested":a,"hud":false,"samples":1})
+fn quality(a: &super::gpu::Appearance) -> Value {
+    json!({
+        "pipeline": "ggx-metallic-roughness",
+        "exposure": a.exposure.unwrap_or(1.0),
+        "vertical_fov_deg": 60.0,
+        "lod_pixels": 32.0,
+        "tone_curve": "ACES fitted / sRGB",
+        "culling": if a.hi_z { "frustum + two-phase Hi-Z" } else { "current frustum" },
+        "environment": if a.physical_sky { "single-scattering atmosphere" } else { "analytic grid and horizon" },
+        "hi_z": a.hi_z,
+        "cascaded_shadows": a.shadows,
+        "physical_sky": a.physical_sky,
+        "fxaa": a.fxaa,
+        "shading_mode": a.shading_mode.as_deref().unwrap_or("pbr"),
+        "requested": a,
+        "hud": false,
+        "samples": 1
+    })
 }
 
 fn rendering_stats(rows: &[Frame]) -> Value {
@@ -304,14 +454,19 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
         "invalid sample request"
     );
     let launch = Instant::now();
+    let track = b.track.as_deref().map(CameraTrack::load).transpose()?;
     gpu::fresh(&b.out)?;
     let dir = b.out.join("build");
     let w = gpu::bake(&b.world, &dir)?;
     let total = w.entity_chunk_index.len();
-    ensure!(
-        w.chunks.len() == 64 && total >= 10000,
-        "use city generate --instances 10000"
-    );
+    if track.is_none() {
+        ensure!(
+            w.chunks.len() == 64 && total >= 10000,
+            "use city generate --instances 10000"
+        );
+    } else {
+        ensure!(total > 0, "empty world");
+    }
     let catalog = vectis_world::load_asset_catalog(&dir, &w.world_revision)?;
     let meshes = catalog
         .geometries
@@ -329,52 +484,79 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
         .values()
         .map(|t| t.decoded_bytes)
         .sum::<u64>();
-    let high = b.scenario == Scenario::High;
-    let detailed = catalog
+    let geom_bytes = catalog
         .geometries
         .values()
         .map(|g| g.decoded_bytes)
-        .sum::<u64>()
-        > 32768;
-    let cpu_budget = b.cpu_budget.unwrap_or(match (high, detailed) {
-        (true, _) => 16 << 20,
-        (false, true) => 8 << 20,
-        (false, false) => 1152 << 10,
+        .sum::<u64>();
+    let high = b.scenario == Scenario::High || track.is_some();
+    let detailed = geom_bytes > 32768;
+    let cpu_budget = b.cpu_budget.unwrap_or_else(|| {
+        if track.is_some() {
+            (texture_bytes + geom_bytes)
+                .saturating_add(512 << 20)
+                .max(512 << 20)
+        } else {
+            match (high, detailed) {
+                (true, _) => 16 << 20,
+                (false, true) => 8 << 20,
+                (false, false) => 1152 << 10,
+            }
+        }
     });
-    let gpu_budget = b.gpu_budget.unwrap_or(match (high, detailed) {
-        (_, true) => 96 << 20,
-        (true, false) => 32 << 20,
-        (false, false) => 8 << 20,
+    let gpu_budget = b.gpu_budget.unwrap_or_else(|| {
+        if track.is_some() {
+            4 << 30
+        } else {
+            match (high, detailed) {
+                (_, true) => 96 << 20,
+                (true, false) => 32 << 20,
+                (false, false) => 8 << 20,
+            }
+        }
     });
     let engine = gpu::renderer(cli, &w, &dir, gpu_budget)?;
     ensure!(
         !engine.adapter().is_software,
         "performance benchmark requires hardware"
     );
-    let mut requested = b.scenario.view(0, b.frames, b.width, b.height);
+    let mut requested = if let Some(ref tr) = track {
+        tr.view(0, b.frames, b.width, b.height)?
+    } else {
+        b.scenario.view(0, b.frames, b.width, b.height)
+    };
     b.appearance.apply(&mut requested);
     let path = engine.render_path(&requested);
     let mut flight = Flight::new(engine, &dir, &w, high, cpu_budget, gpu_budget)?;
     let preparation_ms = ms(launch.elapsed());
-    let initial = run_frames(&mut flight, b, 1)?.remove(0);
+    let initial = run_frames(&mut flight, b, track.as_ref(), 1)?.remove(0);
     let first_ready_ms = ms(launch.elapsed());
     let warmup_frames = b.cache.warmup(b.frames);
     if warmup_frames > 0 {
-        let warm = run_frames(&mut flight, b, warmup_frames)?;
+        let warm = run_frames(&mut flight, b, track.as_ref(), warmup_frames)?;
         write_rows(&b.out.join("warmup.jsonl"), &warm)?;
     }
     let start = Instant::now();
-    let rows = run_frames(&mut flight, b, b.frames)?;
+    let rows = run_frames(&mut flight, b, track.as_ref(), b.frames)?;
     let duration_ms = ms(start.elapsed());
     let mut stats = Stats::summarize(&rows)?;
     stats.cpu_peak = stats.cpu_peak.max(flight.cpu_peak());
     stats.gpu_peak = stats.gpu_peak.max(flight.renderer.memory().peak);
     ensure!(
         stats.cpu_peak <= cpu_budget && stats.gpu_peak <= gpu_budget,
-        "budget overrun"
+        "budget overrun (cpu {} > {} or gpu {} > {})",
+        stats.cpu_peak,
+        cpu_budget,
+        stats.gpu_peak,
+        gpu_budget
     );
     write_rows(&b.out.join("frames.jsonl"), &rows)?;
-    if high {
+    if track.is_some() {
+        ensure!(
+            rows.iter().any(|x| x.visible > 0),
+            "no visible instances along track"
+        );
+    } else if high {
         ensure!(
             rows.iter()
                 .any(|x| x.chunks == 64 && x.visible as usize == total),
@@ -389,7 +571,7 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
             );
         }
     }
-    let diag = diagnostic(&mut flight, b)?;
+    let diag = diagnostic(&mut flight, b, track.as_ref())?;
     flight.shutdown()?;
     write_rows(&b.out.join("events.jsonl"), &flight.events)?;
     let cycle = if high {
@@ -412,7 +594,7 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
             "recovered":rows.iter().filter_map(|r|r.occlusion).map(|o|u64::from(o.recovered)).sum::<u64>(),
             "culled":rows.iter().filter_map(|r|r.occlusion).map(|o|u64::from(o.culled)).sum::<u64>(),
             "submitted":rows.iter().filter_map(|r|r.occlusion).map(|o|u64::from(o.submitted)).sum::<u64>()})),
-        "quality":quality(b.appearance),"scenario":b.scenario,"width":b.width,"height":b.height,"cache":b.cache,
+        "quality":quality(&b.appearance),"scenario":b.scenario,"track":track.as_ref().and_then(|t|t.name.as_deref()),"width":b.width,"height":b.height,"cache":b.cache,
         "cache_scope":"cold process or one same-process route, OS and driver caches unchanged",
         "preparation_ms":preparation_ms,"first_frame":initial,"first_ready_ms":first_ready_ms,
         "warmup_frames":warmup_frames,"instances":total,"meshes":meshes,"texture_bytes":texture_bytes,

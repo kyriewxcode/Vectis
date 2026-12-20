@@ -19,7 +19,7 @@ from pathlib import Path
 from verify_workspace import ROOT, source_digest
 
 EXE = ROOT / "target/release/vectis.exe"
-STORAGE_EVAL_EXE = ROOT / "target/release/vectis-storage-eval.exe"
+STORAGE_EVAL_EXE = ROOT / "target/release/m17_eval.exe"
 DRIVING_WORLD = ROOT / "examples/driving_city/world.vworld"
 BENCH_LIGHT_FLAGS = ["--physical-sky", "--shadows", "--hi-z"]
 BENCH_FULL_FLAGS = [

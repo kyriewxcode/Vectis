@@ -12,8 +12,9 @@ use std::{
     time::Duration,
 };
 use vectis_protocol::{
-    validate_debug_flags, validate_views, CameraCaptureRequest, ErrorCode, ProtocolError,
-    ReplayInput, RunMode, SessionRunRequest, StreamConfig, WorkerPayload, WorkerRequest,
+    validate_debug_flags, validate_v04_views, validate_views, CameraCaptureRequest, ErrorCode,
+    ProtocolError, ReplayInput, RunMode, SessionRunRequest, StreamConfig, WorkerPayload,
+    WorkerRequest,
 };
 
 type Result<T> = std::result::Result<T, ProtocolError>;
@@ -157,6 +158,7 @@ fn session(run_id: String, mut args: Value) -> Result<(WorkerRequest, Option<Vec
     session.rendering.validate()?;
     session.physics.validate()?;
     validate_views(&session.views)?;
+    validate_v04_views(&session.views)?;
     if let Some(q) = &session.spatial_query {
         queries::validate_query(q)?;
     }
@@ -219,6 +221,7 @@ pub fn call(
             let request: CameraCaptureRequest = decode(args)?;
             validate_debug_flags(request.enable_debug_layer, request.enable_gbv)?;
             validate_views(&request.views)?;
+            validate_v04_views(&request.views)?;
             WorkerRequest::CameraCapture {
                 run_id,
                 request: Box::new(request),

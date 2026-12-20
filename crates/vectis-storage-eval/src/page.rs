@@ -27,6 +27,7 @@ pub const PAGE_BYTES: usize = 65_536;
 pub const CLUSTER_BYTES: usize = 4_096;
 pub const MAX_CLUSTERS_PER_PAGE: usize = 16;
 pub const CLUSTER_MAGIC: &[u8; 4] = b"VMS1";
+pub const CLUSTER_MAGIC_V2: &[u8; 4] = b"VMS2";
 
 /// Compute lowercase hex SHA-256 matching `vectis_world::sha256_hex`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -81,19 +82,23 @@ pub fn validate_meshlet_page(expected_sha256: Option<&str>, data: &[u8]) -> Resu
     let clusters = (data.len() / CLUSTER_BYTES) as u32;
 
     for (cluster_idx, record) in data.as_chunks::<CLUSTER_BYTES>().0.iter().enumerate() {
-        ensure!(
-            &record[4092..4096] == CLUSTER_MAGIC,
-            "bad VMS1 footer in cluster {cluster_idx}"
-        );
+        let footer = &record[4092..4096];
+        let (max_verts, tri_base) = if footer == CLUSTER_MAGIC_V2 {
+            (60u32, 32 + 60 * 60)
+        } else if footer == CLUSTER_MAGIC {
+            (64u32, 32 + 36 * 64)
+        } else {
+            bail!("bad VMS1/VMS2 footer in cluster {cluster_idx}");
+        };
         let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
         let n = word(12);
         let t = word(28);
         ensure!(
-            (1..=64).contains(&n) && (1..=64).contains(&t),
+            (1..=max_verts).contains(&n) && (1..=64).contains(&t),
             "bad cluster counts in cluster {cluster_idx}: verts={n}, tris={t}"
         );
         for tri in 0..t as usize {
-            let p = 32 + 36 * 64 + 4 * tri;
+            let p = tri_base + 4 * tri;
             for &v in &record[p..p + 3] {
                 ensure!(
                     u32::from(v) < n,

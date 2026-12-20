@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "name": "bistro_descent_track",
+  "description": "Collision-free 8-waypoint aerial-to-street-corner descent from bistro_overview (y=31.5m) down to bistro_street_corner (y=1.95m) for 1080p and 1440p cold/warm benchmarks.",
+  "interpolation": "piecewise_smooth_catmull_rom_or_linear",
+  "start_view": "bistro_overview",
+  "end_view": "bistro_street_corner",
+  "benchmark_resolutions": [
+    [
+      1920,
+      1080
+    ],
+    [
+      2560,
+      1440
+    ]
+  ],
+  "default_frames": 241,
+  "min_clearance_m": 1.558,
+  "waypoints": [
+    {
+      "index": 0,
+      "t_norm": 0.0,
+      "eye": [
+        -18.2,
+        31.5,
+        -10.4
+      ],
+      "target": [
+        -1.2,
+        3.0,
+        -0.5
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 48.0,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 31.268
+    },
+    {
+      "index": 1,
+      "t_norm": 0.143,
+      "eye": [
+        -16.9,
+        25.0,
+        -9.0
+      ],
+      "target": [
+        -1.1,
+        3.8,
+        -0.48
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 48.0,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 24.239
+    },
+    {
+      "index": 2,
+      "t_norm": 0.286,
+      "eye": [
+        -15.3,
+        19.0,
+        -7.35
+      ],
+      "target": [
+        -1.0,
+        4.8,
+        -0.45
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 48.0,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 18.319
+    },
+    {
+      "index": 3,
+      "t_norm": 0.429,
+      "eye": [
+        -13.8,
+        13.6,
+        -5.6
+      ],
+      "target": [
+        -0.9,
+        5.8,
+        -0.4
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 48.0,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 4.832
+    },
+    {
+      "index": 4,
+      "t_norm": 0.571,
+      "eye": [
+        -13.2,
+        9.2,
+        -4.4
+      ],
+      "target": [
+        -0.95,
+        5.2,
+        -0.4
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 48.5,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 4.544
+    },
+    {
+      "index": 5,
+      "t_norm": 0.714,
+      "eye": [
+        -14.1,
+        5.6,
+        -4.15
+      ],
+      "target": [
+        -1.05,
+        3.8,
+        -0.38
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 49.0,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 3.915
+    },
+    {
+      "index": 6,
+      "t_norm": 0.857,
+      "eye": [
+        -15.35,
+        3.25,
+        -4.3
+      ],
+      "target": [
+        -1.15,
+        2.95,
+        -0.36
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 49.5,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 2.629
+    },
+    {
+      "index": 7,
+      "t_norm": 1.0,
+      "eye": [
+        -16.45,
+        1.95,
+        -4.45
+      ],
+      "target": [
+        -1.2,
+        2.55,
+        -0.35
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 50.0,
+      "near": 0.25,
+      "far": 2048.0,
+      "min_clearance_m": 1.558
+    }
+  ]
+}

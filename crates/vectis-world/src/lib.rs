@@ -10,16 +10,19 @@ pub mod residency;
 pub mod stream_index;
 
 pub use assets::{
-    asset_catalog_path, classify_world_asset, compute_bake_format_versions_hash,
-    compute_geometry_hash, compute_import_config_hash, compute_material_hash, compute_texture_hash,
+    asset_catalog_path, build_submesh_material_sources, classify_world_asset,
+    compute_bake_format_versions_hash, compute_geometry_hash, compute_import_config_hash,
+    compute_material_hash, compute_texture_hash, decode_geometry_bytes, encode_geometry_binary,
     home_chunk_for_aabb, load_and_validate_geometry_asset, load_and_validate_material_asset,
     load_and_validate_texture_asset, load_asset_catalog, shared_geometry_path,
     shared_material_path, shared_texture_meta_path, shared_texture_pixels_path,
-    transform_local_bounds_to_world, transform_local_bounds_to_world_rotated, ArtifactRefEntry,
-    AssetBindingRecord, AssetCatalogManifest, GeometryAsset, GeometrySubmesh, LoadedCatalogAsset,
-    LoadedGeometryAsset, LoadedTextureAsset, MaterialAsset, MaterialTextureBinding,
-    SharedAssetCache, SharedAssetCacheStats, TextureArtifactRefEntry, TextureAsset, WorldAssetKind,
-    ASSET_CATALOG_FORMAT_VERSION, GEOMETRY_ARTIFACT_VERSION, MATERIAL_ARTIFACT_VERSION,
+    texture_slot_channel_roles, transform_local_bounds_to_world,
+    transform_local_bounds_to_world_rotated, ArtifactRefEntry, AssetBindingRecord,
+    AssetCatalogManifest, GeometryAsset, GeometrySubmesh, LoadedCatalogAsset, LoadedGeometryAsset,
+    LoadedTextureAsset, MaterialAsset, MaterialHashParams, MaterialTextureBinding,
+    SharedAssetCache, SharedAssetCacheStats, SubmeshMaterialSourceInfo, TextureArtifactRefEntry,
+    TextureAsset, TextureSlotSourceInfo, WorldAssetKind, ASSET_CATALOG_FORMAT_VERSION,
+    GEOMETRY_ARTIFACT_VERSION, GEOMETRY_BINARY_MAGIC, MATERIAL_ARTIFACT_VERSION,
     TEXTURE_ARTIFACT_VERSION, UNIT_BOX_LOCAL_BOUNDS,
 };
 pub use format::{
@@ -43,10 +46,12 @@ pub use kdl_parse::{
     WORLD_SCHEMA_VERSION,
 };
 pub use residency::{
-    compute_shared_mesh_bytes, compute_shared_mesh_hash, load_and_validate_shared_mesh,
-    shared_mesh_path, validate_baked_chunk_header, ChunkAcquireReport, ChunkReleaseReport,
-    ChunkResidencyKey, MeshByteUsage, MeshResidencyStats, ResidentMeshInfo, SharedMeshResidency,
-    SHARED_MESH_HASH_DOMAIN, SHARED_MESH_INDEX_STRIDE_BYTES, SHARED_MESH_VERTEX_STRIDE_BYTES,
+    compute_shared_mesh_bytes, compute_shared_mesh_hash, decode_shared_mesh_bytes,
+    encode_shared_mesh_binary, load_and_validate_shared_mesh, shared_mesh_path,
+    validate_baked_chunk_header, ChunkAcquireReport, ChunkReleaseReport, ChunkResidencyKey,
+    MeshByteUsage, MeshResidencyStats, ResidentMeshInfo, SharedMeshResidency,
+    SHARED_MESH_BINARY_MAGIC, SHARED_MESH_BINARY_VERSION, SHARED_MESH_HASH_DOMAIN,
+    SHARED_MESH_INDEX_STRIDE_BYTES, SHARED_MESH_VERTEX_STRIDE_BYTES,
 };
 
 #[cfg(test)]

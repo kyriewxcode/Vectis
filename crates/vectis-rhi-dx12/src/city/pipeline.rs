@@ -1,22 +1,19 @@
 use super::*;
 use vectis_dxc::HlslJob;
 
-pub(super) const COLORS: [(Channel, &str, &str, DXGI_FORMAT); 4] = [
-    (Channel::Rgb, "rgb", "RGB", DXGI_FORMAT_R8G8B8A8_UNORM),
-    (Channel::EntityId, "entity_id", "ID", DXGI_FORMAT_R32_UINT),
-    (
-        Channel::Albedo,
-        "albedo",
-        "ALBEDO",
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
-    ),
-    (
-        Channel::Normal,
-        "normal",
-        "NORMALS",
-        DXGI_FORMAT_R32G32B32A32_FLOAT,
-    ),
-];
+pub(super) const MASK_HDR: u64 = 1 << 0;
+pub(super) const MASK_ID: u64 = 1 << 1;
+pub(super) const MASK_ALBEDO: u64 = 1 << 2;
+pub(super) const MASK_NORMALS: u64 = 1 << 3;
+pub(super) const MASK_DIRECT: u64 = 1 << 4;
+pub(super) const MASK_AMBIENT: u64 = 1 << 5;
+pub(super) const MASK_REFLECTION: u64 = 1 << 6;
+pub(super) const MASK_EMISSIVE: u64 = 1 << 7;
+pub(super) const MASK_AO: u64 = 1 << 8;
+pub(super) const MASK_AO_IN_AMBIENT: u64 = 1 << 9;
+pub(super) const MASK_HDR_FP32: u64 = 1 << 10;
+pub(super) const MASK_DXR: u64 = 1 << 11;
+pub(super) const MASK_MESH: u64 = 1 << 12;
 
 fn signature(d: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12CommandSignature)> {
     let mut params = vec![D3D12_ROOT_PARAMETER1 {
@@ -192,6 +189,7 @@ pub(super) fn graphics(
         RasterizerState: D3D12_RASTERIZER_DESC {
             FillMode: D3D12_FILL_MODE_SOLID,
             CullMode: D3D12_CULL_MODE_NONE,
+            FrontCounterClockwise: true.into(),
             DepthClipEnable: true.into(),
             ..Default::default()
         },
@@ -240,7 +238,11 @@ pub(super) struct Pipelines {
     pub signature: ID3D12CommandSignature,
     pub reset: ID3D12PipelineState,
     pub cull: ID3D12PipelineState,
-    pub sky: ID3D12PipelineState,
+    pub sky_fp16: ID3D12PipelineState,
+    pub sky_fp32: ID3D12PipelineState,
+    pub tonemap_direct: ID3D12PipelineState,
+    pub tonemap_fxaa: Option<ID3D12PipelineState>,
+    pub fxaa: Option<ID3D12PipelineState>,
     pub sun_depth: Option<ID3D12PipelineState>,
     pub sun_cull: Option<ID3D12PipelineState>,
     pub atmosphere: Option<ID3D12PipelineState>,
@@ -250,8 +252,10 @@ pub(super) struct Pipelines {
     pub clear_heat: Option<ID3D12PipelineState>,
     pub count: Option<ID3D12PipelineState>,
     pub wire: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
-    pub opaque: BTreeMap<u32, ID3D12PipelineState>,
+    pub opaque: BTreeMap<u64, ID3D12PipelineState>,
     vs: Vec<u8>,
+    sky_vs: Vec<u8>,
+    mask_depth_ps: Vec<u8>,
 }
 
 fn compile(
@@ -281,14 +285,36 @@ impl Pipelines {
         let reset = compute(d, &root, &shader("Reset", "cs_6_6")?, "reset")?;
         let cull = compute(d, &root, &shader("Cull", "cs_6_6")?, "cull")?;
         let vs = shader("VS", "vs_6_6")?;
-        let sky = graphics(
+        let sky_vs = shader("SkyVS", "vs_6_6")?;
+        let sky_ps = shader("SkyPS", "ps_6_6")?;
+        let mask_depth_ps = shader("MaskDepthPS", "ps_6_6")?;
+        let tonemap_ps = shader("TonemapPS", "ps_6_6")?;
+        let sky_fp16 = graphics(
             d,
             &root,
-            &shader("SkyVS", "vs_6_6")?,
-            &shader("SkyPS", "ps_6_6")?,
+            &sky_vs,
+            &sky_ps,
+            &[DXGI_FORMAT_R16G16B16A16_FLOAT],
+            false,
+            "background_hdr_fp16",
+        )?;
+        let sky_fp32 = graphics(
+            d,
+            &root,
+            &sky_vs,
+            &sky_ps,
+            &[DXGI_FORMAT_R32G32B32A32_FLOAT],
+            false,
+            "background_hdr_fp32",
+        )?;
+        let tonemap_direct = graphics(
+            d,
+            &root,
+            &sky_vs,
+            &tonemap_ps,
             &[DXGI_FORMAT_R8G8B8A8_UNORM],
             false,
-            "background",
+            "tonemap_direct",
         )?;
         Ok(Self {
             mesh_cull: None,
@@ -296,7 +322,11 @@ impl Pipelines {
             signature,
             reset,
             cull,
-            sky,
+            sky_fp16,
+            sky_fp32,
+            tonemap_direct,
+            tonemap_fxaa: None,
+            fxaa: None,
             sun_cull: None,
             hiz: None,
             sun_depth: None,
@@ -304,6 +334,8 @@ impl Pipelines {
             cloud_integrate: None,
             cloud_lattice: None,
             vs,
+            sky_vs,
+            mask_depth_ps,
             shaders: path,
             clear_heat: None,
             count: None,
@@ -349,7 +381,15 @@ impl Pipelines {
             self.hiz = Some(OcclusionPipelines {
                 reset: make("HizReset")?,
                 first: make("HizFirst")?,
-                depth: graphics(d, &self.root, &self.vs, &[], &[], true, "hiz_depth")?,
+                depth: graphics(
+                    d,
+                    &self.root,
+                    &self.vs,
+                    &self.mask_depth_ps,
+                    &[],
+                    true,
+                    "hiz_depth",
+                )?,
                 reduce: make("HizReduce")?,
                 retest: make("HizRetest")?,
             });
@@ -374,7 +414,7 @@ impl Pipelines {
                 d,
                 &self.root,
                 &shader("SunVS", "vs_6_6")?,
-                &[],
+                &shader("SunPS", "ps_6_6")?,
                 &[],
                 true,
                 "sun_depth",
@@ -404,17 +444,18 @@ impl Pipelines {
         }
         Ok(())
     }
-    pub fn prepare(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo, v: &View) -> Result<u32> {
+    pub fn prepare(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo, v: &View) -> Result<u64> {
         let channels = &v.channels;
-        let mut mask = 0;
+        let extra = &v.extra_channels;
+        let mut mask = 0u64;
         let mut defines = Vec::new();
         let mut formats = Vec::new();
         if v.dxr {
-            mask |= 1 << 8;
+            mask |= MASK_DXR;
             defines.push("-DVECTIS_DXR=1".to_owned());
         }
         if v.mesh_shaders {
-            mask |= 1 << 9;
+            mask |= MASK_MESH;
             if self.mesh_cull.is_none() {
                 let make = |entry: &str| {
                     let code = compile(
@@ -429,16 +470,158 @@ impl Pipelines {
                 self.mesh_cull = Some((make("Reset")?, make("Cull")?));
             }
         }
-        for (i, (channel, _, define, format)) in COLORS.iter().enumerate() {
-            if channels.contains(channel) {
-                mask |= 1 << i;
-                defines.push(format!("-D{define}=SV_Target{}", formats.len()));
-                formats.push(*format);
-            }
+        if v.fxaa && channels.contains(&Channel::Rgb) && self.fxaa.is_none() {
+            let tm_luma = compile(
+                dxc,
+                &self.shaders,
+                "TonemapPS",
+                "ps_6_6",
+                &["-DFXAA_LUMA=1".to_owned()],
+            )?;
+            self.tonemap_fxaa = Some(graphics(
+                d,
+                &self.root,
+                &self.sky_vs,
+                &tm_luma,
+                &[DXGI_FORMAT_R8G8B8A8_UNORM],
+                false,
+                "tonemap_fxaa_luma",
+            )?);
+            let fxaa_ps = compile(dxc, &self.shaders, "FxaaPS", "ps_6_6", &[])?;
+            self.fxaa = Some(graphics(
+                d,
+                &self.root,
+                &self.sky_vs,
+                &fxaa_ps,
+                &[DXGI_FORMAT_R8G8B8A8_UNORM],
+                false,
+                "fxaa",
+            )?);
         }
+
+        let push_rt = |mask: &mut u64,
+                       defines: &mut Vec<String>,
+                       formats: &mut Vec<DXGI_FORMAT>,
+                       bit: u64,
+                       define: &str,
+                       format: DXGI_FORMAT| {
+            *mask |= bit;
+            defines.push(format!("-D{define}=SV_Target{}", formats.len()));
+            formats.push(format);
+        };
+        if v.needs_hdr() {
+            let fp32 = extra.contains(&ExtraChannel::Hdr);
+            if fp32 {
+                mask |= MASK_HDR_FP32;
+            }
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_HDR,
+                "HDR",
+                if fp32 {
+                    DXGI_FORMAT_R32G32B32A32_FLOAT
+                } else {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                },
+            );
+        }
+        if channels.contains(&Channel::EntityId) {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_ID,
+                "ID",
+                DXGI_FORMAT_R32_UINT,
+            );
+        }
+        if channels.contains(&Channel::Albedo) {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_ALBEDO,
+                "ALBEDO",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            );
+        }
+        if channels.contains(&Channel::Normal) {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_NORMALS,
+                "NORMALS",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            );
+        }
+        if extra.contains(&ExtraChannel::Direct) {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_DIRECT,
+                "DIRECT",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            );
+        }
+        let want_amb = extra.contains(&ExtraChannel::Ambient);
+        let want_ao = extra.contains(&ExtraChannel::Ao);
+        if want_amb {
+            if want_ao {
+                mask |= MASK_AO_IN_AMBIENT;
+                defines.push("-DAO_IN_AMBIENT=1".to_owned());
+            }
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_AMBIENT,
+                "AMBIENT",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            );
+        }
+        if extra.contains(&ExtraChannel::Reflection) {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_REFLECTION,
+                "REFLECTION",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            );
+        }
+        if extra.contains(&ExtraChannel::Emissive) {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_EMISSIVE,
+                "EMISSIVE",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            );
+        }
+        if want_ao && !want_amb {
+            push_rt(
+                &mut mask,
+                &mut defines,
+                &mut formats,
+                MASK_AO,
+                "AO",
+                DXGI_FORMAT_R32_FLOAT,
+            );
+        }
+        ensure!(
+            formats.len() <= 8,
+            "requested diagnostic targets ({}) exceed DX12 8-RTV limit",
+            formats.len()
+        );
+
         if let std::collections::btree_map::Entry::Vacant(e) = self.opaque.entry(mask) {
             let ps = if formats.is_empty() {
-                Vec::new()
+                self.mask_depth_ps.clone()
             } else {
                 compile(dxc, &self.shaders, "PS", "ps_6_6", &defines)?
             };
@@ -541,6 +724,7 @@ fn mesh_pipeline(
             D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
                 CullMode: D3D12_CULL_MODE_NONE,
+                FrontCounterClockwise: true.into(),
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
@@ -614,6 +798,7 @@ fn wire_pipeline(
         RasterizerState: D3D12_RASTERIZER_DESC {
             FillMode: D3D12_FILL_MODE_SOLID,
             CullMode: D3D12_CULL_MODE_NONE,
+            FrontCounterClockwise: true.into(),
             DepthClipEnable: true.into(),
             ..Default::default()
         },

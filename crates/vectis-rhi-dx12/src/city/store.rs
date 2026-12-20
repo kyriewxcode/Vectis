@@ -96,8 +96,9 @@ impl Arena {
     fn new<T: Pod>(d: &ID3D12Device, capacity: u64, name: &str) -> Result<Self> {
         let stride = size_of::<T>();
         let count = u32::try_from(capacity.max(1))?;
+        ensure!(count <= i32::MAX as u32, "{name} count exceeds i32::MAX");
         let bytes = count as u64 * stride as u64;
-        ensure!(bytes <= i32::MAX as u64, "{name} allocation too large");
+        ensure!(bytes <= u32::MAX as u64, "{name} allocation too large");
         let buf = allocate(
             d,
             &buffer_desc(bytes),
@@ -187,18 +188,27 @@ struct Upload {
     copies: Vec<TextureCopy>,
 }
 
+pub(super) const VIEW_EXTRA_SRVS: u32 = 4; // +0 occluder_depth, +1 hdr, +2 fxaa_src, +3 env_map
+const SAMPLER_HEAP_CAPACITY: u32 = 128;
+const INCREMENTAL_STAGING_FLUSH_BYTES: u64 = 32 << 20;
+
 pub(super) struct Storage {
     pub library: Library,
     arenas: [Arena; 5],
     textures: BTreeMap<String, Image>,
     samplers: BTreeMap<TextureSamplerDesc, u32>,
+    pub fxaa_sampler: u32,
+    pub env_sampler: u32,
+    env_map: Option<(PathBuf, ID3D12Resource, u32)>,
     pub texture_heap: Heap,
     pub view_base: u32,
     pub sampler_heap: Heap,
     descriptors: FreeList,
     meshes: BTreeMap<String, Mesh>,
     materials: BTreeMap<String, Range>,
+    mask_materials: HashSet<u32>,
     bindings: BTreeMap<String, Range>,
+    binding_offset_has_mask: BTreeMap<u32, bool>,
     // A revision fixes the transform of each persistent ID.
     pub records: BTreeMap<String, (u32, Instance)>,
     pub rotations: BTreeMap<String, [f64; 4]>,
@@ -217,26 +227,65 @@ impl Storage {
     pub fn new(d: &ID3D12Device, library: Library, budget: u64) -> Result<Self> {
         let count = library.ids.len().max(1) as u64;
         let cat = &library.catalog;
-        // Bound vertex splits by index count, allow two LODs and four generations.
-        let max_indices = cat
+        // Size vertex & index arenas accurately from ArtifactRefEntry counts (V0.4 Bistro scale).
+        let sum_v = cat
             .geometries
             .values()
-            .map(|g| g.decoded_bytes / 4)
+            .map(|g| {
+                if g.vertex_count > 0 {
+                    u64::from(g.vertex_count)
+                } else {
+                    (g.decoded_bytes / 56).max(1)
+                }
+            })
             .sum::<u64>()
             .max(1);
+        let sum_i = cat
+            .geometries
+            .values()
+            .map(|g| {
+                if g.index_count > 0 {
+                    u64::from(g.index_count)
+                } else {
+                    (g.decoded_bytes / 4).max(1)
+                }
+            })
+            .sum::<u64>()
+            .max(1);
+        let (vert_cap, idx_cap) = if sum_v >= 1_000_000 {
+            let far_v = library.far.len() as u64 * 4096;
+            let far_i = library.far.len() as u64 * 6144;
+            (sum_v + 65_536 + far_v, sum_i + 65_536 + far_i)
+        } else if sum_v >= 250_000 {
+            let far_v = library.far.len() as u64 * 4096;
+            let far_i = library.far.len() as u64 * 6144;
+            (
+                sum_v + (sum_v / 4).max(65_536) + far_v,
+                sum_i + (sum_i / 4).max(65_536) + far_i,
+            )
+        } else {
+            // Small scenes (V0.1/V0.2/V0.3): generous 4x headroom for eviction/reload + far LOD + submesh splits.
+            let base = sum_v.max(sum_i);
+            (base * 4 + 4096, base * 4 + 4096)
+        };
         let num_bindings = cat
             .assets
             .values()
             .map(|a| a.submesh_materials.len() as u64)
-            .sum::<u64>();
+            .sum::<u64>()
+            .max(1);
         let num_tex = u32::try_from(cat.textures.len().max(1) * 4)?;
         let page_count = u32::try_from(library.mesh_pages.iter().map(Vec::len).sum::<usize>())?;
         let instance_slots = ((count * 4 + 64).max(512)).next_multiple_of(512);
         let arenas = [
-            Arena::new::<Vertex>(d, max_indices * 8, "mesh vertices")?,
-            Arena::new::<u32>(d, max_indices * 8, "mesh indices")?,
+            Arena::new::<Vertex>(d, vert_cap, "mesh vertices")?,
+            Arena::new::<u32>(d, idx_cap, "mesh indices")?,
             Arena::new::<Instance>(d, instance_slots, "static instances")?,
-            Arena::new::<Material>(d, cat.materials.len() as u64 * 4, "shared materials")?,
+            Arena::new::<Material>(
+                d,
+                cat.materials.len().max(1) as u64 * 4,
+                "shared materials",
+            )?,
             Arena::new::<u32>(d, num_bindings * 4, "material bindings")?,
         ];
         let active = create_upload_buffer(d, &[0; 4], "active slots")?;
@@ -245,30 +294,35 @@ impl Storage {
             bytes <= budget,
             "scene arenas require {bytes} bytes, GPU budget is {budget}"
         );
-        Ok(Self {
+        let mut storage = Self {
             library,
             arenas,
             textures: BTreeMap::new(),
             samplers: BTreeMap::new(),
+            fxaa_sampler: 0,
+            env_sampler: 1,
+            env_map: None,
             view_base: num_tex,
             texture_heap: Heap::new(
                 d,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                num_tex + lighting::LIGHT_VIEWS + 1 + page_count,
+                num_tex + lighting::LIGHT_VIEWS + VIEW_EXTRA_SRVS + page_count,
                 true,
-                "base color textures",
+                "scene textures",
             )?,
             sampler_heap: Heap::new(
                 d,
                 D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                64,
+                SAMPLER_HEAP_CAPACITY,
                 true,
                 "glTF samplers",
             )?,
             descriptors: FreeList::new(num_tex),
             meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
+            mask_materials: HashSet::new(),
             bindings: BTreeMap::new(),
+            binding_offset_has_mask: BTreeMap::new(),
             records: BTreeMap::new(),
             rotations: BTreeMap::new(),
             collision_debug: Default::default(),
@@ -285,7 +339,27 @@ impl Storage {
             events: Vec::new(),
             budget,
             last: Fences::default(),
-        })
+        };
+        // Pre-register engine samplers for FXAA post-pass and equirectangular HDRI IBL.
+        storage.fxaa_sampler = storage.sampler(
+            d,
+            TextureSamplerDesc {
+                mag_filter: TextureMagFilter::Linear,
+                min_filter: TextureMinFilter::Linear,
+                wrap_s: TextureWrap::ClampToEdge,
+                wrap_t: TextureWrap::ClampToEdge,
+            },
+        )?;
+        storage.env_sampler = storage.sampler(
+            d,
+            TextureSamplerDesc {
+                mag_filter: TextureMagFilter::Linear,
+                min_filter: TextureMinFilter::LinearMipmapLinear,
+                wrap_s: TextureWrap::Repeat,
+                wrap_t: TextureWrap::ClampToEdge,
+            },
+        )?;
+        Ok(storage)
     }
     pub fn srvs(&self, origins: &ID3D12Resource) -> [u64; 6] {
         let a = |i: usize| addr(&self.arenas[i].buf);
@@ -328,7 +402,7 @@ impl Storage {
             return Ok(id);
         }
         let id = self.samplers.len() as u32;
-        ensure!(id < 64, "sampler heap exhausted");
+        ensure!(id < SAMPLER_HEAP_CAPACITY, "sampler heap exhausted");
         let address = |mode| match mode {
             TextureWrap::ClampToEdge => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             TextureWrap::Repeat => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
@@ -374,11 +448,138 @@ impl Storage {
         Ok(id)
     }
 
+    pub(super) fn instance_has_alpha_mask(&self, inst: &Instance) -> bool {
+        self.binding_offset_has_mask
+            .get(&inst.material_offset)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(super) fn any_alpha_mask(&self) -> bool {
+        self.binding_offset_has_mask.values().any(|&v| v)
+    }
+
+    /// Load and cache an equirectangular HDRI environment map (`.hdr` RGBE or `.png`)
+    /// into the reserved `view_base + LIGHT_VIEWS + 3` SRV slot.
+    pub(super) fn ensure_hdri(&mut self, ctx: &mut Dx12Context, path: &Path) -> Result<(u32, u32)> {
+        let srv_idx = self.view_base + lighting::LIGHT_VIEWS + 3;
+        if let Some((ref cached_path, _, max_mip)) = self.env_map {
+            if cached_path == path {
+                return Ok((srv_idx, max_mip));
+            }
+        }
+        let loaded = hdri::load_hdri(path)?;
+        let mip_count = loaded.mips.len() as u16;
+        let max_mip = u32::from(mip_count.saturating_sub(1));
+        let mut desc = texture_desc(
+            loaded.width,
+            loaded.height,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        desc.MipLevels = mip_count;
+        let tex = allocate(
+            &ctx.device,
+            &desc,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            "hdri_env_map",
+        )?;
+
+        let mut footprints = Vec::with_capacity(loaded.mips.len());
+        let mut end = 0usize;
+        for (i, _) in loaded.mips.iter().enumerate() {
+            let off = end.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize);
+            let fp = Footprint::at(&ctx.device, &tex, i as u32, off as u64);
+            end = off + fp.len();
+            footprints.push(fp);
+        }
+        let mut staging_bytes = vec![0u8; end];
+        for ((_, _, pixels), fp) in loaded.mips.iter().zip(&footprints) {
+            let raw: &[u8] = bytemuck::cast_slice(pixels);
+            let off = fp.layout.Offset as usize;
+            let dst = &mut staging_bytes[off..off + fp.len()];
+            if fp.row == fp.stride() {
+                dst.copy_from_slice(raw);
+            } else {
+                for (src_row, dst_row) in raw
+                    .chunks_exact(fp.row)
+                    .zip(dst.chunks_exact_mut(fp.stride()))
+                {
+                    dst_row[..src_row.len()].copy_from_slice(src_row);
+                }
+            }
+        }
+        let upload_buf = create_upload_buffer(&ctx.device, &staging_bytes, "hdri_staging")?;
+        let allocator: ID3D12CommandAllocator =
+            unsafe { ctx.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            ctx.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }?;
+        for fp in &footprints {
+            fp.copy(&list, &tex, &upload_buf, true);
+        }
+        record_transition(
+            &list,
+            &tex,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        unsafe {
+            list.Close()?;
+            let cl: ID3D12CommandList = list.cast()?;
+            ctx.queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence = ctx.fence_value + 1;
+            ctx.queue
+                .Signal(&ctx.fence, fence)
+                .map_err(|e| ctx.classify_dx12_error("signal hdri upload", e))?;
+            ctx.fence_value = fence;
+            ctx.wait_until(fence, 30_000)?;
+        }
+        unsafe {
+            ctx.device
+                .CreateShaderResourceView(&tex, None, self.texture_heap.at(srv_idx));
+        }
+        self.env_map = Some((path.to_path_buf(), tex, max_mip));
+        Ok((srv_idx, max_mip))
+    }
+
+    /// Execute staged texture copies immediately and reclaim staging buffers so
+    /// giant multi-gigabyte worlds (e.g. Bistro 405 textures) stay within budget.
+    fn flush_staged_immediate(&mut self, ctx: &mut Dx12Context) -> Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let allocator: ID3D12CommandAllocator =
+            unsafe { ctx.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            ctx.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }?;
+        self.record_uploads(&list);
+        let fence = ctx.fence_value + 1;
+        unsafe {
+            list.Close()?;
+            let cl: ID3D12CommandList = list.cast()?;
+            ctx.queue.ExecuteCommandLists(&[Some(cl)]);
+            ctx.queue
+                .Signal(&ctx.fence, fence)
+                .map_err(|e| ctx.classify_dx12_error("signal staged texture flush", e))?;
+            ctx.fence_value = fence;
+            ctx.wait_until(fence, 60_000)?;
+        }
+        self.submitted(&ctx.device, fence);
+        self.collect(&ctx.device, fence);
+        Ok(())
+    }
+
     /// Copy sources submitted together have the same fence. Share their
     /// staging allocation, never the destination texture or its lifetime.
     fn add_textures(
         &mut self,
         d: &ID3D12Device,
+        mut flush_ctx: Option<&mut Dx12Context>,
         textures: Vec<(String, ChunkCoord)>,
         sources: &Sources<'_>,
     ) -> Result<()> {
@@ -401,7 +602,7 @@ impl Storage {
                     world::ColorSpace::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     world::ColorSpace::Linear => DXGI_FORMAT_R8G8B8A8_UNORM,
                 };
-                ensure!(m.width != 0 && m.height != 0, "empty base color texture");
+                ensure!(m.width != 0 && m.height != 0, "empty texture");
                 let mut desc = texture_desc(m.width, m.height, format, D3D12_RESOURCE_FLAG_NONE);
                 desc.MipLevels = (m.width.max(m.height).ilog2() + 1) as u16;
                 let texture = allocate(
@@ -414,8 +615,10 @@ impl Storage {
                 let allocation = size(d, &texture);
                 total += allocation;
                 ensure!(
-                    total <= self.budget - self.stats.bytes,
-                    "GPU scene budget exhausted"
+                    total <= self.budget.saturating_sub(self.stats.bytes),
+                    "GPU scene budget exhausted ({} + {total} > {})",
+                    self.stats.bytes,
+                    self.budget
                 );
                 let data = mips::prepare(
                     d,
@@ -460,6 +663,15 @@ impl Storage {
                 self.textures.insert(hash, Image { texture, upload });
             }
             self.staged.push(Upload { source, copies });
+            // Flush staged texture uploads incrementally when staging exceeds 32 MiB
+            // so 400+ texture worlds (Bistro) do not double peak VRAM during initial load.
+            if self.stats.uploading >= INCREMENTAL_STAGING_FLUSH_BYTES
+                && !pending.as_slice().is_empty()
+            {
+                if let Some(ctx) = flush_ctx.as_deref_mut() {
+                    self.flush_staged_immediate(ctx)?;
+                }
+            }
         }
         Ok(())
     }
@@ -509,26 +721,68 @@ impl Storage {
             owned = world::load_and_validate_material_asset(&self.library.root, hash)?.0;
             &owned
         };
-        let (texture, sampler) = if let Some(tb) = &m.base_color_texture {
-            let th = &tb.texture_hash;
-            (
-                self.textures
-                    .get(th)
-                    .context("missing texture binding")?
+        let mut resolve_slot = |binding: &Option<world::MaterialTextureBinding>| -> Result<(u32, u32, u32)> {
+            if let Some(tb) = binding {
+                let desc = self
+                    .textures
+                    .get(&tb.texture_hash)
+                    .with_context(|| format!("missing texture binding {}", tb.texture_hash))?
                     .upload
-                    .descriptor,
-                self.sampler(d, tb.sampler)?,
-            )
-        } else {
-            (u32::MAX, 0)
+                    .descriptor;
+                let smp = self.sampler(d, tb.sampler)?;
+                Ok((desc, smp, tb.uv_set))
+            } else {
+                Ok((u32::MAX, 0, 0))
+            }
         };
+        let (base_tex, base_smp, base_uv) = resolve_slot(&m.base_color_texture)?;
+        let (mr_tex, mr_smp, mr_uv) = resolve_slot(&m.metallic_roughness_texture)?;
+        let (normal_tex, normal_smp, normal_uv) = resolve_slot(&m.normal_texture)?;
+        let (occ_tex, occ_smp, occ_uv) = resolve_slot(&m.occlusion_texture)?;
+        let (emissive_tex, emissive_smp, emissive_uv) = resolve_slot(&m.emissive_texture)?;
+
+        let uv_sets = (base_uv & 3)
+            | ((mr_uv & 3) << 2)
+            | ((normal_uv & 3) << 4)
+            | ((occ_uv & 3) << 6)
+            | ((emissive_uv & 3) << 8);
+        let mut flags = 0u32;
+        if m.alpha_mode == world::AlphaMode::Mask {
+            flags |= MAT_FLAG_ALPHA_MASK;
+        }
+        if m.double_sided {
+            flags |= MAT_FLAG_DOUBLE_SIDED;
+        }
         let r = self.arenas[MATERIAL].push(&[Material {
-            factor: m.base_color_factor,
-            roughness: m.roughness_factor,
-            metallic: m.metallic_factor,
-            texture,
-            sampler,
+            base_color_factor: m.base_color_factor,
+            emissive_and_cutoff: [
+                m.emissive_factor[0] * m.emissive_strength,
+                m.emissive_factor[1] * m.emissive_strength,
+                m.emissive_factor[2] * m.emissive_strength,
+                m.alpha_cutoff,
+            ],
+            pbr_params: [
+                m.metallic_factor,
+                m.roughness_factor,
+                m.normal_scale,
+                m.occlusion_strength,
+            ],
+            base_tex,
+            base_smp,
+            mr_tex,
+            mr_smp,
+            normal_tex,
+            normal_smp,
+            occ_tex,
+            occ_smp,
+            emissive_tex,
+            emissive_smp,
+            uv_sets,
+            flags,
         }])?;
+        if (flags & MAT_FLAG_ALPHA_MASK) != 0 {
+            self.mask_materials.insert(r.start);
+        }
         self.materials.insert(hash.to_owned(), r);
         self.stats.material_uploads += 1;
         self.stats.upload_bytes += size_of::<Material>() as u64;
@@ -611,24 +865,25 @@ impl Storage {
 
     pub fn update<'a>(
         &mut self,
-        d: &ID3D12Device,
+        ctx: &mut Dx12Context,
         completed: u64,
         entities: impl Iterator<Item = &'a SnapshotEntityRecord> + Clone,
         resident: &[ChunkCoord],
         sources: &Sources<'_>,
     ) -> Result<()> {
-        self.update_with_rotations(d, completed, entities, None, resident, sources)
+        self.update_with_rotations(ctx, completed, entities, None, resident, sources)
     }
 
     pub fn update_with_rotations<'a>(
         &mut self,
-        d: &ID3D12Device,
+        ctx: &mut Dx12Context,
         completed: u64,
         entities: impl Iterator<Item = &'a SnapshotEntityRecord> + Clone,
         rotations: Option<&BTreeMap<String, [f64; 4]>>,
         resident: &[ChunkCoord],
         sources: &Sources<'_>,
     ) -> Result<()> {
+        let d = ctx.device.clone();
         ensure!(
             self.staged.is_empty(),
             "submit staged texture copies before changing residency"
@@ -679,12 +934,14 @@ impl Storage {
             removed.push((INDEX, m.ib));
         }
         for (_, r) in self.materials.extract_if(.., |k, _| !mat.contains(k)) {
+            self.mask_materials.remove(&r.start);
             removed.push((MATERIAL, r));
         }
         for (_, r) in self
             .bindings
             .extract_if(.., |k, _| !assets.contains_key(k.as_str()))
         {
+            self.binding_offset_has_mask.remove(&r.start);
             removed.push((BINDING, r));
         }
         let mut vacated: Vec<_> = self
@@ -697,11 +954,11 @@ impl Storage {
         for (heap, r) in removed {
             self.retire_slot(heap, r);
         }
-        self.collect(d, completed);
+        self.collect(&d, completed);
         for hash in geom {
             self.geometry(&hash, sources)?;
         }
-        self.add_textures(d, new_textures, sources)?;
+        self.add_textures(&d, Some(ctx), new_textures, sources)?;
         for &asset in assets.keys() {
             if self.bindings.contains_key(asset) {
                 continue;
@@ -719,11 +976,15 @@ impl Storage {
                 );
             }
             let mut slots = Vec::new();
+            let mut has_mask = false;
             for hash in hashes {
-                slots.push(self.material(d, &hash, sources)?);
+                let slot = self.material(&d, &hash, sources)?;
+                has_mask |= self.mask_materials.contains(&slot);
+                slots.push(slot);
             }
             let r = self.arenas[BINDING].push(&slots)?;
             self.stats.upload_bytes += r.length as u64 * 4;
+            self.binding_offset_has_mask.insert(r.start, has_mask);
             self.bindings.insert(asset.to_owned(), r);
         }
         // Resolve immutable draw ranges once per asset, not once per instance.
@@ -771,12 +1032,13 @@ impl Storage {
         }
         self.upload_instances(&ids, &changes)?;
         if active_changed {
-            self.rebuild_active_slots(d)?;
+            self.rebuild_active_slots(&d)?;
         }
         self.rotations = next_rotations;
         self.entities.clear();
         self.resident = resident.to_vec();
-        self.collect(d, completed);
+        let completed_now = unsafe { ctx.fence.GetCompletedValue() };
+        self.collect(&d, completed_now);
         Ok(())
     }
 
@@ -831,7 +1093,7 @@ impl Storage {
             self.geometry(fh, sources)?;
         }
         if !new_textures.is_empty() {
-            self.add_textures(d, new_textures, sources)?;
+            self.add_textures(d, None, new_textures, sources)?;
         }
         ensure!(
             self.meshes[&geom_hash].primitives == submesh_materials.len(),
@@ -844,11 +1106,15 @@ impl Storage {
             );
         }
         let mut slots = Vec::with_capacity(submesh_materials.len());
+        let mut has_mask = false;
         for hash in submesh_materials {
-            slots.push(self.material(d, &hash, sources)?);
+            let slot = self.material(d, &hash, sources)?;
+            has_mask |= self.mask_materials.contains(&slot);
+            slots.push(slot);
         }
         let r = self.arenas[BINDING].push(&slots)?;
         self.stats.upload_bytes += r.length as u64 * 4;
+        self.binding_offset_has_mask.insert(r.start, has_mask);
         self.bindings.insert(asset.to_owned(), r);
         Ok(())
     }

@@ -319,7 +319,7 @@ impl Source {
                 else {
                     unreachable!()
                 };
-                if let Some(ref tex) = mat.base_color_texture {
+                for (_slot, tex) in mat.all_texture_bindings() {
                     if !binding.texture_hashes.contains(&tex.texture_hash) {
                         return Err(format!("missing texture binding for {asset}"));
                     }

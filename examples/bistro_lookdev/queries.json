@@ -1,0 +1,277 @@
+{
+  "schema_version": 1,
+  "resolution": [
+    1920,
+    1080
+  ],
+  "bistro_facade_pick": {
+    "view": "bistro_street_corner",
+    "width": 1920,
+    "height": 1080,
+    "x": 520,
+    "y": 260,
+    "entity_id": "bistro_exterior",
+    "field_path": "asset",
+    "expected_material_name": "MASTER_Concrete",
+    "expected_node_name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_50003fe",
+    "expected_textures": {
+      "material_name": "MASTER_Concrete",
+      "alpha_mode": "OPAQUE",
+      "base_color": "Textures/MASTER_Concrete_BaseColor.png",
+      "metallic_roughness": "Textures/MASTER_Concrete_Specular.png",
+      "normal": "Textures/MASTER_Concrete_Normal.png"
+    },
+    "world_hit_xyz": [
+      -0.046873,
+      6.291479,
+      -6.152081
+    ],
+    "ray_origin": [
+      -16.45,
+      1.95,
+      -4.45
+    ],
+    "ray_direction": [
+      0.961886,
+      0.254586,
+      -0.099811
+    ],
+    "distance_m": 17.0531,
+    "uniform_patch_verified_px": 21
+  },
+  "bistro_sign_pick": {
+    "view": "bistro_street_corner",
+    "width": 1920,
+    "height": 1080,
+    "x": 910,
+    "y": 460,
+    "entity_id": "bistro_exterior",
+    "field_path": "asset",
+    "expected_material_name": "Bistro_Sign_Main",
+    "expected_node_name": "Bistro_Research_Exterior_Paris_BistroFrontBanner_01_4131",
+    "expected_textures": {
+      "material_name": "Bistro_Sign_Main",
+      "alpha_mode": "OPAQUE",
+      "base_color": "Textures/Bistro_Sign_Main_BaseColor.png",
+      "metallic_roughness": "Textures/Bistro_Sign_Main_Specular.png",
+      "normal": "Textures/Bistro_Sign_Main_Normal.png"
+    },
+    "world_hit_xyz": [
+      -1.654439,
+      3.569516,
+      -1.144833
+    ],
+    "ray_origin": [
+      -16.45,
+      1.95,
+      -4.45
+    ],
+    "ray_direction": [
+      0.970424,
+      0.106222,
+      0.216782
+    ],
+    "distance_m": 15.2465,
+    "uniform_patch_verified_px": 17
+  },
+  "m23_panel_pick": {
+    "view": "bistro_lookdev_closeup",
+    "width": 1920,
+    "height": 1080,
+    "x": 1457,
+    "y": 561,
+    "exact_px": [
+      1457.48,
+      561.19
+    ],
+    "entity_id": "prop_m23_matte_panel",
+    "field_path": "asset",
+    "label": "left_unmirrored_half",
+    "tangent_handedness_w": 1.0,
+    "expected_uv": [
+      0.501953,
+      0.501953
+    ],
+    "expected_texel_xy": [
+      128,
+      128
+    ],
+    "expected_submesh_index": 1,
+    "expected_faulty_material_name": "mat_m23_matte_panel_faulty_roughness",
+    "expected_clean_material_name": "mat_m23_matte_panel_clean",
+    "expected_faulty_orm_uri": "prop_m23_panel_orm_faulty_linear.png",
+    "expected_clean_orm_uri": "prop_m23_panel_orm_linear.png",
+    "expected_faulty_orm_u8": [
+      255,
+      20,
+      0
+    ],
+    "expected_clean_orm_u8": [
+      255,
+      217,
+      0
+    ],
+    "expected_normal_u8": [
+      128,
+      128,
+      255
+    ],
+    "expected_albedo_srgb_u8": [
+      156,
+      152,
+      146
+    ],
+    "world_hit_xyz": [
+      -11.312215,
+      0.778977,
+      -1.242596
+    ],
+    "ray_origin": [
+      -15.379,
+      1.082,
+      -4.156
+    ],
+    "ray_direction": [
+      0.811436,
+      -0.060461,
+      0.581305
+    ],
+    "distance_m": 5.0118,
+    "uniform_patch_verified_px": 9
+  },
+  "m23_panel_pick_mirrored": {
+    "view": "bistro_lookdev_closeup",
+    "width": 1920,
+    "height": 1080,
+    "x": 1564,
+    "y": 561,
+    "exact_px": [
+      1563.76,
+      561.12
+    ],
+    "entity_id": "prop_m23_matte_panel",
+    "field_path": "asset",
+    "label": "right_mirrored_half",
+    "tangent_handedness_w": -1.0,
+    "expected_uv": [
+      0.501953,
+      0.501953
+    ],
+    "expected_texel_xy": [
+      128,
+      128
+    ],
+    "expected_submesh_index": 1,
+    "expected_faulty_material_name": "mat_m23_matte_panel_faulty_roughness",
+    "expected_clean_material_name": "mat_m23_matte_panel_clean",
+    "expected_faulty_orm_uri": "prop_m23_panel_orm_faulty_linear.png",
+    "expected_clean_orm_uri": "prop_m23_panel_orm_linear.png",
+    "expected_faulty_orm_u8": [
+      255,
+      20,
+      0
+    ],
+    "expected_clean_orm_u8": [
+      255,
+      217,
+      0
+    ],
+    "expected_normal_u8": [
+      128,
+      128,
+      255
+    ],
+    "expected_albedo_srgb_u8": [
+      156,
+      152,
+      146
+    ],
+    "world_hit_xyz": [
+      -11.408695,
+      0.778732,
+      -0.894702
+    ],
+    "ray_origin": [
+      -15.379,
+      1.082,
+      -4.156
+    ],
+    "ray_direction": [
+      0.771386,
+      -0.058922,
+      0.633634
+    ],
+    "distance_m": 5.147,
+    "uniform_patch_verified_px": 9
+  },
+  "lookdev_props_picks": {
+    "prop_gray_sphere": {
+      "view": "bistro_lookdev_closeup",
+      "x": 330,
+      "y": 622,
+      "world_xyz": [
+        -10.83444,
+        0.631617,
+        -4.802315
+      ],
+      "depth_m": 4.2039
+    },
+    "prop_metal_sphere": {
+      "view": "bistro_lookdev_closeup",
+      "x": 605,
+      "y": 622,
+      "world_xyz": [
+        -11.057886,
+        0.631617,
+        -4.014514
+      ],
+      "depth_m": 4.2078
+    },
+    "prop_roughness_ladder": {
+      "view": "bistro_lookdev_closeup",
+      "x": 1086,
+      "y": 462,
+      "world_xyz": [
+        -10.923612,
+        1.111617,
+        -2.427116
+      ],
+      "depth_m": 4.753
+    },
+    "prop_m23_matte_panel": {
+      "view": "bistro_lookdev_closeup",
+      "x": 1457,
+      "y": 561,
+      "world_xyz": [
+        -11.312194,
+        0.780015,
+        -1.242672
+      ],
+      "depth_m": 4.7245
+    }
+  },
+  "spatial_queries": [
+    {
+      "kind": "region",
+      "region": {
+        "min": {
+          "x": -13.0,
+          "y": 0.0,
+          "z": -6.0
+        },
+        "max": {
+          "x": -9.5,
+          "y": 2.0,
+          "z": 0.5
+        }
+      }
+    },
+    {
+      "kind": "floating",
+      "entity_id": "prop_m23_matte_panel",
+      "ground_y": 0.231617,
+      "tolerance": 0.002,
+      "support_range": 0.5
+    }
+  ]
+}

@@ -1,9 +1,18 @@
-//! Material-separated, winding-preserving meshlets. Each independently hashed page
-//! holds up to sixteen 4 KiB records. The mesh shader reads this exact layout.
+//! Material-separated, winding-preserving `VMS2` meshlets. Each independently hashed 64 KiB page
+//! holds up to sixteen 4 KiB cluster records. Each cluster holds up to 60 60-byte GPU vertices
+//! (`position[3], normal[3], tangent[4], uv0[2], uv1[2], primitive`) and 64 triangles:
+//! `32 + 60*60 + 64*4 = 3888 <= 4092` bytes, with `b"VMS2"` magic footer at `[4092..4096]`.
 use super::*;
 
-const STRIDE: usize = 4096;
-const LIMIT: usize = 64;
+pub const CLUSTER_BYTES: usize = 4096;
+pub const CLUSTERS_PER_PAGE: usize = 16;
+pub const PAGE_BYTES: usize = CLUSTERS_PER_PAGE * CLUSTER_BYTES;
+pub const CLUSTER_MAX_VERTS: usize = 60;
+pub const CLUSTER_MAX_TRIS: usize = 64;
+pub const CLUSTER_VERTEX_STRIDE: usize = 60;
+pub const CLUSTER_MAGIC: &[u8; 4] = b"VMS2";
+
+const _: () = assert!(32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS + 4 * CLUSTER_MAX_TRIS <= CLUSTER_BYTES - 4);
 
 fn invalid(message: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::BakeFailed, message.to_owned())
@@ -27,7 +36,7 @@ impl Cluster {
                 (self.vertices.len() - 1) as u8
             };
         }
-        if self.vertices.len() > LIMIT || self.triangles.len() == LIMIT {
+        if self.vertices.len() > CLUSTER_MAX_VERTS || self.triangles.len() == CLUSTER_MAX_TRIS {
             self.vertices.truncate(n);
             return false;
         }
@@ -44,7 +53,7 @@ impl Cluster {
         if self.triangles.is_empty() {
             return Ok(());
         }
-        let mut record = Vec::with_capacity(STRIDE);
+        let mut record = Vec::with_capacity(CLUSTER_BYTES);
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for &index in &self.vertices {
@@ -67,19 +76,21 @@ impl Cluster {
                 v.position
                     .into_iter()
                     .chain(v.normal)
+                    .chain(v.tangent)
                     .chain(v.uv0)
+                    .chain(v.uv1)
                     .flat_map(f32::to_le_bytes),
             );
             record.extend(primitive.to_le_bytes());
         }
-        record.resize(32 + 36 * LIMIT, 0);
+        record.resize(32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS, 0);
         for [a, b, c] in self.triangles.drain(..) {
             record.extend([a, b, c, 0]);
         }
         // Format tag lives beyond the vertex and triangle arrays.
-        record.resize(STRIDE - 4, 0);
-        record.extend(*b"VMS1");
-        if out.last().is_none_or(|page| page.len() == 16 * STRIDE) {
+        record.resize(CLUSTER_BYTES - 4, 0);
+        record.extend(*CLUSTER_MAGIC);
+        if out.last().is_none_or(|page| page.len() == PAGE_BYTES) {
             out.push(Vec::new());
         }
         out.last_mut().unwrap().extend(record);
@@ -166,11 +177,14 @@ mod tests {
     #[test]
     fn m6_meshlet_roundtrip() {
         let mut g = GeometryAsset::unit_box(&Default::default());
-        // Stress both the local vertex limit and the triangle limit with
+        // Stress both the local vertex limit (60) and the triangle limit (64) with
         // distinct and degenerate triangles across multiple material ranges.
         for i in 0..3000 {
             let mut v = g.vertices[0];
             v.position = [i as f32, -(i as f32), i as f32 * 2.];
+            v.tangent = [0.0, 0.0, 1.0, if i % 2 == 0 { 1.0 } else { -1.0 }];
+            v.uv0 = [i as f32 * 0.001, 0.25];
+            v.uv1 = [0.75, i as f32 * 0.002];
             g.vertices.push(v);
         }
         let first = g.vertices.len() as u32 - 3000;
@@ -189,17 +203,31 @@ mod tests {
         assert_eq!(pages, encode(&g).unwrap());
         let mut decoded = Vec::new();
         for page in &pages {
-            for cluster in page.as_chunks::<4096>().0 {
+            assert!(page.len() <= PAGE_BYTES && page.len() % CLUSTER_BYTES == 0);
+            for cluster in page.as_chunks::<CLUSTER_BYTES>().0 {
+                assert_eq!(&cluster[CLUSTER_BYTES - 4..], CLUSTER_MAGIC);
                 let n = word(cluster, 12);
                 let t = word(cluster, 28);
-                assert!((1..=64).contains(&n) && (1..=64).contains(&t));
+                assert!(
+                    (1..=CLUSTER_MAX_VERTS as u32).contains(&n)
+                        && (1..=CLUSTER_MAX_TRIS as u32).contains(&t)
+                );
                 for j in 0..t as usize {
-                    let offset = 32 + 36 * 64 + j * 4;
+                    let offset = 32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS + j * 4;
                     for &id in &cluster[offset..offset + 3] {
                         assert!((id as u32) < n);
-                        let vertex = 32 + 36 * id as usize;
-                        let index = f32::from_bits(word(cluster, vertex)) as u32 + first;
-                        assert_eq!(word(cluster, vertex + 32), u32::from(decoded.len() >= 3000));
+                        let vertex = 32 + CLUSTER_VERTEX_STRIDE * id as usize;
+                        let i = f32::from_bits(word(cluster, vertex)) as u32;
+                        let index = i + first;
+                        // tangent.w at offset 36 (24 + 12), uv1.x at offset 48, primitive at offset 56
+                        let tw = f32::from_bits(word(cluster, vertex + 36));
+                        assert_eq!(tw, if i % 2 == 0 { 1.0 } else { -1.0 });
+                        let uv1_x = f32::from_bits(word(cluster, vertex + 48));
+                        assert_eq!(uv1_x, 0.75);
+                        assert_eq!(
+                            word(cluster, vertex + 56),
+                            u32::from(decoded.len() >= 3000)
+                        );
                         for axis in [0, 4, 8] {
                             let x = f32::from_bits(word(cluster, vertex + axis));
                             assert!(x >= f32::from_bits(word(cluster, axis)));
