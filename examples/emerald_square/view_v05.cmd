@@ -57,7 +57,7 @@ if not exist "%VECTIS%" (
 "%VECTIS%" --no-debug-layer city view --world "%WORLD%" --build-dir "%BUILD%" ^
     --width 1600 --height 900 ^
     --eye %EYE% --target %TARGET% --fov %FOV% --sun %SUN% ^
-    --move-scale 0.30 --gpu-budget 10737418240 --cpu-budget 4294967296 ^
+    --move-scale 0.30 --gpu-budget 10737418240 --cpu-budget 8589934592 ^
     --physical-sky --shadows --fxaa --hdri "%HDRI%" %V05_FLAGS% %CHECK% %EXTRA%
 if errorlevel 1 goto failed
 popd

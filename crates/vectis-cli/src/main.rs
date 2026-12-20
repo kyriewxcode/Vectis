@@ -255,6 +255,57 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    #[command(flatten)]
+    appearance: Appearance,
+    #[command(flatten)]
+    physics: PhysicsArgs,
+    #[arg(long)]
+    build_dir: PathBuf,
+    #[arg(long)]
+    snapshot_root: PathBuf,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 300)]
+    tick: u64,
+    /// Optional semicolon-separated chunk list (e.g. "0,0;1,0").
+    #[arg(long)]
+    load_chunks: Option<String>,
+    /// JSON StreamConfig. Track length, seed and mode come from this file.
+    #[arg(long, conflicts_with_all = ["load_chunks", "seed", "tick"])]
+    stream_config: Option<PathBuf>,
+    #[arg(long, requires = "stream_config")]
+    replay_log: Option<PathBuf>,
+    /// Publish after this fixed step. Must lie within the trajectory when supplied.
+    #[arg(long)]
+    capture_tick: Option<u64>,
+    #[arg(long)]
+    retention_secs: Option<u64>,
+    #[arg(long, default_value_t = 256.0)]
+    cam_x: f64,
+    #[arg(long, default_value_t = 50.0)]
+    cam_y: f64,
+    #[arg(long, default_value_t = 128.0)]
+    cam_z: f64,
+    #[arg(long, default_value_t = 24.0)]
+    ortho_size: f32,
+    #[arg(long, default_value_t = 512)]
+    width: u32,
+    #[arg(long, default_value_t = 512)]
+    height: u32,
+    #[arg(long)]
+    no_capture: bool,
+    /// Comma-separated diagnostic channels, or all.
+    #[arg(long, default_value = "rgb,entity_id", value_delimiter = ',')]
+    channels: Vec<String>,
+    /// JSON array of CaptureViewRequest. Each entry owns its size and channel set.
+    #[arg(long, conflicts_with = "no_capture")]
+    views_file: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Invoke any vectis_* tool with exactly its MCP arguments. Use --input - for stdin.
@@ -282,16 +333,16 @@ enum Commands {
     },
     /// Generate or stream a reproducible glTF city.
     #[command(subcommand)]
-    City(city::City),
+    City(Box<city::City>),
     /// Open the interactive V0.3 driving, character, and ragdoll viewport.
     #[cfg(windows)]
-    Drive(drive::DriveArgs),
+    Drive(Box<drive::DriveArgs>),
     /// Run the clean-launch headless V0.3 end-to-end demo (M15 + M16 + M18 + M13 capture).
     #[cfg(windows)]
-    DemoV03(demo_v03::DemoV03Args),
+    DemoV03(Box<demo_v03::DemoV03Args>),
     /// Benchmark 1080p/1440p driving performance with `--physics off` vs `--physics on`.
     #[cfg(windows)]
-    BenchDrive(bench_drive::BenchDriveArgs),
+    BenchDrive(Box<bench_drive::BenchDriveArgs>),
     /// Enumerate DXGI adapters and discovered DXC compiler version.
     ListAdapters {
         #[arg(long)]
@@ -331,55 +382,7 @@ enum Commands {
         compile_shaders: bool,
     },
     /// Execute a deterministic headless session run, capture top-down MRT views, and publish an immutable snapshot.
-    Run {
-        #[command(flatten)]
-        appearance: Appearance,
-        #[command(flatten)]
-        physics: PhysicsArgs,
-        #[arg(long)]
-        build_dir: PathBuf,
-        #[arg(long)]
-        snapshot_root: PathBuf,
-        #[arg(long)]
-        revision: Option<String>,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 300)]
-        tick: u64,
-        /// Optional semicolon-separated chunk list (e.g. "0,0;1,0").
-        #[arg(long)]
-        load_chunks: Option<String>,
-        /// JSON StreamConfig. Track length, seed and mode come from this file.
-        #[arg(long, conflicts_with_all = ["load_chunks", "seed", "tick"])]
-        stream_config: Option<PathBuf>,
-        #[arg(long, requires = "stream_config")]
-        replay_log: Option<PathBuf>,
-        /// Publish after this fixed step. Must lie within the trajectory when supplied.
-        #[arg(long)]
-        capture_tick: Option<u64>,
-        #[arg(long)]
-        retention_secs: Option<u64>,
-        #[arg(long, default_value_t = 256.0)]
-        cam_x: f64,
-        #[arg(long, default_value_t = 50.0)]
-        cam_y: f64,
-        #[arg(long, default_value_t = 128.0)]
-        cam_z: f64,
-        #[arg(long, default_value_t = 24.0)]
-        ortho_size: f32,
-        #[arg(long, default_value_t = 512)]
-        width: u32,
-        #[arg(long, default_value_t = 512)]
-        height: u32,
-        #[arg(long)]
-        no_capture: bool,
-        /// Comma-separated diagnostic channels, or all.
-        #[arg(long, default_value = "rgb,entity_id", value_delimiter = ',')]
-        channels: Vec<String>,
-        /// JSON array of CaptureViewRequest. Each entry owns its size and channel set.
-        #[arg(long, conflicts_with = "no_capture")]
-        views_file: Option<PathBuf>,
-    },
+    Run(Box<RunArgs>),
     /// Pick pixel `(x, y)` on a published `(snapshot, view)` back to EntityId & KDL source provenance.
     Pick {
         #[arg(long)]
@@ -907,25 +910,30 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             }
             Ok(())
         }
-        Some(Commands::Run {
-            appearance,
-            physics,
-            build_dir,
-            snapshot_root,
-            revision,
-            seed,
-            tick,
-            load_chunks,
-            stream_config,
-            replay_log,capture_tick,retention_secs,
-            cam_x,
-            cam_y,
-            cam_z,
-            ortho_size,
-            width,
-            height,
-            no_capture,channels,views_file,
-        }) => {
+        Some(Commands::Run(run_args)) => {
+            let RunArgs {
+                appearance,
+                physics,
+                build_dir,
+                snapshot_root,
+                revision,
+                seed,
+                tick,
+                load_chunks,
+                stream_config,
+                replay_log,
+                capture_tick,
+                retention_secs,
+                cam_x,
+                cam_y,
+                cam_z,
+                ortho_size,
+                width,
+                height,
+                no_capture,
+                channels,
+                views_file,
+            } = *run_args;
             let adapter =
                 resolve_adapter_selection(cli.adapter.as_deref(), cli.adapter_luid.as_deref())?;
             let parsed_chunks = match load_chunks {
@@ -1240,8 +1248,8 @@ mod tests {
         ])
         .expect("default run parses");
         match off.command {
-            Some(Commands::Run { physics, .. }) => {
-                let cfg = physics.config().expect("default physics config valid");
+            Some(Commands::Run(args)) => {
+                let cfg = args.physics.config().expect("default physics config valid");
                 assert!(!cfg.enabled);
                 assert_eq!(cfg.backend, vectis_protocol::PhysicsBackendKind::Disabled);
                 assert_eq!(cfg.fixed_dt_hz, 60);
@@ -1267,8 +1275,8 @@ mod tests {
         ])
         .expect("physics run parses");
         match on.command {
-            Some(Commands::Run { physics, .. }) => {
-                let cfg = physics.config().expect("enabled physics config valid");
+            Some(Commands::Run(args)) => {
+                let cfg = args.physics.config().expect("enabled physics config valid");
                 assert!(cfg.enabled);
                 assert_eq!(cfg.backend, vectis_protocol::PhysicsBackendKind::Jolt);
                 assert_eq!(cfg.fixed_dt_hz, 120);
@@ -1290,8 +1298,11 @@ mod tests {
         ])
         .expect("cli parses combination");
         match invalid.command {
-            Some(Commands::Run { physics, .. }) => {
-                let err = physics.config().expect_err("enabled+disabled must fail");
+            Some(Commands::Run(args)) => {
+                let err = args
+                    .physics
+                    .config()
+                    .expect_err("enabled+disabled must fail");
                 assert_eq!(err.code, ErrorCode::InvalidPhysicsParams);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -1453,8 +1464,8 @@ mod tests {
         ])
         .expect("v05 run flags parse");
         match parsed.command {
-            Some(Commands::Run { appearance, .. }) => {
-                let opts = appearance.options();
+            Some(Commands::Run(args)) => {
+                let opts = args.appearance.options();
                 opts.validate().expect("valid v05 RenderOptions");
                 assert_eq!(opts.local_lights, Some(false));
                 assert!(!opts.effective_local_lights());
@@ -1483,8 +1494,8 @@ mod tests {
         ])
         .expect("default run flags parse");
         match defaults.command {
-            Some(Commands::Run { appearance, .. }) => {
-                let opts = appearance.options();
+            Some(Commands::Run(args)) => {
+                let opts = args.appearance.options();
                 assert!(opts.is_default());
                 assert!(opts.effective_local_lights());
                 assert_eq!(opts.effective_ibl_mode(), "split_sum");

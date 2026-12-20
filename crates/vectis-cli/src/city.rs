@@ -16,10 +16,10 @@ use vectis_world::{load_asset_catalog, load_world_manifest, WorldManifest};
 pub enum City {
     /// Open the native winit/DXGI city viewport.
     #[cfg(windows)]
-    View(super::viewport::Viewport),
+    View(Box<super::viewport::Viewport>),
     /// Measure the RTX high panorama or budgeted low round trip.
     #[cfg(windows)]
-    Bench(super::bench::Bench),
+    Bench(Box<super::bench::Bench>),
     /// Validate real compute and indirect draws, picking, seven outputs and GPU retirement.
     #[cfg(windows)]
     VerifyGpu {
@@ -30,7 +30,7 @@ pub enum City {
     },
     /// Render a perspective view of a freshly baked city.
     #[cfg(windows)]
-    Capture(super::gpu::Capture),
+    Capture(Box<super::gpu::Capture>),
     /// Create a new 8×8 world, including editable KDL, glTF sources and camera tracks.
     Generate {
         #[arg(long)]

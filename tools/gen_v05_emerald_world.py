@@ -1604,7 +1604,7 @@ def render_view_v05_cmd() -> str:
         '"%VECTIS%" --no-debug-layer city view --world "%WORLD%" --build-dir "%BUILD%" ^',
         "    --width 1600 --height 900 ^",
         '    --eye %EYE% --target %TARGET% --fov %FOV% --sun %SUN% ^',
-        "    --move-scale 0.30 --gpu-budget 10737418240 --cpu-budget 4294967296 ^",
+        "    --move-scale 0.30 --gpu-budget 10737418240 --cpu-budget 8589934592 ^",
         '    --physical-sky --shadows --fxaa --hdri "%HDRI%" %V05_FLAGS% %CHECK% %EXTRA%',
         "if errorlevel 1 goto failed",
         "popd",
@@ -1642,7 +1642,7 @@ Emerald Square 原始 glTF 场景图包含 `5`（Day）/ `6`（Dusk）个顶层�
 - **世界包围盒精度复核**：
   - Day 实测包围盒误差：**`{aabb_info['day_max_err_mm']:.4f} mm`**（`< 1 mm` 门槛，`[-115.118, -4.928, -115.109]` .. `[115.018, 108.251, 115.059]`）。
   - Dusk 实测包围盒误差：**`{aabb_info['dusk_max_err_mm']:.4f} mm`**（`< 1 mm` 门槛）。
-- **显存与预算基线**：336/339 张 RGBA8 贴图含完整 Mip 占约 `6.19 GiB` 显存，运行与烘焙验证请传递 `--gpu-budget 10737418240 --cpu-budget 4294967296`（`10 GiB` GPU / `4 GiB` CPU）。
+- **显存与预算基线**：336/339 张 RGBA8 贴图含完整 Mip 占约 `6.19 GiB` 显存（CPU 侧解压缩贴图+几何工作集约 `4.48 GiB`），运行与烘焙验证请传递 `--gpu-budget 10737418240 --cpu-budget 8589934592`（`10 GiB` GPU / `8 GiB` CPU）。
 
 ## 2. 分层 KDL 局部光源布设（M25 / M26 / M28）
 
