@@ -133,18 +133,88 @@ pub fn encode(g: &GeometryAsset) -> Result<Vec<Vec<u8>>, ProtocolError> {
     Ok(pages)
 }
 
+/// Statistics from publishing `VMS2` meshlet pages for a build revision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshletPublishStats {
+    pub geometries_reused: usize,
+    pub geometries_encoded: usize,
+}
+
+fn try_reuse_meshlet_pages(
+    dir: &Path,
+    geom_hash: &str,
+    prev_manifest: &WorldManifest,
+) -> Option<Vec<DependencyEntry>> {
+    let prefix = format!("{geom_hash}.");
+    let mut indexed: Vec<(usize, DependencyEntry)> = Vec::new();
+    for dep in &prev_manifest.dependencies {
+        if dep.kind != "meshlet_page" {
+            continue;
+        }
+        let Some(rest) = dep.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(page_idx) = rest.parse::<usize>() else {
+            return None;
+        };
+        indexed.push((page_idx, dep.clone()));
+    }
+    if indexed.is_empty() {
+        return None;
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    for (expected_idx, (actual_idx, dep)) in indexed.iter().enumerate() {
+        if *actual_idx != expected_idx {
+            return None;
+        }
+        let full = dir.join(&dep.path);
+        let meta = fs::metadata(&full).ok()?;
+        let len = meta.len() as usize;
+        if !meta.is_file() || len == 0 || len > PAGE_BYTES || !len.is_multiple_of(CLUSTER_BYTES) {
+            return None;
+        }
+    }
+    Some(indexed.into_iter().map(|(_, dep)| dep).collect())
+}
+
 pub(super) fn publish(
     dir: &Path,
     primary: &BTreeMap<String, GeometryAsset>,
+    required_geometries: &BTreeSet<String>,
+    prev_manifest: Option<&WorldManifest>,
+    full_rebake: bool,
     deps: &mut Vec<DependencyEntry>,
-) -> Result<(), ProtocolError> {
+) -> Result<MeshletPublishStats, ProtocolError> {
+    let expected_formats_hash = compute_bake_format_versions_hash();
+    let reuse_prev = if !full_rebake {
+        prev_manifest.filter(|pm| {
+            pm.dependencies.iter().any(|d| {
+                d.kind == "format_version"
+                    && d.name == "vectis_bake_formats"
+                    && d.sha256 == expected_formats_hash
+            })
+        })
+    } else {
+        None
+    };
+
     let mut ids: BTreeSet<_> = deps
         .iter()
         .filter(|d| d.kind == "lod_geometry")
         .map(|d| d.sha256.clone())
         .collect();
     ids.extend(primary.keys().cloned());
+    ids.extend(required_geometries.iter().cloned());
+
+    let mut stats = MeshletPublishStats::default();
     for hash in ids {
+        if let Some(pm) = reuse_prev {
+            if let Some(reused) = try_reuse_meshlet_pages(dir, &hash, pm) {
+                deps.extend(reused);
+                stats.geometries_reused += 1;
+                continue;
+            }
+        }
         let loaded;
         let g = if let Some(g) = primary.get(&hash) {
             g
@@ -166,8 +236,9 @@ pub(super) fn publish(
                 sha256: digest,
             });
         }
+        stats.geometries_encoded += 1;
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -240,5 +311,101 @@ mod tests {
         assert_eq!(decoded, g.indices);
         g.indices[0] = u32::MAX;
         assert!(encode(&g).is_err());
+    }
+
+    #[test]
+    fn v05_meshlet_publish_reuses_unchanged_pages_from_prev_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("vectis_v05_meshlet_reuse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let g = GeometryAsset::unit_box(&Default::default());
+        let ghash = g.geometry_hash.clone();
+        let mut primary = BTreeMap::new();
+        primary.insert(ghash.clone(), g.clone());
+        let mut required = BTreeSet::new();
+        required.insert(ghash.clone());
+
+        let mut deps1 = Vec::new();
+        let stats1 = publish(&dir, &primary, &required, None, false, &mut deps1).unwrap();
+        assert_eq!(stats1.geometries_encoded, 1);
+        assert_eq!(stats1.geometries_reused, 0);
+        assert!(!deps1.is_empty());
+
+        let mut prev_deps = deps1.clone();
+        prev_deps.push(DependencyEntry {
+            kind: "format_version".into(),
+            name: "vectis_bake_formats".into(),
+            path: PathBuf::from("config/format_versions.json"),
+            sha256: compute_bake_format_versions_hash(),
+        });
+        let prev_manifest = WorldManifest {
+            format_version: CHUNK_FORMAT_VERSION,
+            world_revision: "rev-prev".into(),
+            world_file: PathBuf::from("world.vworld"),
+            chunk_size: 256.0,
+            units: "meters".into(),
+            sun_angle_deg: [35.0, 55.0],
+            layer_order: vec!["base".into()],
+            chunks: Vec::new(),
+            chunk_files: BTreeMap::new(),
+            entity_chunk_index: BTreeMap::new(),
+            shared_meshes: BTreeMap::new(),
+            dependencies: prev_deps,
+            provenance_file: PathBuf::from("revisions/rev-prev/provenance.json"),
+            physics: None,
+            lights: Vec::new(),
+            sun_angular_radius_deg: None,
+        };
+
+        // Pass an EMPTY `primary` map and no `.vgeom` on disk: reuse MUST succeed without
+        // loading `.vgeom` or re-running `encode()`!
+        let mut deps2 = Vec::new();
+        let stats2 = publish(
+            &dir,
+            &BTreeMap::new(),
+            &required,
+            Some(&prev_manifest),
+            false,
+            &mut deps2,
+        )
+        .unwrap();
+        assert_eq!(stats2.geometries_reused, 1);
+        assert_eq!(stats2.geometries_encoded, 0);
+        assert_eq!(deps2, deps1);
+
+        // `full_rebake == true` forces re-encode even when prev_manifest matches.
+        let mut deps3 = Vec::new();
+        let stats3 = publish(
+            &dir,
+            &primary,
+            &required,
+            Some(&prev_manifest),
+            true,
+            &mut deps3,
+        )
+        .unwrap();
+        assert_eq!(stats3.geometries_reused, 0);
+        assert_eq!(stats3.geometries_encoded, 1);
+        assert_eq!(deps3, deps1);
+
+        // Deleting a cached `.vpage` triggers fallback re-encode automatically.
+        fs::remove_file(dir.join(&deps1[0].path)).unwrap();
+        let mut deps4 = Vec::new();
+        let stats4 = publish(
+            &dir,
+            &primary,
+            &required,
+            Some(&prev_manifest),
+            false,
+            &mut deps4,
+        )
+        .unwrap();
+        assert_eq!(stats4.geometries_reused, 0);
+        assert_eq!(stats4.geometries_encoded, 1);
+        assert_eq!(deps4, deps1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

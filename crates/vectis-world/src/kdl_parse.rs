@@ -9,15 +9,16 @@ use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use sha2::{Digest, Sha256};
 use vectis_math::{Aabb64, ChunkCoord, DVec3, Quat, DEFAULT_CHUNK_SIZE_METERS};
 use vectis_protocol::{
-    is_identity_rotation, EntityInitialParams, EntityPhysicsSpec, ErrorCode, PhysicsConfig,
-    ProtocolError, SourceLocation, WorldValidateReport, WorldValidationIssue,
+    is_identity_rotation, EntityInitialParams, EntityPhysicsSpec, ErrorCode, LocalLightSpec,
+    PhysicsConfig, ProtocolError, SourceLocation, WorldValidateReport, WorldValidationIssue,
 };
 
 use crate::assets::{
     classify_world_asset, home_chunk_for_aabb, transform_local_bounds_to_world_rotated,
     WorldAssetKind, UNIT_BOX_LOCAL_BOUNDS,
 };
-use crate::gltf_import::{import_gltf_static_with_settings, GltfImportSettings, ImportedGltfAsset};
+use crate::gltf_import::{GltfImportSettings, ImportedGltfAsset, ParsedGltfFile};
+use crate::kdl_lights::{apply_light_override, build_new_light, parse_light_body};
 use crate::kdl_physics::{
     apply_rotation_override, apply_rotation_to_new_entity, entity_rotation_or_physics_field_json,
     merge_entity_physics, parse_entity_physics_block, parse_rotation_node,
@@ -234,6 +235,7 @@ pub struct MergedWorldGlobals {
     pub chunk_size: f64,
     pub units: String,
     pub sun_angle_deg: [f64; 2], // [azimuth, elevation]
+    pub sun_angular_radius_deg: Option<f64>,
     pub physics: Option<PhysicsConfig>,
 }
 
@@ -248,6 +250,9 @@ impl MergedWorldGlobals {
             })),
             "lighting.sun_angle.azimuth" => Some(serde_json::json!(self.sun_angle_deg[0])),
             "lighting.sun_angle.elevation" => Some(serde_json::json!(self.sun_angle_deg[1])),
+            "lighting.sun_angular_radius_deg" => {
+                self.sun_angular_radius_deg.map(|v| serde_json::json!(v))
+            }
             "physics.enabled" => self.physics.as_ref().map(|p| serde_json::json!(p.enabled)),
             "physics.backend" => self.physics.as_ref().map(|p| serde_json::json!(p.backend)),
             "physics.fixed_dt_hz" => self
@@ -289,6 +294,7 @@ impl MergedWorldGlobals {
             "lighting.sun_angle",
             "lighting.sun_angle.azimuth",
             "lighting.sun_angle.elevation",
+            "lighting.sun_angular_radius_deg",
             "physics.enabled",
             "physics.backend",
             "physics.fixed_dt_hz",
@@ -318,7 +324,9 @@ pub struct MergedWorld {
     pub layer_order: Vec<String>,
     pub source_files: Vec<SourceFileDigest>,
     pub entities: BTreeMap<String, MergedEntity>,
-    /// Keyed by `(entity_id_or_world_global_key, field_path)` -> final effective `SourceLocation`.
+    /// Effective local lights keyed by `light_id` (disjoint from `entities`).
+    pub lights: BTreeMap<String, LocalLightSpec>,
+    /// Keyed by `(entity_or_light_or_world_global_key, field_path)` -> final effective `SourceLocation`.
     pub provenance: BTreeMap<(String, String), SourceLocation>,
 }
 
@@ -332,6 +340,29 @@ impl MergedWorld {
             }
         }
         set.into_iter().collect()
+    }
+
+    /// Recompute every entity's world AABB, primary `home_chunk`, and `intersected_chunks`
+    /// from its effective asset local bounds.
+    pub fn apply_asset_local_bounds(&mut self, local_bounds_by_asset: &BTreeMap<String, Aabb64>) {
+        let chunk_size = self.globals.chunk_size;
+        for entity in self.entities.values_mut() {
+            if let Some(&local_bounds) = local_bounds_by_asset.get(&entity.asset) {
+                let rot_quat = if is_identity_rotation(&entity.rotation) {
+                    Quat::IDENTITY
+                } else {
+                    Quat::from_xyzw(entity.rotation).normalize()
+                };
+                entity.aabb = transform_local_bounds_to_world_rotated(
+                    local_bounds,
+                    entity.position,
+                    entity.half_extents,
+                    rot_quat,
+                );
+                entity.home_chunk = home_chunk_for_aabb(&entity.aabb, chunk_size);
+                entity.intersected_chunks = entity.aabb.intersected_chunks(chunk_size);
+            }
+        }
     }
 }
 
@@ -465,6 +496,7 @@ fn parse_lighting_block(
     node: &KdlNode,
     ctx: &ParseFileCtx<'_>,
     sun_angle: &mut [f64; 2],
+    sun_angular_radius_deg: &mut Option<f64>,
     provenance: &mut BTreeMap<(String, String), SourceLocation>,
     issues: &mut Vec<WorldValidationIssue>,
 ) {
@@ -582,6 +614,52 @@ fn parse_lighting_block(
                     ),
                     line_index.make_location(file, layer, "lighting.sun_angle", ns, ne, hash),
                 );
+            }
+        } else if name == "sun_angular_radius_deg" {
+            if let Some(entry) = child.entries().first().filter(|e| e.name().is_none()) {
+                let (es, ee) = entry_span_bounds(entry);
+                let loc = line_index.make_location(
+                    file,
+                    layer,
+                    "lighting.sun_angular_radius_deg",
+                    es,
+                    ee,
+                    hash,
+                );
+                match entry_as_f64(entry).filter(|&v| v > 0.0 && v <= 45.0) {
+                    Some(v) => {
+                        *sun_angular_radius_deg = Some(v);
+                        provenance.insert(
+                            (
+                                WORLD_GLOBAL_KEY.to_string(),
+                                "lighting.sun_angular_radius_deg".to_string(),
+                            ),
+                            loc,
+                        );
+                    }
+                    None => issues.push(WorldValidationIssue {
+                        code: "FIELD_TYPE_ERROR".to_string(),
+                        message:
+                            "`lighting.sun_angular_radius_deg` must be a finite number in (0.0, 45.0]"
+                                .to_string(),
+                        location: Some(loc),
+                    }),
+                }
+            } else {
+                issues.push(WorldValidationIssue {
+                    code: "MISSING_ARGUMENT".to_string(),
+                    message:
+                        "`lighting.sun_angular_radius_deg` requires a positive numeric angle in degrees"
+                            .to_string(),
+                    location: Some(line_index.make_location(
+                        file,
+                        layer,
+                        "lighting.sun_angular_radius_deg",
+                        ns,
+                        ne,
+                        hash,
+                    )),
+                });
             }
         } else {
             issues.push(WorldValidationIssue {
@@ -960,12 +1038,32 @@ pub fn load_and_merge_world(world_file: &Path) -> Result<MergedWorld, WorldValid
         .map(|(merged, _)| merged)
 }
 
-/// Validate and merge a `.vworld` project with explicit [`GltfImportSettings`], returning both
-/// the merged world and all resolved effective assets.
-pub fn load_and_merge_world_with_assets(
+/// Parse and merge ONLY the KDL `.vworld` + `.vlayer` hierarchy (entities, lights, globals,
+/// provenance, and source file digests) without opening or decoding external `.gltf` files.
+///
+/// Entity `aabb` / `home_chunk` / `intersected_chunks` reflect unit-box local bounds until
+/// [`MergedWorld::apply_asset_local_bounds`] is called with each effective asset's local bounds.
+pub fn parse_and_merge_kdl_world(world_file: &Path) -> Result<MergedWorld, WorldValidateReport> {
+    let (merged, issues) = parse_and_merge_kdl_only(world_file)?;
+    if issues.is_empty() {
+        Ok(merged)
+    } else {
+        Err(WorldValidateReport {
+            valid: false,
+            world_file: world_file.to_path_buf(),
+            schema_version: merged.globals.schema_version,
+            layers_checked: merged.layer_order.clone(),
+            entity_count: merged.entities.len(),
+            light_count: merged.lights.len(),
+            chunk_count: merged.all_chunks().len(),
+            issues,
+        })
+    }
+}
+
+fn parse_and_merge_kdl_only(
     world_file: &Path,
-    import_settings: &GltfImportSettings,
-) -> Result<(MergedWorld, BTreeMap<String, ResolvedWorldAsset>), WorldValidateReport> {
+) -> Result<(MergedWorld, Vec<WorldValidationIssue>), WorldValidateReport> {
     let mut issues = Vec::new();
     let world_dir = world_file.parent().unwrap_or_else(|| Path::new("."));
 
@@ -978,6 +1076,7 @@ pub fn load_and_merge_world_with_assets(
             schema_version: 0,
             layers_checked: Vec::new(),
             entity_count: 0,
+            light_count: 0,
             chunk_count: 0,
             issues,
         });
@@ -987,6 +1086,7 @@ pub fn load_and_merge_world_with_assets(
     let mut chunk_size = DEFAULT_CHUNK_SIZE_METERS;
     let mut units = "meters".to_string();
     let mut sun_angle = [35.0_f64, 55.0_f64];
+    let mut sun_angular_radius_deg: Option<f64> = None;
     let mut world_physics: Option<PhysicsConfig> = None;
     let mut layers: Vec<LayerRef> = Vec::new();
     let mut provenance: BTreeMap<(String, String), SourceLocation> = BTreeMap::new();
@@ -1102,7 +1202,14 @@ pub fn load_and_merge_world_with_assets(
                     line_index: &world_lines,
                     hash: &world_hash,
                 };
-                parse_lighting_block(node, &pctx, &mut sun_angle, &mut provenance, &mut issues);
+                parse_lighting_block(
+                    node,
+                    &pctx,
+                    &mut sun_angle,
+                    &mut sun_angular_radius_deg,
+                    &mut provenance,
+                    &mut issues,
+                );
             }
             "physics" => {
                 parse_world_physics_block(
@@ -1235,9 +1342,11 @@ pub fn load_and_merge_world_with_assets(
         sha256: world_hash,
     }];
 
-    // Active entities and removed entity tombstones.
+    // Active entities/lights and tombstones (strictly disjoint ID namespaces).
     let mut entities: BTreeMap<String, MergedEntity> = BTreeMap::new();
     let mut removed_entities: BTreeSet<String> = BTreeSet::new();
+    let mut lights: BTreeMap<String, LocalLightSpec> = BTreeMap::new();
+    let mut removed_lights: BTreeSet<String> = BTreeSet::new();
     let mut layer_order = Vec::new();
 
     for lref in &layers {
@@ -1258,7 +1367,8 @@ pub fn load_and_merge_world_with_assets(
         });
 
         let mut layer_schema_ok = false;
-        let mut declared_in_this_layer = BTreeSet::new();
+        let mut declared_entities_in_this_layer = BTreeSet::new();
+        let mut declared_lights_in_this_layer = BTreeSet::new();
 
         for node in doc.nodes() {
             let name = node.name().value();
@@ -1307,7 +1417,14 @@ pub fn load_and_merge_world_with_assets(
                         line_index: &llines,
                         hash: &lhash,
                     };
-                    parse_lighting_block(node, &pctx, &mut sun_angle, &mut provenance, &mut issues);
+                    parse_lighting_block(
+                        node,
+                        &pctx,
+                        &mut sun_angle,
+                        &mut sun_angular_radius_deg,
+                        &mut provenance,
+                        &mut issues,
+                    );
                 }
                 "physics" => {
                     parse_world_physics_block(
@@ -1349,7 +1466,28 @@ pub fn load_and_merge_world_with_assets(
                         continue;
                     };
 
-                    if !declared_in_this_layer.insert(entity_id.to_string())
+                    if declared_lights_in_this_layer.contains(entity_id)
+                        || lights.contains_key(entity_id)
+                        || removed_lights.contains(entity_id)
+                    {
+                        issues.push(WorldValidationIssue {
+                            code: "ID_NAMESPACE_COLLISION".to_string(),
+                            message: format!(
+                                "entity ID '{entity_id}' collides with an existing or removed light ID"
+                            ),
+                            location: Some(llines.make_location(
+                                &lref.path,
+                                &lref.name,
+                                entity_id,
+                                ies,
+                                iee,
+                                &lhash,
+                            )),
+                        });
+                        continue;
+                    }
+
+                    if !declared_entities_in_this_layer.insert(entity_id.to_string())
                         || entities.contains_key(entity_id)
                         || removed_entities.contains(entity_id)
                     {
@@ -1506,12 +1644,106 @@ pub fn load_and_merge_world_with_assets(
                         },
                     );
                 }
+                "light" => {
+                    let Some(id_entry) = node.entries().first().filter(|e| e.name().is_none())
+                    else {
+                        issues.push(WorldValidationIssue {
+                            code: "MISSING_LIGHT_ID".to_string(),
+                            message: "`light` node requires a string ID argument".to_string(),
+                            location: Some(
+                                llines
+                                    .make_location(&lref.path, &lref.name, "light", ns, ne, &lhash),
+                            ),
+                        });
+                        continue;
+                    };
+                    let (ies, iee) = entry_span_bounds(id_entry);
+                    let Some(light_id) = entry_as_str(id_entry) else {
+                        issues.push(WorldValidationIssue {
+                            code: "FIELD_TYPE_ERROR".to_string(),
+                            message: "`light` ID must be a string".to_string(),
+                            location: Some(
+                                llines.make_location(
+                                    &lref.path, &lref.name, "light", ies, iee, &lhash,
+                                ),
+                            ),
+                        });
+                        continue;
+                    };
+                    if light_id.is_empty() {
+                        issues.push(WorldValidationIssue {
+                            code: "MISSING_LIGHT_ID".to_string(),
+                            message: "`light` ID must not be empty".to_string(),
+                            location: Some(
+                                llines.make_location(
+                                    &lref.path, &lref.name, "light", ies, iee, &lhash,
+                                ),
+                            ),
+                        });
+                        continue;
+                    }
+
+                    if declared_entities_in_this_layer.contains(light_id)
+                        || entities.contains_key(light_id)
+                        || removed_entities.contains(light_id)
+                    {
+                        issues.push(WorldValidationIssue {
+                            code: "ID_NAMESPACE_COLLISION".to_string(),
+                            message: format!(
+                                "light ID '{light_id}' collides with an existing or removed entity ID"
+                            ),
+                            location: Some(llines.make_location(
+                                &lref.path, &lref.name, light_id, ies, iee, &lhash,
+                            )),
+                        });
+                        continue;
+                    }
+
+                    if !declared_lights_in_this_layer.insert(light_id.to_string())
+                        || lights.contains_key(light_id)
+                        || removed_lights.contains(light_id)
+                    {
+                        issues.push(WorldValidationIssue {
+                            code: "DUPLICATE_LIGHT_ID".to_string(),
+                            message: format!(
+                                "duplicate light declaration '{light_id}' (use `override` in higher layers)"
+                            ),
+                            location: Some(llines.make_location(
+                                &lref.path, &lref.name, light_id, ies, iee, &lhash,
+                            )),
+                        });
+                        continue;
+                    }
+
+                    let partial = parse_light_body(
+                        node,
+                        light_id,
+                        &lref.path,
+                        &lref.name,
+                        &llines,
+                        &lhash,
+                        &mut issues,
+                    );
+                    let node_loc =
+                        llines.make_location(&lref.path, &lref.name, light_id, ns, ne, &lhash);
+                    if let Some(spec) = build_new_light(
+                        light_id,
+                        node_loc,
+                        partial,
+                        chunk_size,
+                        &mut provenance,
+                        &mut issues,
+                    ) {
+                        lights.insert(light_id.to_string(), spec);
+                    }
+                }
                 "override" => {
                     let Some(id_entry) = node.entries().first().filter(|e| e.name().is_none())
                     else {
                         issues.push(WorldValidationIssue {
                             code: "MISSING_ENTITY_ID".to_string(),
-                            message: "`override` node requires a target entity ID".to_string(),
+                            message: "`override` node requires a target entity or light ID"
+                                .to_string(),
                             location: Some(
                                 llines.make_location(
                                     &lref.path, &lref.name, "override", ns, ne, &lhash,
@@ -1521,7 +1753,7 @@ pub fn load_and_merge_world_with_assets(
                         continue;
                     };
                     let (ies, iee) = entry_span_bounds(id_entry);
-                    let Some(entity_id) = entry_as_str(id_entry) else {
+                    let Some(target_id) = entry_as_str(id_entry) else {
                         issues.push(WorldValidationIssue {
                             code: "FIELD_TYPE_ERROR".to_string(),
                             message: "`override` target ID must be a string".to_string(),
@@ -1532,16 +1764,16 @@ pub fn load_and_merge_world_with_assets(
                         continue;
                     };
 
-                    if removed_entities.contains(entity_id) {
+                    if removed_entities.contains(target_id) {
                         issues.push(WorldValidationIssue {
                             code: "OVERRIDE_REMOVED_ENTITY".to_string(),
                             message: format!(
-                                "cannot override entity '{entity_id}' because it was removed in a lower layer or earlier statement"
+                                "cannot override entity '{target_id}' because it was removed in a lower layer or earlier statement"
                             ),
                             location: Some(llines.make_location(
                                 &lref.path,
                                 &lref.name,
-                                entity_id,
+                                target_id,
                                 ies,
                                 iee,
                                 &lhash,
@@ -1550,10 +1782,55 @@ pub fn load_and_merge_world_with_assets(
                         continue;
                     }
 
+                    if removed_lights.contains(target_id) {
+                        issues.push(WorldValidationIssue {
+                            code: "OVERRIDE_REMOVED_LIGHT".to_string(),
+                            message: format!(
+                                "cannot override light '{target_id}' because it was removed in a lower layer or earlier statement"
+                            ),
+                            location: Some(llines.make_location(
+                                &lref.path,
+                                &lref.name,
+                                target_id,
+                                ies,
+                                iee,
+                                &lhash,
+                            )),
+                        });
+                        continue;
+                    }
+
+                    if let Some(target_light) = lights.get_mut(target_id) {
+                        let partial = parse_light_body(
+                            node,
+                            target_id,
+                            &lref.path,
+                            &lref.name,
+                            &llines,
+                            &lhash,
+                            &mut issues,
+                        );
+                        let node_loc =
+                            llines.make_location(&lref.path, &lref.name, target_id, ns, ne, &lhash);
+                        apply_light_override(
+                            target_id,
+                            node_loc,
+                            partial,
+                            target_light,
+                            chunk_size,
+                            &mut provenance,
+                            &mut issues,
+                        );
+                        continue;
+                    }
+
+                    let entity_id = target_id;
                     let Some(target) = entities.get_mut(entity_id) else {
                         issues.push(WorldValidationIssue {
                             code: "UNKNOWN_ENTITY_ID".to_string(),
-                            message: format!("`override` references unknown entity '{entity_id}'"),
+                            message: format!(
+                                "`override` references unknown entity or light '{entity_id}'"
+                            ),
                             location: Some(llines.make_location(
                                 &lref.path, &lref.name, entity_id, ies, iee, &lhash,
                             )),
@@ -1676,28 +1953,34 @@ pub fn load_and_merge_world_with_assets(
                         continue;
                     };
 
-                    if removed_entities.contains(entity_id) {
+                    if removed_entities.contains(entity_id) || removed_lights.contains(entity_id) {
                         issues.push(WorldValidationIssue {
                             code: "REMOVE_ALREADY_REMOVED".to_string(),
-                            message: format!("entity '{entity_id}' was already removed"),
+                            message: format!("'{entity_id}' was already removed"),
                             location: Some(llines.make_location(
                                 &lref.path, &lref.name, entity_id, ies, iee, &lhash,
                             )),
                         });
                         continue;
                     }
-                    if entities.remove(entity_id).is_none() {
+                    if entities.remove(entity_id).is_some() {
+                        removed_entities.insert(entity_id.to_string());
+                        provenance.retain(|(eid, _), _| eid != entity_id);
+                    } else if lights.remove(entity_id).is_some() {
+                        removed_lights.insert(entity_id.to_string());
+                        provenance.retain(|(lid, _), _| lid != entity_id);
+                    } else {
                         issues.push(WorldValidationIssue {
                             code: "UNKNOWN_ENTITY_ID".to_string(),
-                            message: format!("`remove` references unknown entity '{entity_id}'"),
+                            message: format!(
+                                "`remove` references unknown entity or light '{entity_id}'"
+                            ),
                             location: Some(llines.make_location(
                                 &lref.path, &lref.name, entity_id, ies, iee, &lhash,
                             )),
                         });
                         continue;
                     }
-                    removed_entities.insert(entity_id.to_string());
-                    provenance.retain(|(eid, _), _| eid != entity_id);
                 }
                 other => {
                     issues.push(WorldValidationIssue {
@@ -1730,10 +2013,42 @@ pub fn load_and_merge_world_with_assets(
         }
     }
 
+    let merged = MergedWorld {
+        world_file: world_file.to_path_buf(),
+        globals: MergedWorldGlobals {
+            schema_version: schema_version.unwrap_or(0),
+            chunk_size,
+            units,
+            sun_angle_deg: sun_angle,
+            sun_angular_radius_deg,
+            physics: world_physics,
+        },
+        layer_order,
+        source_files,
+        entities,
+        lights,
+        provenance,
+    };
+
+    Ok((merged, issues))
+}
+
+/// Validate and merge a `.vworld` project with explicit [`GltfImportSettings`], returning both
+/// the merged world and all resolved effective assets.
+///
+/// Multiple `#mesh=<idx>` references pointing to the same `.gltf` file share a single
+/// [`ParsedGltfFile`] JSON parse, `.bin` load, and PNG decode cache.
+pub fn load_and_merge_world_with_assets(
+    world_file: &Path,
+    import_settings: &GltfImportSettings,
+) -> Result<(MergedWorld, BTreeMap<String, ResolvedWorldAsset>), WorldValidateReport> {
+    let (mut merged, mut issues) = parse_and_merge_kdl_only(world_file)?;
+    let world_dir = world_file.parent().unwrap_or_else(|| Path::new("."));
+
     // Resolve and validate all effective assets referenced by surviving entities,
-    // then compute world AABB, primary chunk, and intersected chunks from effective geometry.
+    // grouping glTF references by path so multi-mesh instanced worlds parse each `.gltf` once.
     let mut asset_users: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (eid, entity) in &entities {
+    for (eid, entity) in &merged.entities {
         asset_users
             .entry(entity.asset.clone())
             .or_default()
@@ -1741,6 +2056,8 @@ pub fn load_and_merge_world_with_assets(
     }
 
     let mut resolved_assets: BTreeMap<String, ResolvedWorldAsset> = BTreeMap::new();
+    let mut gltf_groups: BTreeMap<PathBuf, Vec<(String, Option<usize>)>> = BTreeMap::new();
+
     for (asset_id, users) in &asset_users {
         match classify_world_asset(world_dir, asset_id) {
             Ok(WorldAssetKind::BuiltinBox) => {
@@ -1749,8 +2066,31 @@ pub fn load_and_merge_world_with_assets(
             Ok(WorldAssetKind::LegacyProxyBox) => {
                 resolved_assets.insert(asset_id.clone(), ResolvedWorldAsset::LegacyProxyBox);
             }
-            Ok(WorldAssetKind::Gltf(gltf_path)) => {
-                if !gltf_path.is_file() {
+            Ok(WorldAssetKind::Gltf { path, mesh_index }) => {
+                gltf_groups
+                    .entry(path)
+                    .or_default()
+                    .push((asset_id.clone(), mesh_index));
+            }
+            Err(reason) => {
+                for eid in users {
+                    issues.push(WorldValidationIssue {
+                        code: "UNKNOWN_ASSET".to_string(),
+                        message: format!("entity '{eid}': {reason}"),
+                        location: merged
+                            .provenance
+                            .get(&(eid.clone(), "asset".to_string()))
+                            .cloned(),
+                    });
+                }
+            }
+        }
+    }
+
+    for (gltf_path, requests) in gltf_groups {
+        if !gltf_path.is_file() {
+            for (asset_id, _) in &requests {
+                if let Some(users) = asset_users.get(asset_id) {
                     for eid in users {
                         issues.push(WorldValidationIssue {
                             code: "ASSET_NOT_FOUND".to_string(),
@@ -1758,26 +2098,27 @@ pub fn load_and_merge_world_with_assets(
                                 "entity '{eid}' references missing glTF asset '{asset_id}' (resolved: {})",
                                 gltf_path.display()
                             ),
-                            location: provenance
+                            location: merged
+                                .provenance
                                 .get(&(eid.clone(), "asset".to_string()))
                                 .cloned(),
                         });
                     }
-                    continue;
                 }
-                match import_gltf_static_with_settings(&gltf_path, import_settings) {
-                    Ok(imported) => {
-                        resolved_assets.insert(
-                            asset_id.clone(),
-                            ResolvedWorldAsset::Gltf(Box::new(imported)),
-                        );
-                    }
-                    Err(err) => {
-                        let code = if err.code == ErrorCode::IoError {
-                            "ASSET_DEPENDENCY_ERROR"
-                        } else {
-                            "GLTF_IMPORT_ERROR"
-                        };
+            }
+            continue;
+        }
+
+        let mut parsed = match ParsedGltfFile::open(&gltf_path) {
+            Ok(p) => p,
+            Err(err) => {
+                let code = if err.code == ErrorCode::IoError {
+                    "ASSET_DEPENDENCY_ERROR"
+                } else {
+                    "GLTF_IMPORT_ERROR"
+                };
+                for (asset_id, _) in &requests {
+                    if let Some(users) = asset_users.get(asset_id) {
                         for eid in users {
                             issues.push(WorldValidationIssue {
                                 code: code.to_string(),
@@ -1785,7 +2126,43 @@ pub fn load_and_merge_world_with_assets(
                                     "entity '{eid}' asset '{asset_id}' failed to import: {}",
                                     err.message
                                 ),
-                                location: provenance
+                                location: merged
+                                    .provenance
+                                    .get(&(eid.clone(), "asset".to_string()))
+                                    .cloned(),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        for (asset_id, mesh_index) in requests {
+            let res = match mesh_index {
+                None => parsed.import_default_scene(import_settings),
+                Some(idx) => parsed.import_mesh_local(idx, import_settings),
+            };
+            match res {
+                Ok(imported) => {
+                    resolved_assets.insert(asset_id, ResolvedWorldAsset::Gltf(Box::new(imported)));
+                }
+                Err(err) => {
+                    let code = if err.code == ErrorCode::IoError {
+                        "ASSET_DEPENDENCY_ERROR"
+                    } else {
+                        "GLTF_IMPORT_ERROR"
+                    };
+                    if let Some(users) = asset_users.get(&asset_id) {
+                        for eid in users {
+                            issues.push(WorldValidationIssue {
+                                code: code.to_string(),
+                                message: format!(
+                                    "entity '{eid}' asset '{asset_id}' failed to import: {}",
+                                    err.message
+                                ),
+                                location: merged
+                                    .provenance
                                     .get(&(eid.clone(), "asset".to_string()))
                                     .cloned(),
                             });
@@ -1793,51 +2170,14 @@ pub fn load_and_merge_world_with_assets(
                     }
                 }
             }
-            Err(reason) => {
-                for eid in users {
-                    issues.push(WorldValidationIssue {
-                        code: "UNKNOWN_ASSET".to_string(),
-                        message: format!("entity '{eid}': {reason}"),
-                        location: provenance.get(&(eid.clone(), "asset".to_string())).cloned(),
-                    });
-                }
-            }
         }
     }
 
-    for entity in entities.values_mut() {
-        if let Some(resolved) = resolved_assets.get(&entity.asset) {
-            let local_bounds = resolved.local_bounds();
-            let rot_quat = if is_identity_rotation(&entity.rotation) {
-                Quat::IDENTITY
-            } else {
-                Quat::from_xyzw(entity.rotation).normalize()
-            };
-            entity.aabb = transform_local_bounds_to_world_rotated(
-                local_bounds,
-                entity.position,
-                entity.half_extents,
-                rot_quat,
-            );
-            entity.home_chunk = home_chunk_for_aabb(&entity.aabb, chunk_size);
-            entity.intersected_chunks = entity.aabb.intersected_chunks(chunk_size);
-        }
-    }
-
-    let merged = MergedWorld {
-        world_file: world_file.to_path_buf(),
-        globals: MergedWorldGlobals {
-            schema_version: schema_version.unwrap_or(0),
-            chunk_size,
-            units,
-            sun_angle_deg: sun_angle,
-            physics: world_physics,
-        },
-        layer_order,
-        source_files,
-        entities,
-        provenance,
-    };
+    let local_bounds: BTreeMap<String, Aabb64> = resolved_assets
+        .iter()
+        .map(|(k, v)| (k.clone(), v.local_bounds()))
+        .collect();
+    merged.apply_asset_local_bounds(&local_bounds);
 
     if issues.is_empty() {
         Ok((merged, resolved_assets))
@@ -1848,6 +2188,7 @@ pub fn load_and_merge_world_with_assets(
             schema_version: merged.globals.schema_version,
             layers_checked: merged.layer_order.clone(),
             entity_count: merged.entities.len(),
+            light_count: merged.lights.len(),
             chunk_count: merged.all_chunks().len(),
             issues,
         })
@@ -1860,21 +2201,153 @@ pub fn validate_world(world_file: &Path) -> WorldValidateReport {
 }
 
 /// Validate a `.vworld` + layers and referenced glTF assets with explicit [`GltfImportSettings`].
+///
+/// Uses single-parse [`ParsedGltfFile`] validation without retaining multi-GiB decoded PNG pixel
+/// buffers in memory across meshes, keeping peak RAM bounded even on 10M-tri scenes.
 pub fn validate_world_with_settings(
     world_file: &Path,
     import_settings: &GltfImportSettings,
 ) -> WorldValidateReport {
-    match load_and_merge_world_with_assets(world_file, import_settings) {
-        Ok((merged, _)) => WorldValidateReport {
-            valid: true,
-            world_file: world_file.to_path_buf(),
-            schema_version: merged.globals.schema_version,
-            layers_checked: merged.layer_order.clone(),
-            entity_count: merged.entities.len(),
-            chunk_count: merged.all_chunks().len(),
-            issues: Vec::new(),
-        },
-        Err(report) => report,
+    let (mut merged, mut issues) = match parse_and_merge_kdl_only(world_file) {
+        Ok(pair) => pair,
+        Err(report) => return report,
+    };
+    let world_dir = world_file.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut asset_users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (eid, entity) in &merged.entities {
+        asset_users
+            .entry(entity.asset.clone())
+            .or_default()
+            .push(eid.clone());
+    }
+
+    let mut local_bounds: BTreeMap<String, Aabb64> = BTreeMap::new();
+    let mut gltf_groups: BTreeMap<PathBuf, Vec<(String, Option<usize>)>> = BTreeMap::new();
+
+    for (asset_id, users) in &asset_users {
+        match classify_world_asset(world_dir, asset_id) {
+            Ok(WorldAssetKind::BuiltinBox | WorldAssetKind::LegacyProxyBox) => {
+                local_bounds.insert(asset_id.clone(), UNIT_BOX_LOCAL_BOUNDS);
+            }
+            Ok(WorldAssetKind::Gltf { path, mesh_index }) => {
+                gltf_groups
+                    .entry(path)
+                    .or_default()
+                    .push((asset_id.clone(), mesh_index));
+            }
+            Err(reason) => {
+                for eid in users {
+                    issues.push(WorldValidationIssue {
+                        code: "UNKNOWN_ASSET".to_string(),
+                        message: format!("entity '{eid}': {reason}"),
+                        location: merged
+                            .provenance
+                            .get(&(eid.clone(), "asset".to_string()))
+                            .cloned(),
+                    });
+                }
+            }
+        }
+    }
+
+    for (gltf_path, requests) in gltf_groups {
+        if !gltf_path.is_file() {
+            for (asset_id, _) in &requests {
+                if let Some(users) = asset_users.get(asset_id) {
+                    for eid in users {
+                        issues.push(WorldValidationIssue {
+                            code: "ASSET_NOT_FOUND".to_string(),
+                            message: format!(
+                                "entity '{eid}' references missing glTF asset '{asset_id}' (resolved: {})",
+                                gltf_path.display()
+                            ),
+                            location: merged
+                                .provenance
+                                .get(&(eid.clone(), "asset".to_string()))
+                                .cloned(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut parsed = match ParsedGltfFile::open(&gltf_path) {
+            Ok(p) => p,
+            Err(err) => {
+                let code = if err.code == ErrorCode::IoError {
+                    "ASSET_DEPENDENCY_ERROR"
+                } else {
+                    "GLTF_IMPORT_ERROR"
+                };
+                for (asset_id, _) in &requests {
+                    if let Some(users) = asset_users.get(asset_id) {
+                        for eid in users {
+                            issues.push(WorldValidationIssue {
+                                code: code.to_string(),
+                                message: format!(
+                                    "entity '{eid}' asset '{asset_id}' failed to import: {}",
+                                    err.message
+                                ),
+                                location: merged
+                                    .provenance
+                                    .get(&(eid.clone(), "asset".to_string()))
+                                    .cloned(),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        for (asset_id, mesh_index) in requests {
+            let res = match mesh_index {
+                None => parsed.validate_default_scene_bounds(import_settings),
+                Some(idx) => parsed.validate_mesh_local_bounds(idx, import_settings),
+            };
+            match res {
+                Ok(bounds) => {
+                    local_bounds.insert(asset_id, bounds);
+                }
+                Err(err) => {
+                    let code = if err.code == ErrorCode::IoError {
+                        "ASSET_DEPENDENCY_ERROR"
+                    } else {
+                        "GLTF_IMPORT_ERROR"
+                    };
+                    if let Some(users) = asset_users.get(&asset_id) {
+                        for eid in users {
+                            issues.push(WorldValidationIssue {
+                                code: code.to_string(),
+                                message: format!(
+                                    "entity '{eid}' asset '{asset_id}' failed to import: {}",
+                                    err.message
+                                ),
+                                location: merged
+                                    .provenance
+                                    .get(&(eid.clone(), "asset".to_string()))
+                                    .cloned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    merged.apply_asset_local_bounds(&local_bounds);
+
+    WorldValidateReport {
+        valid: issues.is_empty(),
+        world_file: world_file.to_path_buf(),
+        schema_version: merged.globals.schema_version,
+        layers_checked: merged.layer_order.clone(),
+        entity_count: merged.entities.len(),
+        light_count: merged.lights.len(),
+        chunk_count: merged.all_chunks().len(),
+        issues,
     }
 }
 

@@ -1,0 +1,621 @@
+{
+  "schema_version": 1,
+  "name": "emerald_square_flythrough_track",
+  "description": "25-waypoint smooth city flythrough extracted from NVIDIA ORCA EmeraldSquare_Dusk.fbx Take 001 (64.17 s, 238.9 m arc) with waypoint 24 overhang-cleared for 1080p and 1440p cold/warm benchmarks.",
+  "interpolation": "catmull_rom_centripetal",
+  "source_anim_stack": "Take 001",
+  "benchmark_resolutions": [
+    [
+      1920,
+      1080
+    ],
+    [
+      2560,
+      1440
+    ]
+  ],
+  "default_frames": 241,
+  "waypoints": [
+    {
+      "index": 0,
+      "t_norm": 0.0,
+      "eye": [
+        -38.4724,
+        1.7952,
+        75.7106
+      ],
+      "target": [
+        -35.4257,
+        1.9094,
+        50.8972
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 5.36,
+      "zone": "Park"
+    },
+    {
+      "index": 1,
+      "t_norm": 0.041667,
+      "eye": [
+        -47.2738,
+        1.6874,
+        69.4721
+      ],
+      "target": [
+        -40.4441,
+        1.6652,
+        45.4231
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.0,
+      "zone": "Park"
+    },
+    {
+      "index": 2,
+      "t_norm": 0.083333,
+      "eye": [
+        -53.9502,
+        1.4329,
+        64.2989
+      ],
+      "target": [
+        -40.6055,
+        1.158,
+        43.1602
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.0,
+      "zone": "Park"
+    },
+    {
+      "index": 3,
+      "t_norm": 0.125,
+      "eye": [
+        -56.5553,
+        1.1352,
+        60.0995
+      ],
+      "target": [
+        -40.1562,
+        0.7258,
+        41.2342
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.23,
+      "zone": "Park"
+    },
+    {
+      "index": 4,
+      "t_norm": 0.166667,
+      "eye": [
+        -52.0219,
+        0.9415,
+        57.8108
+      ],
+      "target": [
+        -37.6889,
+        0.8781,
+        37.3276
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.02,
+      "zone": "Park"
+    },
+    {
+      "index": 5,
+      "t_norm": 0.208333,
+      "eye": [
+        -42.7353,
+        0.9344,
+        56.3907
+      ],
+      "target": [
+        -34.7044,
+        1.4279,
+        32.7209
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.38,
+      "zone": "Park"
+    },
+    {
+      "index": 6,
+      "t_norm": 0.25,
+      "eye": [
+        -33.7789,
+        1.1627,
+        52.5087
+      ],
+      "target": [
+        -38.6905,
+        1.2494,
+        27.9961
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.42,
+      "zone": "Park"
+    },
+    {
+      "index": 7,
+      "t_norm": 0.291667,
+      "eye": [
+        -27.2097,
+        1.7385,
+        42.6857
+      ],
+      "target": [
+        -49.6001,
+        -0.8192,
+        31.8632
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.0,
+      "zone": "Park"
+    },
+    {
+      "index": 8,
+      "t_norm": 0.333333,
+      "eye": [
+        -28.117,
+        2.3999,
+        29.4217
+      ],
+      "target": [
+        -51.9766,
+        -2.0687,
+        35.4009
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.0,
+      "zone": "Park"
+    },
+    {
+      "index": 9,
+      "t_norm": 0.375,
+      "eye": [
+        -33.6272,
+        2.2588,
+        19.2548
+      ],
+      "target": [
+        -58.0262,
+        -0.2039,
+        14.3943
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.84,
+      "zone": "Park"
+    },
+    {
+      "index": 10,
+      "t_norm": 0.416667,
+      "eye": [
+        -37.9303,
+        1.3754,
+        10.1136
+      ],
+      "target": [
+        -42.76,
+        2.4899,
+        -14.3901
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.19,
+      "zone": "Park"
+    },
+    {
+      "index": 11,
+      "t_norm": 0.458333,
+      "eye": [
+        -37.4312,
+        1.2745,
+        -3.2719
+      ],
+      "target": [
+        -18.358,
+        2.4354,
+        -19.3922
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.97,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 12,
+      "t_norm": 0.5,
+      "eye": [
+        -31.6219,
+        1.2184,
+        -8.2444
+      ],
+      "target": [
+        -10.4202,
+        2.4121,
+        -21.4377
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.0,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 13,
+      "t_norm": 0.541667,
+      "eye": [
+        -14.8625,
+        1.0672,
+        -8.3668
+      ],
+      "target": [
+        -18.9782,
+        2.448,
+        -32.987
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.81,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 14,
+      "t_norm": 0.583333,
+      "eye": [
+        -4.5759,
+        1.1212,
+        -13.4944
+      ],
+      "target": [
+        -29.2792,
+        2.4375,
+        -17.1019
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 2.48,
+      "zone": "North_South_Avenue"
+    },
+    {
+      "index": 15,
+      "t_norm": 0.625,
+      "eye": [
+        -1.7745,
+        1.5244,
+        -30.1695
+      ],
+      "target": [
+        -15.1884,
+        2.298,
+        -9.0871
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 2.74,
+      "zone": "North_South_Avenue"
+    },
+    {
+      "index": 16,
+      "t_norm": 0.666667,
+      "eye": [
+        -0.1382,
+        2.3387,
+        -42.7898
+      ],
+      "target": [
+        0.0002,
+        2.1157,
+        -17.7912
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 3.92,
+      "zone": "North_South_Avenue"
+    },
+    {
+      "index": 17,
+      "t_norm": 0.708333,
+      "eye": [
+        1.5563,
+        3.405,
+        -39.0969
+      ],
+      "target": [
+        7.1006,
+        1.7166,
+        -14.778
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 2.24,
+      "zone": "North_South_Avenue"
+    },
+    {
+      "index": 18,
+      "t_norm": 0.75,
+      "eye": [
+        3.5062,
+        2.9935,
+        -23.0683
+      ],
+      "target": [
+        10.91,
+        -1.3934,
+        0.4038
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.61,
+      "zone": "North_South_Avenue"
+    },
+    {
+      "index": 19,
+      "t_norm": 0.791667,
+      "eye": [
+        7.7535,
+        1.751,
+        -11.1556
+      ],
+      "target": [
+        19.7351,
+        -0.3152,
+        10.6887
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.41,
+      "zone": "North_South_Avenue"
+    },
+    {
+      "index": 20,
+      "t_norm": 0.833333,
+      "eye": [
+        15.3923,
+        1.4112,
+        -3.5312
+      ],
+      "target": [
+        22.9787,
+        0.4937,
+        20.2723
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 3.76,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 21,
+      "t_norm": 0.875,
+      "eye": [
+        22.2859,
+        1.4849,
+        1.847
+      ],
+      "target": [
+        7.4955,
+        -0.754,
+        21.8778
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 2.67,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 22,
+      "t_norm": 0.916667,
+      "eye": [
+        20.0375,
+        1.3853,
+        5.6815
+      ],
+      "target": [
+        -3.7779,
+        0.2494,
+        13.2006
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.99,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 23,
+      "t_norm": 0.958333,
+      "eye": [
+        15.8662,
+        1.2004,
+        8.7473
+      ],
+      "target": [
+        -8.3554,
+        2.1147,
+        2.6252
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 0.83,
+      "zone": "East_West_Avenue"
+    },
+    {
+      "index": 24,
+      "t_norm": 1.0,
+      "eye": [
+        13.5,
+        1.25,
+        8.5
+      ],
+      "target": [
+        -8.7078,
+        3.195,
+        -2.8151
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "fov_y_deg": 33.9666,
+      "near": 0.1,
+      "far": 1000.0,
+      "min_clearance_m": 1.075,
+      "zone": "East_West_Avenue",
+      "adjustment_note": "Gently adjusted from raw FBX [13.7667, 1.1073, 9.9283] to clear Building_Toy_31 corner overhang (+1.075 m)."
+    }
+  ]
+}

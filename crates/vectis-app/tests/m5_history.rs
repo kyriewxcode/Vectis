@@ -175,6 +175,7 @@ fn m5_freeze_provenance() {
             snapshot_root: c.snapshots.clone(),
             snapshot_id: s.snapshot_id.clone(),
             entity_id: Some("building_a".into()),
+            light_id: None,
             chunk: None,
             include_world_globals: true,
         })

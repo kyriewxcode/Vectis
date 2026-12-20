@@ -1,0 +1,17 @@
+// Vectis V0.5 M28 NVIDIA ORCA Emerald Square (Dusk + Pre-seeded Local Light Fault) World
+// Generated deterministically by tools/gen_v05_emerald_world.py.
+// Overlays m28_lamp_fault_override.vlayer onto world_dusk.vworld so es_lamp_plaza_01 becomes
+// harsh overexposed green (intensity=2500.0, color=(0.10, 1.00, 0.15)) in dusk_lamppost_closeup.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=138.48 elevation=-6.0
+}
+
+layers {
+    layer "base_dusk" path="layers/base_dusk.vlayer"
+    layer "lights_dusk" path="layers/lights_dusk.vlayer"
+    layer "m28_lamp_fault_override" path="layers/m28_lamp_fault_override.vlayer"
+}

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+exr.workspace = true
 png.workspace = true
 vectis-dxc.workspace = true
 vectis-math.workspace = true

@@ -1411,12 +1411,264 @@ impl SceneGeomAccumulator {
     }
 }
 
+const PNG_PIXEL_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedPngEntry {
+    width: u32,
+    height: u32,
+    disk_bytes: u64,
+    decoded_bytes: u64,
+    source_sha256: String,
+    rgba8_pixels: Option<Vec<u8>>,
+}
+
+/// Parsed and validated glTF 2.0 document with lazily cached external `.bin` buffers
+/// and decoded `.png` images.
+///
+/// Reusing a single `ParsedGltfFile` across multiple [`import_gltf_mesh_local`] calls
+/// (from `#mesh=<idx>` asset references in KDL) shares one JSON parse, one `.bin` read,
+/// and deduplicated PNG decoding across all referenced meshes.
+pub struct ParsedGltfFile {
+    source_gltf: PathBuf,
+    base_dir: PathBuf,
+    gltf_sha256: String,
+    gltf_disk_bytes: u64,
+    raw: RawGltf,
+    buffers: BTreeMap<usize, LoadedBuffer>,
+    png_cache: BTreeMap<PathBuf, CachedPngEntry>,
+    cached_png_pixel_bytes: u64,
+    png_decode_calls: usize,
+}
+
+impl ParsedGltfFile {
+    /// Read, parse, and validate the root glTF 2.0 JSON document without loading
+    /// external buffers or decoding images until referenced by an import call.
+    pub fn open(gltf_path: &Path) -> Result<Self, ProtocolError> {
+        let raw_bytes = fs::read(gltf_path)
+            .map_err(|e| gltf_io_err(gltf_path, format!("failed to read glTF file: {e}")))?;
+        let gltf_sha256 = sha256_hex(&raw_bytes);
+        let gltf_disk_bytes = raw_bytes.len() as u64;
+
+        let raw: RawGltf = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| gltf_err(gltf_path, format!("invalid glTF JSON: {e}")))?;
+
+        validate_raw_gltf_root(gltf_path, &raw)?;
+
+        let base_dir = gltf_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Ok(Self {
+            source_gltf: gltf_path.to_path_buf(),
+            base_dir,
+            gltf_sha256,
+            gltf_disk_bytes,
+            raw,
+            buffers: BTreeMap::new(),
+            png_cache: BTreeMap::new(),
+            cached_png_pixel_bytes: 0,
+            png_decode_calls: 0,
+        })
+    }
+
+    pub fn source_gltf(&self) -> &Path {
+        &self.source_gltf
+    }
+
+    pub fn mesh_count(&self) -> usize {
+        self.raw.meshes.len()
+    }
+
+    pub fn cached_buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    pub fn cached_png_count(&self) -> usize {
+        self.png_cache.len()
+    }
+
+    pub fn png_decode_calls(&self) -> usize {
+        self.png_decode_calls
+    }
+
+    /// Import the entire flattened default scene (identical to V0.4 `import_gltf_static_with_settings`).
+    pub fn import_default_scene(
+        &mut self,
+        settings: &GltfImportSettings,
+    ) -> Result<ImportedGltfAsset, ProtocolError> {
+        self.import_default_scene_inner(settings, true, None)
+    }
+
+    /// Import the default scene while skipping pixel payloads for textures already captured in
+    /// `skip_pixels_for` (used by `vectis-baker` to bound peak RAM on multi-GiB texture sets).
+    pub fn import_default_scene_skipping_pixels(
+        &mut self,
+        settings: &GltfImportSettings,
+        skip_pixels_for: &BTreeSet<(PathBuf, ColorSpace)>,
+    ) -> Result<ImportedGltfAsset, ProtocolError> {
+        self.import_default_scene_inner(settings, true, Some(skip_pixels_for))
+    }
+
+    /// Validate default scene geometry, materials, and referenced PNGs (decoding each unique
+    /// PNG at most once without retaining decoded pixel buffers) and return local bounds.
+    pub fn validate_default_scene_bounds(
+        &mut self,
+        settings: &GltfImportSettings,
+    ) -> Result<Aabb64, ProtocolError> {
+        let imported = self.import_default_scene_inner(settings, false, None)?;
+        Ok(imported.local_bounds)
+    }
+
+    /// Import only `meshes[mesh_index]` in mesh-local space (`Mat4d::IDENTITY`) along with
+    /// only the materials, textures, and source dependencies referenced by that mesh.
+    pub fn import_mesh_local(
+        &mut self,
+        mesh_index: usize,
+        settings: &GltfImportSettings,
+    ) -> Result<ImportedGltfAsset, ProtocolError> {
+        self.import_mesh_local_inner(mesh_index, settings, true, None)
+    }
+
+    /// Import only `meshes[mesh_index]` in local space while skipping decoded pixel payloads
+    /// for `(resolved_path, color_space)` entries already captured by the caller.
+    pub fn import_mesh_local_skipping_pixels(
+        &mut self,
+        mesh_index: usize,
+        settings: &GltfImportSettings,
+        skip_pixels_for: &BTreeSet<(PathBuf, ColorSpace)>,
+    ) -> Result<ImportedGltfAsset, ProtocolError> {
+        self.import_mesh_local_inner(mesh_index, settings, true, Some(skip_pixels_for))
+    }
+
+    /// Validate `meshes[mesh_index]` geometry, materials, and referenced PNGs without retaining
+    /// decoded pixel buffers, returning the mesh's local-space bounding box.
+    pub fn validate_mesh_local_bounds(
+        &mut self,
+        mesh_index: usize,
+        settings: &GltfImportSettings,
+    ) -> Result<Aabb64, ProtocolError> {
+        let imported = self.import_mesh_local_inner(mesh_index, settings, false, None)?;
+        Ok(imported.local_bounds)
+    }
+
+    fn import_default_scene_inner(
+        &mut self,
+        settings: &GltfImportSettings,
+        retain_pixels: bool,
+        skip_pixels_for: Option<&BTreeSet<(PathBuf, ColorSpace)>>,
+    ) -> Result<ImportedGltfAsset, ProtocolError> {
+        let scene_idx = resolve_default_scene_index(&self.source_gltf, &self.raw)?;
+        let scene = &self.raw.scenes[scene_idx];
+        reject_extensions(
+            &self.source_gltf,
+            &format!("scenes[{scene_idx}]"),
+            scene.extensions.as_ref(),
+        )?;
+        if scene.nodes.is_empty() {
+            return Err(gltf_err(
+                &self.source_gltf,
+                format!("default scenes[{scene_idx}] contains no root nodes"),
+            ));
+        }
+        let root_nodes = scene.nodes.clone();
+
+        let mut ctx = GltfImportContext {
+            source_gltf: &self.source_gltf,
+            base_dir: &self.base_dir,
+            raw: &self.raw,
+            settings,
+            buffers: &mut self.buffers,
+            used_buffers: BTreeSet::new(),
+            png_cache: &mut self.png_cache,
+            cached_png_pixel_bytes: &mut self.cached_png_pixel_bytes,
+            png_decode_calls: &mut self.png_decode_calls,
+            retain_pixels,
+            skip_pixels_for,
+            texture_lookup: BTreeMap::new(),
+            imported_textures: Vec::new(),
+            material_lookup: BTreeMap::new(),
+            imported_materials: Vec::new(),
+            image_dependencies: BTreeMap::new(),
+        };
+
+        let mut acc = SceneGeomAccumulator::new();
+        for root_node in root_nodes {
+            ctx.traverse_node(root_node, Mat4d::IDENTITY, &mut acc)?;
+        }
+
+        if acc.primitives.is_empty() || acc.vertices.is_empty() || acc.indices.is_empty() {
+            return Err(gltf_err(
+                &self.source_gltf,
+                format!("default scenes[{scene_idx}] produced no triangle geometry"),
+            ));
+        }
+
+        Ok(ctx.finish_asset(self.gltf_sha256.clone(), self.gltf_disk_bytes, acc))
+    }
+
+    fn import_mesh_local_inner(
+        &mut self,
+        mesh_index: usize,
+        settings: &GltfImportSettings,
+        retain_pixels: bool,
+        skip_pixels_for: Option<&BTreeSet<(PathBuf, ColorSpace)>>,
+    ) -> Result<ImportedGltfAsset, ProtocolError> {
+        if mesh_index >= self.raw.meshes.len() {
+            return Err(gltf_err(
+                &self.source_gltf,
+                format!(
+                    "mesh index {mesh_index} out of range (meshes.len = {})",
+                    self.raw.meshes.len()
+                ),
+            ));
+        }
+
+        let mut ctx = GltfImportContext {
+            source_gltf: &self.source_gltf,
+            base_dir: &self.base_dir,
+            raw: &self.raw,
+            settings,
+            buffers: &mut self.buffers,
+            used_buffers: BTreeSet::new(),
+            png_cache: &mut self.png_cache,
+            cached_png_pixel_bytes: &mut self.cached_png_pixel_bytes,
+            png_decode_calls: &mut self.png_decode_calls,
+            retain_pixels,
+            skip_pixels_for,
+            texture_lookup: BTreeMap::new(),
+            imported_textures: Vec::new(),
+            material_lookup: BTreeMap::new(),
+            imported_materials: Vec::new(),
+            image_dependencies: BTreeMap::new(),
+        };
+
+        let mut acc = SceneGeomAccumulator::new();
+        ctx.import_mesh_at_node(0, mesh_index, Mat4d::IDENTITY, &mut acc)?;
+
+        if acc.primitives.is_empty() || acc.vertices.is_empty() || acc.indices.is_empty() {
+            return Err(gltf_err(
+                &self.source_gltf,
+                format!("meshes[{mesh_index}] produced no triangle geometry"),
+            ));
+        }
+
+        Ok(ctx.finish_asset(self.gltf_sha256.clone(), self.gltf_disk_bytes, acc))
+    }
+}
+
 struct GltfImportContext<'a> {
     source_gltf: &'a Path,
     base_dir: &'a Path,
     raw: &'a RawGltf,
     settings: &'a GltfImportSettings,
-    buffers: BTreeMap<usize, LoadedBuffer>,
+    buffers: &'a mut BTreeMap<usize, LoadedBuffer>,
+    used_buffers: BTreeSet<usize>,
+    png_cache: &'a mut BTreeMap<PathBuf, CachedPngEntry>,
+    cached_png_pixel_bytes: &'a mut u64,
+    png_decode_calls: &'a mut usize,
+    retain_pixels: bool,
+    skip_pixels_for: Option<&'a BTreeSet<(PathBuf, ColorSpace)>>,
     /// Decoded pixels are independent of texture slot and sampler choice.
     texture_lookup: BTreeMap<(PathBuf, ColorSpace), usize>,
     imported_textures: Vec<ImportedGltfTexture>,
@@ -1427,7 +1679,69 @@ struct GltfImportContext<'a> {
 }
 
 impl<'a> GltfImportContext<'a> {
+    fn finish_asset(
+        self,
+        gltf_sha256: String,
+        gltf_disk_bytes: u64,
+        acc: SceneGeomAccumulator,
+    ) -> ImportedGltfAsset {
+        let mut local_bounds = acc.primitives[0].local_bounds;
+        for prim in acc.primitives.iter().skip(1) {
+            local_bounds = merge_bounds(local_bounds, prim.local_bounds);
+        }
+
+        let mut dependencies = vec![ImportedGltfDependency {
+            kind: "gltf".to_string(),
+            uri: self
+                .source_gltf
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("asset.gltf")
+                .to_string(),
+            path: self.source_gltf.to_path_buf(),
+            sha256: gltf_sha256,
+            disk_bytes: gltf_disk_bytes,
+        }];
+
+        let mut seen_buf_paths = BTreeSet::new();
+        for buf_idx in &self.used_buffers {
+            if let Some(buf) = self.buffers.get(buf_idx) {
+                if seen_buf_paths.insert(buf.path.clone()) {
+                    dependencies.push(ImportedGltfDependency {
+                        kind: "gltf_buffer".to_string(),
+                        uri: buf.uri.clone(),
+                        path: buf.path.clone(),
+                        sha256: buf.sha256.clone(),
+                        disk_bytes: buf.bytes.len() as u64,
+                    });
+                }
+            }
+        }
+        for img_dep in self.image_dependencies.into_values() {
+            dependencies.push(img_dep);
+        }
+        dependencies.sort_by(|a, b| (&a.kind, &a.uri, &a.path).cmp(&(&b.kind, &b.uri, &b.path)));
+
+        let geometry = ImportedGltfGeometry {
+            vertices: acc.vertices,
+            indices: acc.indices,
+            primitives: acc.primitives,
+            local_bounds,
+        };
+
+        ImportedGltfAsset {
+            source_gltf: self.source_gltf.to_path_buf(),
+            import_settings: self.settings.clone(),
+            geometry,
+            local_bounds,
+            materials: self.imported_materials,
+            textures: self.imported_textures,
+            dependencies,
+        }
+    }
+
     fn load_buffer(&mut self, buf_idx: usize) -> Result<(), ProtocolError> {
+        self.used_buffers.insert(buf_idx);
         if self.buffers.contains_key(&buf_idx) {
             return Ok(());
         }
@@ -2129,16 +2443,97 @@ impl<'a> GltfImportContext<'a> {
         if let Some(&slot) = self.texture_lookup.get(&key) {
             return Ok((slot, sampler));
         }
-        let decoded = decode_png_rgba8(&resolved_path).map_err(|e| {
-            ProtocolError::new(
-                e.code,
-                format!(
-                    "glTF '{}' images[{img_idx}] ('{uri}'): {}",
-                    source_gltf.display(),
-                    e.message
-                ),
-            )
-        })?;
+
+        let need_pixels =
+            self.retain_pixels && !self.skip_pixels_for.is_some_and(|set| set.contains(&key));
+
+        let (width, height, disk_bytes, decoded_bytes, source_sha256, rgba8_pixels) =
+            if let Some(cached) = self.png_cache.get(&resolved_path) {
+                if !need_pixels {
+                    (
+                        cached.width,
+                        cached.height,
+                        cached.disk_bytes,
+                        cached.decoded_bytes,
+                        cached.source_sha256.clone(),
+                        Vec::new(),
+                    )
+                } else if let Some(ref px) = cached.rgba8_pixels {
+                    (
+                        cached.width,
+                        cached.height,
+                        cached.disk_bytes,
+                        cached.decoded_bytes,
+                        cached.source_sha256.clone(),
+                        px.clone(),
+                    )
+                } else {
+                    let decoded = decode_png_rgba8(&resolved_path).map_err(|e| {
+                        ProtocolError::new(
+                            e.code,
+                            format!(
+                                "glTF '{}' images[{img_idx}] ('{uri}'): {}",
+                                source_gltf.display(),
+                                e.message
+                            ),
+                        )
+                    })?;
+                    *self.png_decode_calls += 1;
+                    (
+                        decoded.width,
+                        decoded.height,
+                        decoded.disk_bytes,
+                        decoded.decoded_bytes,
+                        decoded.source_sha256,
+                        decoded.rgba8_pixels,
+                    )
+                }
+            } else {
+                let decoded = decode_png_rgba8(&resolved_path).map_err(|e| {
+                    ProtocolError::new(
+                        e.code,
+                        format!(
+                            "glTF '{}' images[{img_idx}] ('{uri}'): {}",
+                            source_gltf.display(),
+                            e.message
+                        ),
+                    )
+                })?;
+                *self.png_decode_calls += 1;
+                let cached_pixels = if need_pixels
+                    && *self.cached_png_pixel_bytes + decoded.decoded_bytes
+                        <= PNG_PIXEL_CACHE_BUDGET_BYTES
+                {
+                    *self.cached_png_pixel_bytes += decoded.decoded_bytes;
+                    Some(decoded.rgba8_pixels.clone())
+                } else {
+                    None
+                };
+                self.png_cache.insert(
+                    resolved_path.clone(),
+                    CachedPngEntry {
+                        width: decoded.width,
+                        height: decoded.height,
+                        disk_bytes: decoded.disk_bytes,
+                        decoded_bytes: decoded.decoded_bytes,
+                        source_sha256: decoded.source_sha256.clone(),
+                        rgba8_pixels: cached_pixels,
+                    },
+                );
+                let out_pixels = if need_pixels {
+                    decoded.rgba8_pixels
+                } else {
+                    Vec::new()
+                };
+                (
+                    decoded.width,
+                    decoded.height,
+                    decoded.disk_bytes,
+                    decoded.decoded_bytes,
+                    decoded.source_sha256,
+                    out_pixels,
+                )
+            };
 
         self.image_dependencies
             .entry(resolved_path.clone())
@@ -2146,8 +2541,8 @@ impl<'a> GltfImportContext<'a> {
                 kind: "gltf_image".to_string(),
                 uri: uri.to_string(),
                 path: resolved_path.clone(),
-                sha256: decoded.source_sha256.clone(),
-                disk_bytes: decoded.disk_bytes,
+                sha256: source_sha256.clone(),
+                disk_bytes,
             });
 
         let pixel_format = match color_space {
@@ -2161,15 +2556,15 @@ impl<'a> GltfImportContext<'a> {
             gltf_image_index: img_idx,
             uri: uri.to_string(),
             resolved_path,
-            width: decoded.width,
-            height: decoded.height,
+            width,
+            height,
             color_space,
             pixel_format,
             sampler,
-            source_png_disk_bytes: decoded.disk_bytes,
-            decoded_bytes: decoded.decoded_bytes,
-            source_sha256: decoded.source_sha256,
-            rgba8_pixels: decoded.rgba8_pixels,
+            source_png_disk_bytes: disk_bytes,
+            decoded_bytes,
+            source_sha256,
+            rgba8_pixels,
         });
         self.texture_lookup.insert(key, slot);
         Ok((slot, sampler))
@@ -3134,26 +3529,7 @@ fn merge_bounds(a: Aabb64, b: Aabb64) -> Aabb64 {
     }
 }
 
-/// Import a local static glTF 2.0 (`.gltf` + external `.bin` + optional external `.png`)
-/// using default [`GltfImportSettings`].
-pub fn import_gltf_static(gltf_path: &Path) -> Result<ImportedGltfAsset, ProtocolError> {
-    import_gltf_static_with_settings(gltf_path, &GltfImportSettings::default())
-}
-
-/// Import a local static glTF 2.0 (`.gltf` + external `.bin` + optional external `.png`)
-/// with explicit [`GltfImportSettings`].
-pub fn import_gltf_static_with_settings(
-    gltf_path: &Path,
-    settings: &GltfImportSettings,
-) -> Result<ImportedGltfAsset, ProtocolError> {
-    let raw_bytes = fs::read(gltf_path)
-        .map_err(|e| gltf_io_err(gltf_path, format!("failed to read glTF file: {e}")))?;
-    let gltf_sha256 = sha256_hex(&raw_bytes);
-    let gltf_disk_bytes = raw_bytes.len() as u64;
-
-    let raw: RawGltf = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| gltf_err(gltf_path, format!("invalid glTF JSON: {e}")))?;
-
+fn validate_raw_gltf_root(gltf_path: &Path, raw: &RawGltf) -> Result<(), ProtocolError> {
     if raw.asset.version != "2.0" {
         return Err(gltf_err(
             gltf_path,
@@ -3242,8 +3618,11 @@ pub fn import_gltf_static_with_settings(
     // Optional keyframe `animations` (e.g. lantern wind sway in BistroExterior) are ignored
     // by the static importer, which bakes the canonical rest pose from the node hierarchy.
     let _ = &raw.animations;
+    Ok(())
+}
 
-    let scene_idx = match raw.scene {
+fn resolve_default_scene_index(gltf_path: &Path, raw: &RawGltf) -> Result<usize, ProtocolError> {
+    match raw.scene {
         Some(idx) => {
             if idx >= raw.scenes.len() {
                 return Err(gltf_err(
@@ -3254,109 +3633,42 @@ pub fn import_gltf_static_with_settings(
                     ),
                 ));
             }
-            idx
+            Ok(idx)
         }
         None => match raw.scenes.len() {
-            0 => {
-                return Err(gltf_err(gltf_path, "glTF contains no scenes to import"));
-            }
-            1 => 0,
-            n => {
-                return Err(gltf_err(
-                    gltf_path,
-                    format!("glTF defines {n} scenes without a default `scene` index"),
-                ));
-            }
+            0 => Err(gltf_err(gltf_path, "glTF contains no scenes to import")),
+            1 => Ok(0),
+            n => Err(gltf_err(
+                gltf_path,
+                format!("glTF defines {n} scenes without a default `scene` index"),
+            )),
         },
-    };
-    let scene = &raw.scenes[scene_idx];
-    reject_extensions(
-        gltf_path,
-        &format!("scenes[{scene_idx}]"),
-        scene.extensions.as_ref(),
-    )?;
-    if scene.nodes.is_empty() {
-        return Err(gltf_err(
-            gltf_path,
-            format!("default scenes[{scene_idx}] contains no root nodes"),
-        ));
     }
+}
 
-    let base_dir = gltf_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut ctx = GltfImportContext {
-        source_gltf: gltf_path,
-        base_dir,
-        raw: &raw,
-        settings,
-        buffers: BTreeMap::new(),
-        texture_lookup: BTreeMap::new(),
-        imported_textures: Vec::new(),
-        material_lookup: BTreeMap::new(),
-        imported_materials: Vec::new(),
-        image_dependencies: BTreeMap::new(),
-    };
+/// Import a single glTF mesh (`meshes[mesh_index]`) in mesh-local space (`Mat4d::IDENTITY`)
+/// from an already-parsed [`ParsedGltfFile`], importing only the materials, textures, and
+/// buffers referenced by that mesh while sharing parsed JSON/`.bin`/PNG caches across calls.
+pub fn import_gltf_mesh_local(
+    parsed: &mut ParsedGltfFile,
+    mesh_index: usize,
+    settings: &GltfImportSettings,
+) -> Result<ImportedGltfAsset, ProtocolError> {
+    parsed.import_mesh_local(mesh_index, settings)
+}
 
-    let mut acc = SceneGeomAccumulator::new();
+/// Import a local static glTF 2.0 (`.gltf` + external `.bin` + optional external `.png`)
+/// using default [`GltfImportSettings`].
+pub fn import_gltf_static(gltf_path: &Path) -> Result<ImportedGltfAsset, ProtocolError> {
+    import_gltf_static_with_settings(gltf_path, &GltfImportSettings::default())
+}
 
-    for &root_node in &scene.nodes {
-        ctx.traverse_node(root_node, Mat4d::IDENTITY, &mut acc)?;
-    }
-
-    if acc.primitives.is_empty() || acc.vertices.is_empty() || acc.indices.is_empty() {
-        return Err(gltf_err(
-            gltf_path,
-            format!("default scenes[{scene_idx}] produced no triangle geometry"),
-        ));
-    }
-
-    let mut local_bounds = acc.primitives[0].local_bounds;
-    for prim in acc.primitives.iter().skip(1) {
-        local_bounds = merge_bounds(local_bounds, prim.local_bounds);
-    }
-
-    let mut dependencies = vec![ImportedGltfDependency {
-        kind: "gltf".to_string(),
-        uri: gltf_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("asset.gltf")
-            .to_string(),
-        path: gltf_path.to_path_buf(),
-        sha256: gltf_sha256,
-        disk_bytes: gltf_disk_bytes,
-    }];
-
-    let mut seen_buf_paths = BTreeSet::new();
-    for buf in ctx.buffers.values() {
-        if seen_buf_paths.insert(buf.path.clone()) {
-            dependencies.push(ImportedGltfDependency {
-                kind: "gltf_buffer".to_string(),
-                uri: buf.uri.clone(),
-                path: buf.path.clone(),
-                sha256: buf.sha256.clone(),
-                disk_bytes: buf.bytes.len() as u64,
-            });
-        }
-    }
-    for img_dep in ctx.image_dependencies.into_values() {
-        dependencies.push(img_dep);
-    }
-    dependencies.sort_by(|a, b| (&a.kind, &a.uri, &a.path).cmp(&(&b.kind, &b.uri, &b.path)));
-
-    let geometry = ImportedGltfGeometry {
-        vertices: acc.vertices,
-        indices: acc.indices,
-        primitives: acc.primitives,
-        local_bounds,
-    };
-
-    Ok(ImportedGltfAsset {
-        source_gltf: gltf_path.to_path_buf(),
-        import_settings: settings.clone(),
-        geometry,
-        local_bounds,
-        materials: ctx.imported_materials,
-        textures: ctx.imported_textures,
-        dependencies,
-    })
+/// Import a local static glTF 2.0 (`.gltf` + external `.bin` + optional external `.png`)
+/// with explicit [`GltfImportSettings`].
+pub fn import_gltf_static_with_settings(
+    gltf_path: &Path,
+    settings: &GltfImportSettings,
+) -> Result<ImportedGltfAsset, ProtocolError> {
+    let mut parsed = ParsedGltfFile::open(gltf_path)?;
+    parsed.import_default_scene(settings)
 }

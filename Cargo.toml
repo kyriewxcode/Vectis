@@ -35,6 +35,7 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 vectis-render = { path = "crates/vectis-render" }
 clap = { version = "4.5", features = ["derive"] }
+exr = "1.73"
 kdl = "6.3"
 png = "0.17"
 serde = { version = "1.0", features = ["derive"] }

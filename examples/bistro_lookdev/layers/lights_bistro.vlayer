@@ -1,0 +1,534 @@
+// Vectis V0.5 M25 Amazon Lumberyard Bistro Dusk Local Lights Layer
+// Generated deterministically by tools/gen_v05_emerald_world.py from real BistroExterior_no_blend.gltf lamp coordinates (metric scale 0.625).
+// 34 local lights: 16 Parisian streetlamps, 5 hanging canopy lanterns, 10 facade/doorway spots, 3 upper eaves spots.
+// Layered non-destructively over untouched V0.4 layers/base_bistro.vlayer via world_dusk_lights.vworld.
+schema_version 1
+
+light "bistro_streetlamp_01" {
+    kind "spot"
+    position x=-13.3995 y=3.6782 z=1.213
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_02" {
+    kind "spot"
+    position x=-9.6527 y=4.0534 z=2.0882
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_03" {
+    kind "spot"
+    position x=-17.2581 y=3.6782 z=-3.786
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_04" {
+    kind "spot"
+    position x=-4.3333 y=4.0484 z=-4.1902
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_05" {
+    kind "spot"
+    position x=-11.9367 y=3.6782 z=-9.6188
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_06" {
+    kind "spot"
+    position x=-8.4324 y=3.7049 z=-11.4138
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_07" {
+    kind "spot"
+    position x=-20.1702 y=3.6782 z=-7.188
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_08" {
+    kind "spot"
+    position x=-2.0878 y=4.0534 z=4.6513
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_09" {
+    kind "spot"
+    position x=-17.7306 y=3.6814 z=-14.9419
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_10" {
+    kind "spot"
+    position x=-1.7561 y=4.0534 z=10.0408
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_11" {
+    kind "spot"
+    position x=-24.5858 y=3.6649 z=-11.8091
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_12" {
+    kind "spot"
+    position x=-2.1213 y=3.8678 z=-18.2826
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_13" {
+    kind "spot"
+    position x=-20.8192 y=4.0534 z=-18.2396
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_14" {
+    kind "spot"
+    position x=7.8149 y=4.0534 z=8.6596
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_15" {
+    kind "spot"
+    position x=-28.5147 y=2.9351 z=-17.1942
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_streetlamp_16" {
+    kind "spot"
+    position x=3.7343 y=4.0534 z=-21.2588
+    color r=1.0 g=0.72 b=0.35
+    intensity 380.0
+    range 18.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 40.0
+    outer_cone_deg 72.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_lantern_01" {
+    kind "point"
+    position x=-1.1108 y=2.4051 z=-4.7236
+    color r=1.0 g=0.64 b=0.24
+    intensity 110.0
+    range 9.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_lantern_02" {
+    kind "point"
+    position x=-0.0259 y=2.3742 z=-7.2468
+    color r=1.0 g=0.64 b=0.24
+    intensity 110.0
+    range 9.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_lantern_03" {
+    kind "point"
+    position x=1.7698 y=2.4062 z=2.1798
+    color r=1.0 g=0.64 b=0.24
+    intensity 110.0
+    range 9.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_lantern_04" {
+    kind "point"
+    position x=4.541 y=2.4033 z=3.2763
+    color r=1.0 g=0.64 b=0.24
+    intensity 110.0
+    range 9.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_lantern_05" {
+    kind "point"
+    position x=7.2916 y=2.3818 z=4.1702
+    color r=1.0 g=0.64 b=0.24
+    intensity 110.0
+    range 9.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_01" {
+    kind "spot"
+    position x=-1.7899 y=2.5633 z=-2.2231
+    color r=1.0 g=0.76 b=0.42
+    intensity 200.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #true
+    shadow_bias 0.003
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_02" {
+    kind "spot"
+    position x=-1.1755 y=4.0019 z=-4.2604
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_03" {
+    kind "spot"
+    position x=-0.4262 y=2.5774 z=0.7678
+    color r=1.0 g=0.76 b=0.42
+    intensity 200.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #true
+    shadow_bias 0.003
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_04" {
+    kind "spot"
+    position x=-0.0661 y=4.0019 z=-6.318
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_05" {
+    kind "spot"
+    position x=0.9516 y=4.0019 z=-8.2056
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_06" {
+    kind "spot"
+    position x=1.3187 y=4.0019 z=1.896
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_07" {
+    kind "spot"
+    position x=2.1219 y=4.0019 z=-10.3762
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_08" {
+    kind "spot"
+    position x=3.6133 y=4.0019 z=2.799
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_09" {
+    kind "spot"
+    position x=5.6075 y=4.0019 z=3.5878
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_canopy_spot_10" {
+    kind "spot"
+    position x=7.7812 y=4.0019 z=4.4475
+    color r=1.0 g=0.76 b=0.42
+    intensity 160.0
+    range 12.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 30.0
+    outer_cone_deg 58.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.06
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_eaves_spot_01" {
+    kind "spot"
+    position x=-15.9976 y=8.5677 z=-2.0483
+    color r=1.0 g=0.8 b=0.5
+    intensity 450.0
+    range 24.0
+    direction x=0.905464 y=-0.422702 z=0.038196
+    inner_cone_deg 28.0
+    outer_cone_deg 52.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_eaves_spot_02" {
+    kind "spot"
+    position x=-12.2816 y=8.5506 z=2.2299
+    color r=1.0 g=0.8 b=0.5
+    intensity 450.0
+    range 24.0
+    direction x=0.793937 y=-0.517563 z=-0.319049
+    inner_cone_deg 28.0
+    outer_cone_deg 52.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "bistro_exterior"
+}
+
+light "bistro_eaves_spot_03" {
+    kind "spot"
+    position x=-18.2498 y=8.5697 z=-5.8175
+    color r=1.0 g=0.8 b=0.5
+    intensity 450.0
+    range 24.0
+    direction x=0.898543 y=-0.357638 z=0.254392
+    inner_cone_deg 28.0
+    outer_cone_deg 52.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "bistro_exterior"
+}

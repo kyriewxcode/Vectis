@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod format;
 pub mod gltf_import;
+mod kdl_lights;
 pub mod kdl_parse;
 mod kdl_physics;
 pub mod residency;
@@ -26,24 +27,24 @@ pub use assets::{
     TEXTURE_ARTIFACT_VERSION, UNIT_BOX_LOCAL_BOUNDS,
 };
 pub use format::{
-    chunk_key, compute_logic_hash, compute_logic_hash_v2, load_baked_chunk, load_provenance_index,
-    load_world_manifest, BakedChunk, ChunkStaticInstance, CrossChunkRef, DependencyEntry,
-    DeterministicRng, LatestRevisionPointer, ProvenanceIndex, SharedMeshAsset, WorldManifest,
-    CHUNK_FORMAT_VERSION,
+    chunk_key, compute_logic_hash, compute_logic_hash_v2, compute_logic_hash_v3, load_baked_chunk,
+    load_provenance_index, load_world_manifest, BakedChunk, ChunkStaticInstance, CrossChunkRef,
+    DependencyEntry, DeterministicRng, LatestRevisionPointer, ProvenanceIndex, SharedMeshAsset,
+    WorldManifest, CHUNK_FORMAT_VERSION,
 };
 pub use gltf_import::{
-    decode_png_bytes_rgba8, decode_png_rgba8, import_gltf_static, import_gltf_static_with_settings,
-    AlphaMode, ColorSpace, DecodedPng, GltfImportSettings, GltfVertex, ImportedGltfAsset,
-    ImportedGltfDependency, ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture,
-    ImportedMaterialTextureRef, ImportedPrimitive, TextureMagFilter, TextureMinFilter,
-    TexturePixelFormat, TextureSamplerDesc, TextureWrap, GLTF_IMPORTER_VERSION,
-    GLTF_VERTEX_STRIDE_BYTES,
+    decode_png_bytes_rgba8, decode_png_rgba8, import_gltf_mesh_local, import_gltf_static,
+    import_gltf_static_with_settings, AlphaMode, ColorSpace, DecodedPng, GltfImportSettings,
+    GltfVertex, ImportedGltfAsset, ImportedGltfDependency, ImportedGltfGeometry,
+    ImportedGltfMaterial, ImportedGltfTexture, ImportedMaterialTextureRef, ImportedPrimitive,
+    ParsedGltfFile, TextureMagFilter, TextureMinFilter, TexturePixelFormat, TextureSamplerDesc,
+    TextureWrap, GLTF_IMPORTER_VERSION, GLTF_VERTEX_STRIDE_BYTES,
 };
 pub use kdl_parse::{
-    load_and_merge_world, load_and_merge_world_with_assets, sha256_hex, validate_world,
-    validate_world_with_settings, validation_report_to_error, LineIndex, MergedEntity, MergedWorld,
-    MergedWorldGlobals, ResolvedWorldAsset, SourceFileDigest, WORLD_GLOBAL_KEY,
-    WORLD_SCHEMA_VERSION,
+    load_and_merge_world, load_and_merge_world_with_assets, parse_and_merge_kdl_world, sha256_hex,
+    validate_world, validate_world_with_settings, validation_report_to_error, LineIndex,
+    MergedEntity, MergedWorld, MergedWorldGlobals, ResolvedWorldAsset, SourceFileDigest,
+    WORLD_GLOBAL_KEY, WORLD_SCHEMA_VERSION,
 };
 pub use residency::{
     compute_shared_mesh_bytes, compute_shared_mesh_hash, decode_shared_mesh_bytes,

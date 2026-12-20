@@ -132,6 +132,7 @@ impl Appearance {
             fxaa: self.fxaa.then_some(true),
             hdri_path: self.hdri.as_ref().map(|p| p.to_string_lossy().into_owned()),
             extra_channels: self.extra_channels.clone(),
+            ..Default::default()
         }
     }
 }

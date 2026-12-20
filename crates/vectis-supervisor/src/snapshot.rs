@@ -831,6 +831,7 @@ pub fn pick_snapshot(req: &PickRequest) -> Result<PickResult, ProtocolError> {
             provenance: None,
             source_stale: false,
             material_provenance: None,
+            light_provenance: None,
         });
     }
 
@@ -897,6 +898,7 @@ pub fn pick_snapshot(req: &PickRequest) -> Result<PickResult, ProtocolError> {
         provenance,
         source_stale,
         material_provenance,
+        light_provenance: None,
     })
 }
 
@@ -977,6 +979,7 @@ pub(crate) fn inspect_selected(
             chunk_size: snapshot.chunk_size,
             units: "meters".to_string(),
             sun_angle_deg: snapshot.sun_angle_deg,
+            sun_angular_radius_deg: None,
             physics: (!snapshot.timings_ms.physics.is_default())
                 .then(|| snapshot.timings_ms.physics.clone()),
         };
@@ -1002,6 +1005,7 @@ pub(crate) fn inspect_selected(
         world_revision: snapshot.world_revision,
         resident_chunks: snapshot.resident_chunks,
         entities,
+        lights: Vec::new(),
         world_globals,
     })
 }

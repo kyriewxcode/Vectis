@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 use vectis_math::{Aabb64, ChunkCoord, DVec3, Quat};
 use vectis_protocol::{
     identity_rotation_xyzw, is_identity_rotation, EntityInitialParams, EntityPhysicsSpec,
-    ErrorCode, PhysicsBackendKind, PhysicsBodyKind, PhysicsBodyState, PhysicsConfig,
-    PhysicsContact, PhysicsWorldSpaceMode, ProtocolError, SnapshotEntityRecord, SourceLocation,
+    ErrorCode, LightKind, LocalLightSpec, PhysicsBackendKind, PhysicsBodyKind, PhysicsBodyState,
+    PhysicsConfig, PhysicsContact, PhysicsWorldSpaceMode, ProtocolError, SnapshotEntityRecord,
+    SourceLocation,
 };
 
 pub const CHUNK_FORMAT_VERSION: u32 = 1;
@@ -139,6 +140,12 @@ pub struct WorldManifest {
     /// Optional world-level physics defaults authored in `.vworld` (omitted when absent for V0.2 compat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics: Option<PhysicsConfig>,
+    /// Effective local lights sorted ascending by `light_id` (omitted when empty for V0.1–V0.4 compat).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lights: Vec<LocalLightSpec>,
+    /// Optional authored sun angular half-radius in degrees for soft solar shadows (omitted when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_angular_radius_deg: Option<f64>,
 }
 
 /// Persisted field provenance index (`revisions/<world_revision>/provenance.json`).
@@ -387,15 +394,16 @@ fn body_kind_tag(kind: PhysicsBodyKind) -> u8 {
     }
 }
 
-/// Versioned deterministic logic hash (V0.3):
-///
-/// - When physics is disabled, all entity rotations are identity, and no runtime physics state or
-///   contacts exist, delegates directly to [`compute_logic_hash`] (`VECTIS_LOGIC_HASH_V1`) so all
-///   V0.1 and V0.2 worlds preserve bit-for-bit identical logic hashes.
-/// - Otherwise hashes under `VECTIS_LOGIC_HASH_V2`, incorporating canonicalized entity rotations,
-///   physics configuration, runtime rigid-body velocities/flags/contacts, and sorted contact pairs.
+fn light_kind_tag(kind: LightKind) -> u8 {
+    match kind {
+        LightKind::Point => 0,
+        LightKind::Spot => 1,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn compute_logic_hash_v2(
+fn hash_v2_state_payload(
+    hasher: &mut Sha256,
     tick: u64,
     rng_state: u64,
     chunk_size: f64,
@@ -406,25 +414,7 @@ pub fn compute_logic_hash_v2(
     physics_config: &PhysicsConfig,
     entity_physics: &BTreeMap<String, PhysicsBodyState>,
     physics_contacts: &[PhysicsContact],
-) -> String {
-    let all_rotations_identity = entity_rotations.values().all(is_identity_rotation);
-    if !physics_config.enabled
-        && all_rotations_identity
-        && entity_physics.is_empty()
-        && physics_contacts.is_empty()
-    {
-        return compute_logic_hash(
-            tick,
-            rng_state,
-            chunk_size,
-            sun_angle_deg,
-            resident_chunks,
-            entities,
-        );
-    }
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"VECTIS_LOGIC_HASH_V2");
+) {
     hasher.update(tick.to_le_bytes());
     hasher.update(rng_state.to_le_bytes());
     hasher.update(canonical_f64_bits(chunk_size));
@@ -558,6 +548,172 @@ pub fn compute_logic_hash_v2(
         hasher.update(canonical_f64_bits(c.normal.z));
         hasher.update(canonical_f64_bits(c.penetration_depth));
         hasher.update(canonical_f64_bits(c.normal_impulse));
+    }
+}
+
+/// Versioned deterministic logic hash (V0.3):
+///
+/// - When physics is disabled, all entity rotations are identity, and no runtime physics state or
+///   contacts exist, delegates directly to [`compute_logic_hash`] (`VECTIS_LOGIC_HASH_V1`) so all
+///   V0.1 and V0.2 worlds preserve bit-for-bit identical logic hashes.
+/// - Otherwise hashes under `VECTIS_LOGIC_HASH_V2`, incorporating canonicalized entity rotations,
+///   physics configuration, runtime rigid-body velocities/flags/contacts, and sorted contact pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_logic_hash_v2(
+    tick: u64,
+    rng_state: u64,
+    chunk_size: f64,
+    sun_angle_deg: [f64; 2],
+    resident_chunks: &[ChunkCoord],
+    entities: &[SnapshotEntityRecord],
+    entity_rotations: &BTreeMap<String, [f64; 4]>,
+    physics_config: &PhysicsConfig,
+    entity_physics: &BTreeMap<String, PhysicsBodyState>,
+    physics_contacts: &[PhysicsContact],
+) -> String {
+    let all_rotations_identity = entity_rotations.values().all(is_identity_rotation);
+    if !physics_config.enabled
+        && all_rotations_identity
+        && entity_physics.is_empty()
+        && physics_contacts.is_empty()
+    {
+        return compute_logic_hash(
+            tick,
+            rng_state,
+            chunk_size,
+            sun_angle_deg,
+            resident_chunks,
+            entities,
+        );
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_LOGIC_HASH_V2");
+    hash_v2_state_payload(
+        &mut hasher,
+        tick,
+        rng_state,
+        chunk_size,
+        sun_angle_deg,
+        resident_chunks,
+        entities,
+        entity_rotations,
+        physics_config,
+        entity_physics,
+        physics_contacts,
+    );
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Versioned deterministic logic hash (V0.5 / M25):
+///
+/// - When `lights.is_empty()`, delegates directly to [`compute_logic_hash_v2`] so all V0.1–V0.4
+///   worlds without local lights preserve bit-for-bit identical logic hashes.
+/// - When local lights are present, domain-separates under `VECTIS_LOGIC_HASH_V3` and hashes
+///   all V2 canonical state plus every `LocalLightSpec` field sorted deterministically by `light_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_logic_hash_v3(
+    tick: u64,
+    rng_state: u64,
+    chunk_size: f64,
+    sun_angle_deg: [f64; 2],
+    resident_chunks: &[ChunkCoord],
+    entities: &[SnapshotEntityRecord],
+    entity_rotations: &BTreeMap<String, [f64; 4]>,
+    physics_config: &PhysicsConfig,
+    entity_physics: &BTreeMap<String, PhysicsBodyState>,
+    physics_contacts: &[PhysicsContact],
+    lights: &[LocalLightSpec],
+) -> String {
+    if lights.is_empty() {
+        return compute_logic_hash_v2(
+            tick,
+            rng_state,
+            chunk_size,
+            sun_angle_deg,
+            resident_chunks,
+            entities,
+            entity_rotations,
+            physics_config,
+            entity_physics,
+            physics_contacts,
+        );
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_LOGIC_HASH_V3");
+    hash_v2_state_payload(
+        &mut hasher,
+        tick,
+        rng_state,
+        chunk_size,
+        sun_angle_deg,
+        resident_chunks,
+        entities,
+        entity_rotations,
+        physics_config,
+        entity_physics,
+        physics_contacts,
+    );
+
+    let mut sorted_lights: Vec<&LocalLightSpec> = lights.iter().collect();
+    sorted_lights.sort_by(|a, b| a.light_id.cmp(&b.light_id));
+    hasher.update((sorted_lights.len() as u64).to_le_bytes());
+    for light in sorted_lights {
+        hasher.update((light.light_id.len() as u64).to_le_bytes());
+        hasher.update(light.light_id.as_bytes());
+        hasher.update([light_kind_tag(light.kind)]);
+        hasher.update(canonical_f64_bits(light.position.x));
+        hasher.update(canonical_f64_bits(light.position.y));
+        hasher.update(canonical_f64_bits(light.position.z));
+        hasher.update(light.home_chunk.x.to_le_bytes());
+        hasher.update(light.home_chunk.z.to_le_bytes());
+        hasher.update(canonical_f32_bits(light.color[0]));
+        hasher.update(canonical_f32_bits(light.color[1]));
+        hasher.update(canonical_f32_bits(light.color[2]));
+        hasher.update(canonical_f32_bits(light.intensity));
+        hasher.update(canonical_f32_bits(light.range));
+        match light.direction {
+            None => hasher.update([0u8]),
+            Some(dir) => {
+                hasher.update([1u8]);
+                hasher.update(canonical_f32_bits(dir[0]));
+                hasher.update(canonical_f32_bits(dir[1]));
+                hasher.update(canonical_f32_bits(dir[2]));
+            }
+        }
+        match light.inner_cone_deg {
+            None => hasher.update([0u8]),
+            Some(v) => {
+                hasher.update([1u8]);
+                hasher.update(canonical_f32_bits(v));
+            }
+        }
+        match light.outer_cone_deg {
+            None => hasher.update([0u8]),
+            Some(v) => {
+                hasher.update([1u8]);
+                hasher.update(canonical_f32_bits(v));
+            }
+        }
+        hasher.update([u8::from(light.cast_shadows), u8::from(light.enabled)]);
+        hasher.update(canonical_f32_bits(light.shadow_bias));
+        hasher.update(canonical_f32_bits(light.source_radius));
+        match light.fixture_entity.as_deref() {
+            None => hasher.update([0u8]),
+            Some(eid) => {
+                hasher.update([1u8]);
+                hasher.update((eid.len() as u64).to_le_bytes());
+                hasher.update(eid.as_bytes());
+            }
+        }
     }
 
     let digest = hasher.finalize();

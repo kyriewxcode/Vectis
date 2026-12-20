@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "resolution": [
+    1920,
+    1080
+  ],
+  "m28_lamp_ground_pick": {
+    "view": "dusk_lamppost_closeup",
+    "width": 1920,
+    "height": 1080,
+    "x": 840,
+    "y": 950,
+    "entity_id": "es_park_parkgrass_2_001",
+    "node_name": "ParkGrass_2",
+    "expected_material_name": "trampled_sand",
+    "expected_submesh_index": 0,
+    "world_hit_xyz": [
+      -36.548504,
+      0.0,
+      49.237815
+    ],
+    "ray_origin": [
+      -38.4,
+      2.0,
+      62.0
+    ],
+    "ray_direction": [
+      0.141878,
+      -0.153257,
+      -0.977948
+    ],
+    "distance_m": 13.05,
+    "uniform_patch_verified_px": 9,
+    "grass_highpoly_clearance_m": 1.209,
+    "dominant_local_light_id": "es_lamp_plaza_01",
+    "dominant_fixture_entity": "es_park_light_lamppost_5_024",
+    "dominant_light_position": [
+      -34.1133,
+      4.4778,
+      53.3984
+    ],
+    "dominant_light_screen_px": [
+      1228.26,
+      434.58
+    ],
+    "dominant_light_depth_m": 9.656,
+    "dominant_light_distance_m": 6.5796,
+    "expected_shadow_factor": 1.0,
+    "expected_clean": {
+      "layer": "lights_dusk",
+      "intensity": 420.0,
+      "color": [
+        1.0,
+        0.72,
+        0.34
+      ],
+      "range": 18.0,
+      "dominant_share": 0.757319,
+      "top_contributors": [
+        {
+          "light_id": "es_lamp_plaza_01",
+          "distance_m": 6.5796,
+          "shadow_factor": 1.0,
+          "irradiance_rgb": [
+            6.368907,
+            4.585613,
+            2.165428
+          ],
+          "contribution_share": 0.757319
+        },
+        {
+          "light_id": "es_lamp_plaza_02",
+          "distance_m": 8.6106,
+          "shadow_factor": 1.0,
+          "irradiance_rgb": [
+            2.060311,
+            1.462821,
+            0.6593
+          ],
+          "contribution_share": 0.242189
+        },
+        {
+          "light_id": "es_lamp_plaza_24",
+          "distance_m": 15.5818,
+          "shadow_factor": 1.0,
+          "irradiance_rgb": [
+            0.004186,
+            0.002972,
+            0.00134
+          ],
+          "contribution_share": 0.000492
+        },
+        {
+          "light_id": "es_lamp_plaza_08",
+          "distance_m": 15.2987,
+          "shadow_factor": 0.0,
+          "irradiance_rgb": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "contribution_share": 0.0
+        }
+      ]
+    },
+    "expected_fault": {
+      "layer": "m28_lamp_fault_override",
+      "intensity": 2500.0,
+      "color": [
+        0.1,
+        1.0,
+        0.15
+      ],
+      "range": 18.0,
+      "dominant_share": 0.948604,
+      "top_contributors": [
+        {
+          "light_id": "es_lamp_plaza_01",
+          "distance_m": 6.5796,
+          "shadow_factor": 1.0,
+          "irradiance_rgb": [
+            3.791016,
+            37.910158,
+            5.686524
+          ],
+          "contribution_share": 0.948604
+        },
+        {
+          "light_id": "es_lamp_plaza_02",
+          "distance_m": 8.6106,
+          "shadow_factor": 1.0,
+          "irradiance_rgb": [
+            2.060311,
+            1.462821,
+            0.6593
+          ],
+          "contribution_share": 0.051292
+        },
+        {
+          "light_id": "es_lamp_plaza_24",
+          "distance_m": 15.5818,
+          "shadow_factor": 1.0,
+          "irradiance_rgb": [
+            0.004186,
+            0.002972,
+            0.00134
+          ],
+          "contribution_share": 0.000104
+        },
+        {
+          "light_id": "es_lamp_plaza_08",
+          "distance_m": 15.2987,
+          "shadow_factor": 0.0,
+          "irradiance_rgb": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "contribution_share": 0.0
+        }
+      ]
+    }
+  },
+  "m28_lamppost_fixture_pick": {
+    "view": "dusk_lamppost_closeup",
+    "width": 1920,
+    "height": 1080,
+    "x": 1260,
+    "y": 880,
+    "entity_id": "es_park_light_lamppost_5_024",
+    "node_name": "Light_Lamppost_5",
+    "expected_material_name": "Painted_Metal1",
+    "world_hit_xyz": [
+      -34.055057,
+      1.052895,
+      53.521787
+    ],
+    "distance_m": 9.5737,
+    "associated_light_id": "es_lamp_plaza_01"
+  },
+  "spatial_queries": [
+    {
+      "kind": "region",
+      "description": "Park inner plaza surrounding es_lamp_plaza_01 (Light_Lamppost_5) and White_Oak_13",
+      "region": {
+        "min": {
+          "x": -46.0,
+          "y": -0.5,
+          "z": 40.0
+        },
+        "max": {
+          "x": -30.0,
+          "y": 6.0,
+          "z": 58.0
+        }
+      }
+    },
+    {
+      "kind": "region",
+      "description": "Central 4-way intersection & Sheleg Tower base",
+      "region": {
+        "min": {
+          "x": -18.0,
+          "y": -1.0,
+          "z": -18.0
+        },
+        "max": {
+          "x": 18.0,
+          "y": 12.0,
+          "z": 18.0
+        }
+      }
+    }
+  ]
+}

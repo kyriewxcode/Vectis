@@ -1,0 +1,15 @@
+// Vectis V0.5 M25 Bistro Exterior + Street-Corner LookDev Dusk Local Lights World
+// Generated deterministically by tools/gen_v05_emerald_world.py.
+// Reuses untouched V0.4 layers/base_bistro.vlayer and layers 34 real Parisian streetlamps/lanterns on top.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=222.0 elevation=-6.0
+}
+
+layers {
+    layer "base_bistro" path="layers/base_bistro.vlayer"
+    layer "lights_bistro" path="layers/lights_bistro.vlayer"
+}

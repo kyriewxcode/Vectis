@@ -10,30 +10,32 @@ pub use shaders::{load_m1_shaders, load_world_shader, M1Shaders};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use vectis_math::{Aabb64, ChunkCoord};
-use vectis_protocol::{ErrorCode, ProtocolError, WorldBuildReport, WorldBuildRequest};
+use vectis_protocol::{
+    ErrorCode, LightKind, LocalLightSpec, ProtocolError, WorldBuildReport, WorldBuildRequest,
+    WorldValidateReport, WorldValidationIssue,
+};
 use vectis_world::{
     build_submesh_material_sources, chunk_key, compute_bake_format_versions_hash,
     compute_import_config_hash, compute_shared_mesh_hash, encode_geometry_binary,
-    encode_shared_mesh_binary, load_and_merge_world_with_assets, load_and_validate_shared_mesh,
-    load_provenance_index, load_world_manifest, sha256_hex, shared_mesh_path,
+    encode_shared_mesh_binary, load_and_validate_shared_mesh, load_provenance_index,
+    load_world_manifest, parse_and_merge_kdl_world, sha256_hex, shared_mesh_path,
     validate_baked_chunk_header, validation_report_to_error, BakedChunk, ChunkStaticInstance,
     CrossChunkRef, DependencyEntry, LatestRevisionPointer, MergedWorld, ProvenanceIndex,
-    ResolvedWorldAsset, SharedMeshAsset, SubmeshMaterialSourceInfo, WorldManifest,
-    CHUNK_FORMAT_VERSION,
+    SharedMeshAsset, SubmeshMaterialSourceInfo, WorldManifest, CHUNK_FORMAT_VERSION,
 };
 
 pub use vectis_world::{
-    asset_catalog_path, classify_world_asset, compute_geometry_hash, compute_material_hash,
-    compute_texture_hash, decode_geometry_bytes, decode_png_bytes_rgba8, decode_png_rgba8,
-    decode_shared_mesh_bytes, home_chunk_for_aabb, import_gltf_static,
-    import_gltf_static_with_settings, load_and_validate_geometry_asset,
+    asset_catalog_path, classify_world_asset, compute_geometry_hash, compute_logic_hash_v3,
+    compute_material_hash, compute_texture_hash, decode_geometry_bytes, decode_png_bytes_rgba8,
+    decode_png_rgba8, decode_shared_mesh_bytes, home_chunk_for_aabb, import_gltf_mesh_local,
+    import_gltf_static, import_gltf_static_with_settings, load_and_validate_geometry_asset,
     load_and_validate_material_asset, load_and_validate_texture_asset, load_asset_catalog,
     shared_geometry_path, shared_material_path, shared_texture_meta_path,
     shared_texture_pixels_path, texture_slot_channel_roles, transform_local_bounds_to_world,
@@ -42,10 +44,10 @@ pub use vectis_world::{
     GltfImportSettings, GltfVertex, ImportedGltfAsset, ImportedGltfDependency,
     ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture, ImportedMaterialTextureRef,
     ImportedPrimitive, LoadedCatalogAsset, LoadedGeometryAsset, LoadedTextureAsset, MaterialAsset,
-    MaterialHashParams, MaterialTextureBinding, SharedAssetCache, SharedAssetCacheStats,
-    TextureArtifactRefEntry, TextureAsset, TextureMagFilter, TextureMinFilter, TexturePixelFormat,
-    TextureSamplerDesc, TextureSlotSourceInfo, TextureWrap, WorldAssetKind,
-    ASSET_CATALOG_FORMAT_VERSION, GEOMETRY_ARTIFACT_VERSION, GEOMETRY_BINARY_MAGIC,
+    MaterialHashParams, MaterialTextureBinding, ParsedGltfFile, SharedAssetCache,
+    SharedAssetCacheStats, TextureArtifactRefEntry, TextureAsset, TextureMagFilter,
+    TextureMinFilter, TexturePixelFormat, TextureSamplerDesc, TextureSlotSourceInfo, TextureWrap,
+    WorldAssetKind, ASSET_CATALOG_FORMAT_VERSION, GEOMETRY_ARTIFACT_VERSION, GEOMETRY_BINARY_MAGIC,
     GLTF_IMPORTER_VERSION, GLTF_VERTEX_STRIDE_BYTES, MATERIAL_ARTIFACT_VERSION,
     SHARED_MESH_BINARY_MAGIC, SHARED_MESH_BINARY_VERSION, TEXTURE_ARTIFACT_VERSION,
     UNIT_BOX_LOCAL_BOUNDS,
@@ -228,12 +230,20 @@ fn file_disk_bytes(path: &Path) -> Result<u64, ProtocolError> {
     })
 }
 
+const STAGED_TEXTURE_PIXEL_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+
+enum StagedTexturePixels {
+    InMemory(Vec<u8>),
+    ReDecodeFrom(PathBuf),
+}
+
 #[derive(Default)]
 struct StagedArtifacts {
     meshes: BTreeMap<String, SharedMeshAsset>,
     geometries: BTreeMap<String, GeometryAsset>,
     materials: BTreeMap<String, MaterialAsset>,
-    textures: BTreeMap<String, (TextureAsset, Vec<u8>)>,
+    textures: BTreeMap<String, (TextureAsset, StagedTexturePixels)>,
+    in_memory_texture_bytes: usize,
 }
 
 #[derive(Default)]
@@ -262,6 +272,22 @@ fn stage_imported_gltf(
     Vec<String>,
     Vec<SubmeshMaterialSourceInfo>,
 ) {
+    let mut known_tex_hashes = BTreeMap::new();
+    stage_imported_gltf_dedup(imported, import_settings, staged, &mut known_tex_hashes)
+}
+
+fn stage_imported_gltf_dedup(
+    imported: &ImportedGltfAsset,
+    import_settings: &GltfImportSettings,
+    staged: &mut StagedArtifacts,
+    known_tex_hashes: &mut BTreeMap<(PathBuf, ColorSpace), String>,
+) -> (
+    String,
+    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<SubmeshMaterialSourceInfo>,
+) {
     let geom = GeometryAsset::from_imported_geometry(&imported.geometry, import_settings);
     let geometry_hash = geom.geometry_hash.clone();
     let shared_mesh = geom.to_shared_mesh_asset(&format!("geometry:{geometry_hash}"));
@@ -278,12 +304,26 @@ fn stage_imported_gltf(
 
     let mut imported_tex_hashes = Vec::with_capacity(imported.textures.len());
     for tex in &imported.textures {
-        let tex_asset = TextureAsset::from_imported(tex);
-        let thash = tex_asset.texture_hash.clone();
-        staged
-            .textures
-            .entry(thash.clone())
-            .or_insert_with(|| (tex_asset, tex.rgba8_pixels.clone()));
+        let tex_key = (tex.resolved_path.clone(), tex.color_space);
+        let thash = if let Some(existing) = known_tex_hashes.get(&tex_key) {
+            existing.clone()
+        } else {
+            let tex_asset = TextureAsset::from_imported(tex);
+            let h = tex_asset.texture_hash.clone();
+            if !staged.textures.contains_key(&h) {
+                let pixels = if staged.in_memory_texture_bytes + tex.rgba8_pixels.len()
+                    <= STAGED_TEXTURE_PIXEL_BUDGET_BYTES
+                {
+                    staged.in_memory_texture_bytes += tex.rgba8_pixels.len();
+                    StagedTexturePixels::InMemory(tex.rgba8_pixels.clone())
+                } else {
+                    StagedTexturePixels::ReDecodeFrom(tex.resolved_path.clone())
+                };
+                staged.textures.insert(h.clone(), (tex_asset, pixels));
+            }
+            known_tex_hashes.insert(tex_key, h.clone());
+            h
+        };
         imported_tex_hashes.push(thash);
     }
 
@@ -327,7 +367,7 @@ fn write_staged_artifacts(
     let mut stats = ArtifactWriteStats::default();
 
     // 1. Textures (`.rgba8` pixel payload + `.vtex` metadata)
-    for (tex_hash, (tex_meta, rgba8_pixels)) in &staged.textures {
+    for (tex_hash, (tex_meta, pixel_source)) in &staged.textures {
         let meta_path = shared_texture_meta_path(build_dir, tex_hash);
         let pixels_path = shared_texture_pixels_path(build_dir, tex_hash);
         let (meta_disk, pixels_disk) =
@@ -342,10 +382,30 @@ fn write_staged_artifacts(
                         format!("serialize texture metadata '{tex_hash}' failed: {e}"),
                     )
                 })?;
-                write_atomic_bytes(&pixels_path, rgba8_pixels)?;
+                let pixels_len = match pixel_source {
+                    StagedTexturePixels::InMemory(rgba8_pixels) => {
+                        write_atomic_bytes(&pixels_path, rgba8_pixels)?;
+                        rgba8_pixels.len() as u64
+                    }
+                    StagedTexturePixels::ReDecodeFrom(src_path) => {
+                        let decoded = decode_png_rgba8(src_path)?;
+                        let actual_sha = sha256_hex(&decoded.rgba8_pixels);
+                        if actual_sha != tex_meta.pixels_sha256 {
+                            return Err(ProtocolError::new(
+                                ErrorCode::VerificationFailed,
+                                format!(
+                                    "texture '{}' changed on disk during bake",
+                                    src_path.display()
+                                ),
+                            ));
+                        }
+                        write_atomic_bytes(&pixels_path, &decoded.rgba8_pixels)?;
+                        decoded.rgba8_pixels.len() as u64
+                    }
+                };
                 write_atomic_bytes(&meta_path, &meta_bytes)?;
                 stats.textures_written += 1;
-                (meta_bytes.len() as u64, rgba8_pixels.len() as u64)
+                (meta_bytes.len() as u64, pixels_len)
             };
 
         stats.catalog_textures.insert(
@@ -492,9 +552,118 @@ pub fn bake_gltf_artifacts(
     })
 }
 
+fn sha256_file_streaming(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
+}
+
+fn hash_files_parallel(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<String>> {
+    if paths.len() < 4 {
+        return paths
+            .iter()
+            .map(|p| (p.clone(), sha256_file_streaming(p)))
+            .collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(paths.len());
+    let chunk_size = paths.len().div_ceil(threads);
+    let mut out = BTreeMap::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| (p.clone(), sha256_file_streaming(p)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(part) = h.join() {
+                for (p, digest) in part {
+                    out.insert(p, digest);
+                }
+            }
+        }
+    });
+    out
+}
+
+fn prev_artifacts_present_on_disk(
+    build_dir: &Path,
+    prev_catalog: &AssetCatalogManifest,
+    binding: &AssetBindingRecord,
+) -> bool {
+    let Some(geom_ref) = prev_catalog.geometries.get(&binding.geometry_hash) else {
+        return false;
+    };
+    if fs::metadata(shared_geometry_path(build_dir, &binding.geometry_hash))
+        .ok()
+        .is_none_or(|m| !m.is_file() || m.len() != geom_ref.disk_bytes)
+    {
+        return false;
+    }
+    if fs::metadata(shared_mesh_path(build_dir, &binding.shared_mesh_hash))
+        .ok()
+        .is_none_or(|m| !m.is_file() || m.len() == 0)
+    {
+        return false;
+    }
+    for mat_hash in &binding.submesh_materials {
+        let Some(mat_ref) = prev_catalog.materials.get(mat_hash) else {
+            return false;
+        };
+        if fs::metadata(shared_material_path(build_dir, mat_hash))
+            .ok()
+            .is_none_or(|m| !m.is_file() || m.len() != mat_ref.disk_bytes)
+        {
+            return false;
+        }
+    }
+    for tex_hash in &binding.texture_hashes {
+        let Some(tex_ref) = prev_catalog.textures.get(tex_hash) else {
+            return false;
+        };
+        let meta_len = fs::metadata(shared_texture_meta_path(build_dir, tex_hash))
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        let pixels_len = fs::metadata(shared_texture_pixels_path(build_dir, tex_hash))
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        match (meta_len, pixels_len) {
+            (Some(ml), Some(pl))
+                if ml + pl == tex_ref.artifact_disk_bytes && pl == tex_ref.decoded_bytes => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn verify_revision_before_publish(
     build_dir: &Path,
     world_revision: &str,
+    prev_verified: Option<(&WorldManifest, &AssetCatalogManifest)>,
 ) -> Result<(), ProtocolError> {
     let manifest = load_world_manifest(build_dir, Some(world_revision))?;
     if manifest.world_revision != world_revision {
@@ -528,31 +697,85 @@ fn verify_revision_before_publish(
         load_world_shader(build_dir, &manifest, &program.name)?;
     }
 
+    let prev_shared_mesh_hashes: BTreeSet<&str> = prev_verified
+        .map(|(pm, _)| pm.shared_meshes.values().map(String::as_str).collect())
+        .unwrap_or_default();
+
     // Verify all unique shared meshes, geometries, materials, and textures on disk.
+    // Artifacts already verified in `prev_verified` whose on-disk existence & byte length
+    // remain unchanged take a fast stat check; all new/modified artifacts undergo full validation.
     let mut verified_meshes = BTreeSet::new();
     for mesh_hash in manifest.shared_meshes.values() {
         if verified_meshes.insert(mesh_hash.clone()) {
-            load_and_validate_shared_mesh(build_dir, mesh_hash)?;
+            let fast_ok = prev_shared_mesh_hashes.contains(mesh_hash.as_str())
+                && fs::metadata(shared_mesh_path(build_dir, mesh_hash))
+                    .ok()
+                    .is_some_and(|m| m.is_file() && m.len() > 0);
+            if !fast_ok {
+                load_and_validate_shared_mesh(build_dir, mesh_hash)?;
+            }
         }
     }
 
-    for geom_hash in catalog.geometries.keys() {
-        load_and_validate_geometry_asset(build_dir, geom_hash)?;
+    for (geom_hash, entry) in &catalog.geometries {
+        let fast_ok = prev_verified.is_some_and(|(_, pc)| {
+            pc.geometries
+                .get(geom_hash)
+                .is_some_and(|pe| pe.disk_bytes == entry.disk_bytes)
+                && fs::metadata(shared_geometry_path(build_dir, geom_hash))
+                    .ok()
+                    .is_some_and(|m| m.is_file() && m.len() == entry.disk_bytes)
+        });
+        if !fast_ok {
+            load_and_validate_geometry_asset(build_dir, geom_hash)?;
+        }
     }
-    for tex_hash in catalog.textures.keys() {
-        load_and_validate_texture_asset(build_dir, tex_hash)?;
+    for (tex_hash, entry) in &catalog.textures {
+        let fast_ok = prev_verified.is_some_and(|(_, pc)| {
+            pc.textures.get(tex_hash).is_some_and(|pe| {
+                pe.artifact_disk_bytes == entry.artifact_disk_bytes
+                    && pe.decoded_bytes == entry.decoded_bytes
+            }) && {
+                let meta_len = fs::metadata(shared_texture_meta_path(build_dir, tex_hash))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                let pixels_len = fs::metadata(shared_texture_pixels_path(build_dir, tex_hash))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                matches!(
+                    (meta_len, pixels_len),
+                    (Some(ml), Some(pl))
+                        if ml + pl == entry.artifact_disk_bytes && pl == entry.decoded_bytes
+                )
+            }
+        });
+        if !fast_ok {
+            load_and_validate_texture_asset(build_dir, tex_hash)?;
+        }
     }
-    for mat_hash in catalog.materials.keys() {
-        let (mat, _) = load_and_validate_material_asset(build_dir, mat_hash)?;
-        for (slot_name, tb) in mat.all_texture_bindings() {
-            if !catalog.textures.contains_key(&tb.texture_hash) {
-                return Err(ProtocolError::new(
-                    ErrorCode::VerificationFailed,
-                    format!(
-                        "material '{mat_hash}' slot '{slot_name}' references undeclared texture '{}' in catalog '{world_revision}'",
-                        tb.texture_hash
-                    ),
-                ));
+    for (mat_hash, entry) in &catalog.materials {
+        let fast_ok = prev_verified.is_some_and(|(_, pc)| {
+            pc.materials
+                .get(mat_hash)
+                .is_some_and(|pe| pe.disk_bytes == entry.disk_bytes)
+                && fs::metadata(shared_material_path(build_dir, mat_hash))
+                    .ok()
+                    .is_some_and(|m| m.is_file() && m.len() == entry.disk_bytes)
+        });
+        if !fast_ok {
+            let (mat, _) = load_and_validate_material_asset(build_dir, mat_hash)?;
+            for (slot_name, tb) in mat.all_texture_bindings() {
+                if !catalog.textures.contains_key(&tb.texture_hash) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::VerificationFailed,
+                        format!(
+                            "material '{mat_hash}' slot '{slot_name}' references undeclared texture '{}' in catalog '{world_revision}'",
+                            tb.texture_hash
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -654,6 +877,69 @@ fn verify_revision_before_publish(
     Ok(())
 }
 
+fn canonical_f64_bits(v: f64) -> [u8; 8] {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    norm.to_bits().to_le_bytes()
+}
+
+fn canonical_f32_bits(v: f32) -> [u8; 4] {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    norm.to_bits().to_le_bytes()
+}
+
+fn hash_local_light_for_revision(hasher: &mut Sha256, light: &LocalLightSpec) {
+    hasher.update((light.light_id.len() as u64).to_le_bytes());
+    hasher.update(light.light_id.as_bytes());
+    hasher.update([match light.kind {
+        LightKind::Point => 0u8,
+        LightKind::Spot => 1u8,
+    }]);
+    hasher.update(canonical_f64_bits(light.position.x));
+    hasher.update(canonical_f64_bits(light.position.y));
+    hasher.update(canonical_f64_bits(light.position.z));
+    hasher.update(light.home_chunk.x.to_le_bytes());
+    hasher.update(light.home_chunk.z.to_le_bytes());
+    for c in light.color {
+        hasher.update(canonical_f32_bits(c));
+    }
+    hasher.update(canonical_f32_bits(light.intensity));
+    hasher.update(canonical_f32_bits(light.range));
+    match light.direction {
+        None => hasher.update([0u8]),
+        Some(dir) => {
+            hasher.update([1u8]);
+            for c in dir {
+                hasher.update(canonical_f32_bits(c));
+            }
+        }
+    }
+    match light.inner_cone_deg {
+        None => hasher.update([0u8]),
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(canonical_f32_bits(v));
+        }
+    }
+    match light.outer_cone_deg {
+        None => hasher.update([0u8]),
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(canonical_f32_bits(v));
+        }
+    }
+    hasher.update([u8::from(light.cast_shadows), u8::from(light.enabled)]);
+    hasher.update(canonical_f32_bits(light.shadow_bias));
+    hasher.update(canonical_f32_bits(light.source_radius));
+    match light.fixture_entity.as_deref() {
+        None => hasher.update([0u8]),
+        Some(eid) => {
+            hasher.update([1u8]);
+            hasher.update((eid.len() as u64).to_le_bytes());
+            hasher.update(eid.as_bytes());
+        }
+    }
+}
+
 fn compute_world_revision(
     merged: &MergedWorld,
     dependencies: &[DependencyEntry],
@@ -665,10 +951,21 @@ fn compute_world_revision(
     hasher.update(merged.globals.chunk_size.to_bits().to_le_bytes());
     hasher.update(merged.globals.sun_angle_deg[0].to_bits().to_le_bytes());
     hasher.update(merged.globals.sun_angle_deg[1].to_bits().to_le_bytes());
+    if let Some(radius) = merged.globals.sun_angular_radius_deg {
+        hasher.update(b"VECTIS_SUN_ANGULAR_RADIUS_V1");
+        hasher.update(canonical_f64_bits(radius));
+    }
     if let Some(ref phys) = merged.globals.physics {
         hasher.update(b"VECTIS_WORLD_PHYSICS_V1");
         if let Ok(bytes) = serde_json::to_vec(phys) {
             hasher.update(bytes);
+        }
+    }
+    if !merged.lights.is_empty() {
+        hasher.update(b"VECTIS_WORLD_LIGHTS_V1");
+        hasher.update((merged.lights.len() as u64).to_le_bytes());
+        for light in merged.lights.values() {
+            hash_local_light_for_revision(&mut hasher, light);
         }
     }
     for dep in dependencies {
@@ -718,43 +1015,69 @@ pub fn build_with_publish_guard(
 ) -> Result<WorldBuildReport, ProtocolError> {
     let start = Instant::now();
 
-    // 1. Validate & merge KDL world and import all effective glTF assets strictly before
-    //    touching any files under `build_dir`.
-    let (merged, resolved_assets) =
-        load_and_merge_world_with_assets(&req.world_file, &opts.import_settings)
-            .map_err(|report| validation_report_to_error(&report))?;
+    // 1. Parse & validate KDL world (`.vworld` + `.vlayer` entities, lights, globals) strictly
+    //    before touching any files or creating directories under `build_dir`.
+    let mut merged =
+        parse_and_merge_kdl_world(&req.world_file).map_err(|r| validation_report_to_error(&r))?;
+    let world_dir = req.world_file.parent().unwrap_or_else(|| Path::new("."));
 
-    // Serialize publishers to this cache across CLI/MCP processes. The lock is
-    // released by the OS on worker termination. Never unlink the lock file, as
-    // that would let another publisher acquire a different file while we write.
-    fs::create_dir_all(&req.build_dir).map_err(|e| {
-        ProtocolError::new(ErrorCode::IoError, format!("create build directory: {e}"))
-    })?;
-    let writer = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(req.build_dir.join(".writer.lock"))
-        .map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("open build lock: {e}")))?;
-    writer
-        .lock()
-        .map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("acquire build lock: {e}")))?;
+    // Peek at previously published manifest & catalog (read-only; creates zero files/dirs) to
+    // enable incremental glTF/PNG/meshlet reuse when source files & settings are unchanged.
+    let pre_prev_manifest =
+        if !req.full_rebake && req.build_dir.join("latest_revision.json").is_file() {
+            load_world_manifest(&req.build_dir, None).ok()
+        } else {
+            None
+        };
+    let pre_prev_catalog = pre_prev_manifest
+        .as_ref()
+        .and_then(|pm| load_asset_catalog(&req.build_dir, &pm.world_revision).ok());
 
-    // 2. Load previous published manifest (if present) to compute incremental chunk diffs.
-    let prev_manifest = load_world_manifest(&req.build_dir, None).ok();
-    let previous_revision = prev_manifest.as_ref().map(|m| m.world_revision.clone());
-    let incremental = !req.full_rebake && prev_manifest.is_some();
+    let expected_import_hash = compute_import_config_hash(&opts.import_settings);
+    let expected_formats_hash = compute_bake_format_versions_hash();
+    let prev_fast_pair = pre_prev_manifest
+        .as_ref()
+        .zip(pre_prev_catalog.as_ref())
+        .filter(|(pm, pc)| {
+            !req.full_rebake
+                && pc.import_settings == opts.import_settings
+                && pc.importer_version == opts.import_settings.importer_version
+                && pm.dependencies.iter().any(|d| {
+                    d.kind == "import_config"
+                        && d.name == "gltf_import_settings"
+                        && d.sha256 == expected_import_hash
+                })
+                && pm.dependencies.iter().any(|d| {
+                    d.kind == "format_version"
+                        && d.name == "vectis_bake_formats"
+                        && d.sha256 == expected_formats_hash
+                })
+        });
 
-    // 3. Stage content-addressed geometries, shared meshes, materials, and textures.
+    let mut asset_users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (eid, entity) in &merged.entities {
+        asset_users
+            .entry(entity.asset.clone())
+            .or_default()
+            .push(eid.clone());
+    }
+
+    let mut issues: Vec<WorldValidationIssue> = Vec::new();
     let mut staged = StagedArtifacts::default();
     let mut shared_meshes = BTreeMap::new();
     let mut asset_bindings = BTreeMap::new();
+    let mut local_bounds_by_asset = BTreeMap::new();
     let mut gltf_source_deps: BTreeMap<(String, String), DependencyEntry> = BTreeMap::new();
+    let mut reused_catalog_geometries: BTreeMap<String, ArtifactRefEntry> = BTreeMap::new();
+    let mut reused_catalog_materials: BTreeMap<String, ArtifactRefEntry> = BTreeMap::new();
+    let mut reused_catalog_textures: BTreeMap<String, TextureArtifactRefEntry> = BTreeMap::new();
+    let mut reused_shared_mesh_hashes: BTreeSet<String> = BTreeSet::new();
 
-    for (asset_id, resolved) in &resolved_assets {
-        match resolved {
-            ResolvedWorldAsset::BuiltinBox | ResolvedWorldAsset::LegacyProxyBox => {
+    // Classify all effective asset IDs and separate glTF references for reuse check / grouped parse.
+    let mut gltf_refs: Vec<(String, PathBuf, Option<usize>)> = Vec::new();
+    for (asset_id, users) in &asset_users {
+        match classify_world_asset(world_dir, asset_id) {
+            Ok(WorldAssetKind::BuiltinBox) => {
                 let geom = GeometryAsset::unit_box(&opts.import_settings);
                 let geometry_hash = geom.geometry_hash.clone();
                 let mesh = build_unit_box_mesh("builtin:box");
@@ -773,11 +1096,12 @@ pub fn build_with_publish_guard(
                 staged.materials.entry(mat_hash.clone()).or_insert(mat);
 
                 shared_meshes.insert(asset_id.clone(), shared_mesh_hash.clone());
+                local_bounds_by_asset.insert(asset_id.clone(), UNIT_BOX_LOCAL_BOUNDS);
                 asset_bindings.insert(
                     asset_id.clone(),
                     AssetBindingRecord {
                         asset_id: asset_id.clone(),
-                        kind: resolved.kind_name().to_string(),
+                        kind: "builtin_box".to_string(),
                         geometry_hash,
                         shared_mesh_hash,
                         local_bounds: UNIT_BOX_LOCAL_BOUNDS,
@@ -793,53 +1117,385 @@ pub fn build_with_publish_guard(
                     },
                 );
             }
-            ResolvedWorldAsset::Gltf(imported) => {
-                let (
-                    geometry_hash,
-                    shared_mesh_hash,
-                    submesh_materials,
-                    texture_hashes,
-                    submesh_material_sources,
-                ) = stage_imported_gltf(imported, &opts.import_settings, &mut staged);
+            Ok(WorldAssetKind::LegacyProxyBox) => {
+                let geom = GeometryAsset::unit_box(&opts.import_settings);
+                let geometry_hash = geom.geometry_hash.clone();
+                let mesh = build_unit_box_mesh("builtin:box");
+                let shared_mesh_hash = mesh.mesh_hash.clone();
+                let mat = MaterialAsset::default_opaque();
+                let mat_hash = mat.material_hash.clone();
+
+                staged
+                    .geometries
+                    .entry(geometry_hash.clone())
+                    .or_insert(geom);
+                staged
+                    .meshes
+                    .entry(shared_mesh_hash.clone())
+                    .or_insert(mesh);
+                staged.materials.entry(mat_hash.clone()).or_insert(mat);
 
                 shared_meshes.insert(asset_id.clone(), shared_mesh_hash.clone());
+                local_bounds_by_asset.insert(asset_id.clone(), UNIT_BOX_LOCAL_BOUNDS);
                 asset_bindings.insert(
                     asset_id.clone(),
                     AssetBindingRecord {
                         asset_id: asset_id.clone(),
-                        kind: "gltf".to_string(),
+                        kind: "legacy_proxy_box".to_string(),
                         geometry_hash,
                         shared_mesh_hash,
-                        local_bounds: imported.local_bounds,
-                        submesh_materials,
-                        texture_hashes,
-                        submesh_material_sources,
+                        local_bounds: UNIT_BOX_LOCAL_BOUNDS,
+                        submesh_materials: vec![mat_hash.clone()],
+                        texture_hashes: Vec::new(),
+                        submesh_material_sources: vec![SubmeshMaterialSourceInfo {
+                            submesh_index: 0,
+                            gltf_material_index: None,
+                            material_name: Some("builtin_default_opaque".to_string()),
+                            material_hash: mat_hash,
+                            texture_slots: Vec::new(),
+                        }],
                     },
                 );
-
-                for dep in &imported.dependencies {
-                    let dep_name = if dep.kind == "gltf" {
-                        asset_id.clone()
-                    } else {
-                        format!("{asset_id}#{}", dep.uri)
-                    };
-                    gltf_source_deps
-                        .entry((dep.kind.clone(), dep_name.clone()))
-                        .or_insert_with(|| DependencyEntry {
-                            kind: dep.kind.clone(),
-                            name: dep_name,
-                            path: dep.path.clone(),
-                            sha256: dep.sha256.clone(),
-                        });
+            }
+            Ok(WorldAssetKind::Gltf { path, mesh_index }) => {
+                gltf_refs.push((asset_id.clone(), path, mesh_index));
+            }
+            Err(reason) => {
+                for eid in users {
+                    issues.push(WorldValidationIssue {
+                        code: "UNKNOWN_ASSET".to_string(),
+                        message: format!("entity '{eid}': {reason}"),
+                        location: merged
+                            .provenance
+                            .get(&(eid.clone(), "asset".to_string()))
+                            .cloned(),
+                    });
                 }
             }
         }
     }
 
+    // Incremental fast-path: verify source SHA-256 hashes in parallel for candidate glTF assets
+    // whose baked artifacts are already on disk from `prev_manifest` / `prev_catalog`.
+    let mut needs_import_groups: BTreeMap<PathBuf, Vec<(String, Option<usize>)>> = BTreeMap::new();
+    if let Some((pm, pc)) = prev_fast_pair {
+        let mut prev_asset_source_deps: BTreeMap<&str, Vec<&DependencyEntry>> = BTreeMap::new();
+        for dep in &pm.dependencies {
+            if dep.kind == "gltf" {
+                prev_asset_source_deps
+                    .entry(dep.name.as_str())
+                    .or_default()
+                    .push(dep);
+            } else if dep.kind == "gltf_buffer" || dep.kind == "gltf_image" {
+                if let Some((aid, _uri)) = dep.name.rsplit_once('#') {
+                    prev_asset_source_deps.entry(aid).or_default().push(dep);
+                }
+            }
+        }
+
+        let mut candidates: Vec<(String, PathBuf, Option<usize>)> = Vec::new();
+        let mut unique_source_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+        for (asset_id, gltf_path, mesh_index) in gltf_refs {
+            let can_candidate = pc
+                .assets
+                .get(&asset_id)
+                .filter(|b| prev_artifacts_present_on_disk(&req.build_dir, pc, b))
+                .is_some()
+                && prev_asset_source_deps
+                    .get(asset_id.as_str())
+                    .is_some_and(|deps| {
+                        deps.iter().any(|d| d.kind == "gltf" && d.path == gltf_path)
+                    });
+            if can_candidate {
+                if let Some(deps) = prev_asset_source_deps.get(asset_id.as_str()) {
+                    for d in deps {
+                        unique_source_paths.insert(d.path.clone());
+                    }
+                }
+                candidates.push((asset_id, gltf_path, mesh_index));
+            } else {
+                needs_import_groups
+                    .entry(gltf_path)
+                    .or_default()
+                    .push((asset_id, mesh_index));
+            }
+        }
+
+        let unique_vec: Vec<PathBuf> = unique_source_paths.into_iter().collect();
+        let computed_hashes = hash_files_parallel(&unique_vec);
+
+        for (asset_id, gltf_path, mesh_index) in candidates {
+            let deps = prev_asset_source_deps
+                .get(asset_id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let all_match = !deps.is_empty()
+                && deps.iter().all(|d| {
+                    computed_hashes.get(&d.path).and_then(|opt| opt.as_deref())
+                        == Some(d.sha256.as_str())
+                });
+            if all_match {
+                let binding = pc.assets[&asset_id].clone();
+                shared_meshes.insert(asset_id.clone(), binding.shared_mesh_hash.clone());
+                local_bounds_by_asset.insert(asset_id.clone(), binding.local_bounds);
+                reused_shared_mesh_hashes.insert(binding.shared_mesh_hash.clone());
+                if let Some(gref) = pc.geometries.get(&binding.geometry_hash) {
+                    reused_catalog_geometries
+                        .entry(binding.geometry_hash.clone())
+                        .or_insert_with(|| gref.clone());
+                }
+                for mhash in &binding.submesh_materials {
+                    if let Some(mref) = pc.materials.get(mhash) {
+                        reused_catalog_materials
+                            .entry(mhash.clone())
+                            .or_insert_with(|| mref.clone());
+                    }
+                }
+                for thash in &binding.texture_hashes {
+                    if let Some(tref) = pc.textures.get(thash) {
+                        reused_catalog_textures
+                            .entry(thash.clone())
+                            .or_insert_with(|| tref.clone());
+                    }
+                }
+                asset_bindings.insert(asset_id.clone(), binding);
+                for d in deps {
+                    gltf_source_deps
+                        .entry((d.kind.clone(), d.name.clone()))
+                        .or_insert_with(|| (*d).clone());
+                }
+            } else {
+                needs_import_groups
+                    .entry(gltf_path)
+                    .or_default()
+                    .push((asset_id, mesh_index));
+            }
+        }
+    } else {
+        for (asset_id, gltf_path, mesh_index) in gltf_refs {
+            needs_import_groups
+                .entry(gltf_path)
+                .or_default()
+                .push((asset_id, mesh_index));
+        }
+    }
+
+    // Import any new or modified glTF assets using one `ParsedGltfFile` per `.gltf` file
+    // and deduplicated PNG decoding across all `#mesh=<idx>` references.
+    let mut known_tex_hashes: BTreeMap<(PathBuf, ColorSpace), String> = BTreeMap::new();
+    let mut captured_tex_keys: BTreeSet<(PathBuf, ColorSpace)> = BTreeSet::new();
+
+    for (gltf_path, requests) in needs_import_groups {
+        if !gltf_path.is_file() {
+            for (asset_id, _) in &requests {
+                if let Some(users) = asset_users.get(asset_id) {
+                    for eid in users {
+                        issues.push(WorldValidationIssue {
+                            code: "ASSET_NOT_FOUND".to_string(),
+                            message: format!(
+                                "entity '{eid}' references missing glTF asset '{asset_id}' (resolved: {})",
+                                gltf_path.display()
+                            ),
+                            location: merged
+                                .provenance
+                                .get(&(eid.clone(), "asset".to_string()))
+                                .cloned(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut parsed = match ParsedGltfFile::open(&gltf_path) {
+            Ok(p) => p,
+            Err(err) => {
+                let code = if err.code == ErrorCode::IoError {
+                    "ASSET_DEPENDENCY_ERROR"
+                } else {
+                    "GLTF_IMPORT_ERROR"
+                };
+                for (asset_id, _) in &requests {
+                    if let Some(users) = asset_users.get(asset_id) {
+                        for eid in users {
+                            issues.push(WorldValidationIssue {
+                                code: code.to_string(),
+                                message: format!(
+                                    "entity '{eid}' asset '{asset_id}' failed to import: {}",
+                                    err.message
+                                ),
+                                location: merged
+                                    .provenance
+                                    .get(&(eid.clone(), "asset".to_string()))
+                                    .cloned(),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        for (asset_id, mesh_index) in requests {
+            let res = match mesh_index {
+                None => parsed.import_default_scene_skipping_pixels(
+                    &opts.import_settings,
+                    &captured_tex_keys,
+                ),
+                Some(idx) => parsed.import_mesh_local_skipping_pixels(
+                    idx,
+                    &opts.import_settings,
+                    &captured_tex_keys,
+                ),
+            };
+            match res {
+                Ok(imported) => {
+                    let (
+                        geometry_hash,
+                        shared_mesh_hash,
+                        submesh_materials,
+                        texture_hashes,
+                        submesh_material_sources,
+                    ) = stage_imported_gltf_dedup(
+                        &imported,
+                        &opts.import_settings,
+                        &mut staged,
+                        &mut known_tex_hashes,
+                    );
+                    for k in known_tex_hashes.keys() {
+                        captured_tex_keys.insert(k.clone());
+                    }
+
+                    shared_meshes.insert(asset_id.clone(), shared_mesh_hash.clone());
+                    local_bounds_by_asset.insert(asset_id.clone(), imported.local_bounds);
+                    asset_bindings.insert(
+                        asset_id.clone(),
+                        AssetBindingRecord {
+                            asset_id: asset_id.clone(),
+                            kind: "gltf".to_string(),
+                            geometry_hash,
+                            shared_mesh_hash,
+                            local_bounds: imported.local_bounds,
+                            submesh_materials,
+                            texture_hashes,
+                            submesh_material_sources,
+                        },
+                    );
+
+                    for dep in &imported.dependencies {
+                        let dep_name = if dep.kind == "gltf" {
+                            asset_id.clone()
+                        } else {
+                            format!("{asset_id}#{}", dep.uri)
+                        };
+                        gltf_source_deps
+                            .entry((dep.kind.clone(), dep_name.clone()))
+                            .or_insert_with(|| DependencyEntry {
+                                kind: dep.kind.clone(),
+                                name: dep_name,
+                                path: dep.path.clone(),
+                                sha256: dep.sha256.clone(),
+                            });
+                    }
+                }
+                Err(err) => {
+                    let code = if err.code == ErrorCode::IoError {
+                        "ASSET_DEPENDENCY_ERROR"
+                    } else {
+                        "GLTF_IMPORT_ERROR"
+                    };
+                    if let Some(users) = asset_users.get(&asset_id) {
+                        for eid in users {
+                            issues.push(WorldValidationIssue {
+                                code: code.to_string(),
+                                message: format!(
+                                    "entity '{eid}' asset '{asset_id}' failed to import: {}",
+                                    err.message
+                                ),
+                                location: merged
+                                    .provenance
+                                    .get(&(eid.clone(), "asset".to_string()))
+                                    .cloned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        let report = WorldValidateReport {
+            valid: false,
+            world_file: req.world_file.clone(),
+            schema_version: merged.globals.schema_version,
+            layers_checked: merged.layer_order.clone(),
+            entity_count: merged.entities.len(),
+            light_count: merged.lights.len(),
+            chunk_count: merged.all_chunks().len(),
+            issues,
+        };
+        return Err(validation_report_to_error(&report));
+    }
+
+    // Recompute every entity's world AABB & chunk ownership from effective asset local bounds.
+    merged.apply_asset_local_bounds(&local_bounds_by_asset);
+
+    // Serialize publishers to this cache across CLI/MCP processes. The lock is
+    // released by the OS on worker termination. Never unlink the lock file, as
+    // that would let another publisher acquire a different file while we write.
+    fs::create_dir_all(&req.build_dir).map_err(|e| {
+        ProtocolError::new(ErrorCode::IoError, format!("create build directory: {e}"))
+    })?;
+    let writer = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(req.build_dir.join(".writer.lock"))
+        .map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("open build lock: {e}")))?;
+    writer
+        .lock()
+        .map_err(|e| ProtocolError::new(ErrorCode::IoError, format!("acquire build lock: {e}")))?;
+
+    // 2. Load previous published manifest & catalog under lock for incremental chunk/meshlet diffs.
+    let prev_manifest = load_world_manifest(&req.build_dir, None).ok();
+    let prev_catalog = prev_manifest
+        .as_ref()
+        .and_then(|pm| load_asset_catalog(&req.build_dir, &pm.world_revision).ok());
+    let previous_revision = prev_manifest.as_ref().map(|m| m.world_revision.clone());
+    let incremental = !req.full_rebake && prev_manifest.is_some();
+
     let lod_dependencies = lod::bake(req, opts, &asset_bindings, &staged)?;
     // Write / reuse content-addressed shared artifacts on disk.
-    let artifact_stats =
+    let mut artifact_stats =
         write_staged_artifacts(&req.build_dir, req.full_rebake, opts.fail_at, &staged)?;
+
+    // Merge fast-path reused catalog artifacts and reuse statistics (deduplicated against `staged`).
+    for (ghash, entry) in reused_catalog_geometries {
+        if !artifact_stats.catalog_geometries.contains_key(&ghash) {
+            artifact_stats.geometries_reused += 1;
+            artifact_stats.catalog_geometries.insert(ghash, entry);
+        }
+    }
+    for (mhash, entry) in reused_catalog_materials {
+        if !artifact_stats.catalog_materials.contains_key(&mhash) {
+            artifact_stats.materials_reused += 1;
+            artifact_stats.catalog_materials.insert(mhash, entry);
+        }
+    }
+    for (thash, entry) in reused_catalog_textures {
+        if !artifact_stats.catalog_textures.contains_key(&thash) {
+            artifact_stats.textures_reused += 1;
+            artifact_stats.catalog_textures.insert(thash, entry);
+        }
+    }
+    for mesh_hash in reused_shared_mesh_hashes {
+        if !staged.meshes.contains_key(&mesh_hash) {
+            artifact_stats.shared_meshes_reused += 1;
+        }
+    }
 
     // 4. Partition merged entities into per-chunk static instance tables + cross-chunk refs.
     //    Chunks reference shared resources only (never inline mesh/material/texture payloads).
@@ -983,7 +1639,16 @@ pub fn build_with_publish_guard(
         .collect();
     dependencies.extend(gltf_source_deps.into_values());
     dependencies.extend(lod_dependencies);
-    meshlet::publish(&req.build_dir, &staged.geometries, &mut dependencies)?;
+    let required_geometries: BTreeSet<String> =
+        artifact_stats.catalog_geometries.keys().cloned().collect();
+    meshlet::publish(
+        &req.build_dir,
+        &staged.geometries,
+        &required_geometries,
+        prev_manifest.as_ref(),
+        req.full_rebake,
+        &mut dependencies,
+    )?;
     dependencies.push(DependencyEntry {
         kind: "import_config".to_string(),
         name: "gltf_import_settings".to_string(),
@@ -1071,6 +1736,7 @@ pub fn build_with_publish_guard(
     };
 
     let chunks_sorted: Vec<ChunkCoord> = chunk_map.keys().copied().collect();
+    let lights_sorted: Vec<LocalLightSpec> = merged.lights.values().cloned().collect();
     let manifest = WorldManifest {
         format_version: CHUNK_FORMAT_VERSION,
         world_revision: world_revision.clone(),
@@ -1086,6 +1752,8 @@ pub fn build_with_publish_guard(
         dependencies,
         provenance_file: prov_rel,
         physics: merged.globals.physics.clone(),
+        lights: lights_sorted,
+        sun_angular_radius_deg: merged.globals.sun_angular_radius_deg,
     };
 
     // 7. Write provenance, asset catalog, and manifest atomically into `revisions/<rev>/`.
@@ -1137,7 +1805,12 @@ pub fn build_with_publish_guard(
     // 8. Strictly verify EVERY artifact, catalog entry, chunk, and manifest on disk BEFORE
     //    atomically switching `latest_revision.json`.
     maybe_fail(opts.fail_at, BakeFailStage::VerifyArtifacts)?;
-    verify_revision_before_publish(&req.build_dir, &world_revision)?;
+    let prev_verified = if !req.full_rebake {
+        prev_manifest.as_ref().zip(prev_catalog.as_ref())
+    } else {
+        None
+    };
+    verify_revision_before_publish(&req.build_dir, &world_revision, prev_verified)?;
 
     // 9. Atomically flip `latest_revision.json` in place without deleting the old pointer first.
     maybe_fail(opts.fail_at, BakeFailStage::PublishLatestPointer)?;

@@ -1,0 +1,16 @@
+// Vectis V0.5 M24/M25 NVIDIA ORCA Emerald Square (Dusk) World
+// Generated deterministically by tools/gen_v05_emerald_world.py.
+// 1,030 instanced entities (KHR_materials_emissive_strength=5.0) + 148 calibrated physical local lights.
+// Sun elevation=-6.0 zeroes direct daylight so night_sky.hdr IBL + local lights drive the dusk look.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=138.48 elevation=-6.0
+}
+
+layers {
+    layer "base_dusk" path="layers/base_dusk.vlayer"
+    layer "lights_dusk" path="layers/lights_dusk.vlayer"
+}

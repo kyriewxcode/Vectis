@@ -1,0 +1,10 @@
+// Vectis V0.5 M28 Pre-seeded Local Light Fault Override Layer
+// Overrides ONLY es_lamp_plaza_01 (Park Light_Lamppost_5, visible in dusk_lamppost_closeup)
+// from warm golden 420 cd to harsh overexposed green 2500 cd.
+// Removing this override restores lights_dusk.vlayer with zero geometry/texture/chunk rewrites.
+schema_version 1
+
+override "es_lamp_plaza_01" {
+    intensity 2500.0
+    color r=0.10 g=1.00 b=0.15
+}

@@ -2235,6 +2235,7 @@ entity "stay_inside_a" {
             snapshot_root: snap_root.clone(),
             snapshot_id: s180.snapshot_id.clone(),
             entity_id: Some("falling_box".to_string()),
+            light_id: None,
             chunk: None,
             include_world_globals: false,
         })

@@ -1226,6 +1226,8 @@ mod tests {
                 .join(world_revision)
                 .join("provenance.json"),
             physics: None,
+            lights: Vec::new(),
+            sun_angular_radius_deg: None,
         }
     }
 

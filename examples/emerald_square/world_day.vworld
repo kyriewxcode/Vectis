@@ -1,0 +1,15 @@
+// Vectis V0.5 M24 NVIDIA ORCA Emerald Square (Day) World
+// Generated deterministically by tools/gen_v05_emerald_world.py.
+// 1,030 instanced entities referencing 159 unique meshes via EmeraldSquare_Day.gltf#mesh=<idx>.
+// Sun azimuth=138.48 elevation=48.31 matches EmeraldSquare_Day.fbx directional light.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=138.48 elevation=48.31
+}
+
+layers {
+    layer "base_day" path="layers/base_day.vlayer"
+}

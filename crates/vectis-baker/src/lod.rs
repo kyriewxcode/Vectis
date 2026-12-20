@@ -41,17 +41,33 @@ pub(super) fn bake(
         let Some(binding) = bindings.get(&name) else {
             continue;
         };
-        let detailed = &primary.geometries[&binding.geometry_hash];
+        let loaded_detailed;
+        let detailed = if let Some(g) = primary.geometries.get(&binding.geometry_hash) {
+            g
+        } else {
+            loaded_detailed =
+                load_and_validate_geometry_asset(&req.build_dir, &binding.geometry_hash)?;
+            &loaded_detailed.asset
+        };
         if near.asset != name || near.first_index != 0 || near.index_count != detailed.index_count {
             return Err(invalid(format!(
                 "lods.json near range disagrees with {name}"
             )));
         }
-        let WorldAssetKind::Gltf(src) = classify_world_asset(root, &far.asset).map_err(invalid)?
+        let WorldAssetKind::Gltf {
+            path: src,
+            mesh_index,
+        } = classify_world_asset(root, &far.asset).map_err(invalid)?
         else {
             return Err(invalid(format!("expected glTF LOD for {name}")));
         };
-        let imported = import_gltf_static_with_settings(&src, &opts.import_settings)?;
+        let imported = match mesh_index {
+            None => import_gltf_static_with_settings(&src, &opts.import_settings)?,
+            Some(idx) => {
+                let mut parsed = ParsedGltfFile::open(&src)?;
+                import_gltf_mesh_local(&mut parsed, idx, &opts.import_settings)?
+            }
+        };
         let simple =
             GeometryAsset::from_imported_geometry(&imported.geometry, &opts.import_settings);
         if far.first_index != 0

@@ -19,7 +19,8 @@ use crate::box_mrt::{
 };
 use crate::device::{set_d3d_name, Dx12Context};
 
-mod hdri;
+pub mod hdri;
+pub mod ibl;
 mod lighting;
 mod mesh;
 mod raytracing;

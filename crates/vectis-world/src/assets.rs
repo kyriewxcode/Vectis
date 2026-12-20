@@ -141,7 +141,13 @@ pub enum WorldAssetKind {
     /// compatibility with existing M2 residency tests that substitute custom `.vmesh` files.
     LegacyProxyBox,
     /// External local glTF 2.0 asset resolved relative to the `.vworld` root directory.
-    Gltf(PathBuf),
+    /// When `mesh_index` is `None`, imports the flattened default scene (V0.4 behavior).
+    /// When `mesh_index` is `Some(idx)` (from `path.gltf#mesh=<idx>`), imports only
+    /// `meshes[idx]` in local space (`Mat4d::IDENTITY`) for multi-node instancing (M24).
+    Gltf {
+        path: PathBuf,
+        mesh_index: Option<usize>,
+    },
 }
 
 fn is_legacy_proxy_asset_id(asset_id: &str) -> bool {
@@ -156,9 +162,11 @@ fn is_legacy_proxy_asset_id(asset_id: &str) -> bool {
 
 /// Classify a KDL `asset` value against `world_dir`.
 ///
-/// Preserves `"builtin:box"` and resolves relative `.gltf` paths against `world_dir`.
-/// Explicitly rejects unknown builtins, unknown URI schemes, unsupported file extensions,
-/// absolute paths, and arbitrary unknown names — never silently falling back to a box.
+/// Preserves `"builtin:box"` and resolves relative `.gltf` paths (with optional
+/// `#mesh=<u32>` fragment for M24 instancing) against `world_dir`.
+/// Explicitly rejects unknown builtins, unknown URI schemes, invalid fragments,
+/// unsupported file extensions, absolute paths, and arbitrary unknown names —
+/// never silently falling back to a box.
 pub fn classify_world_asset(world_dir: &Path, asset_id: &str) -> Result<WorldAssetKind, String> {
     if asset_id.is_empty() {
         return Err("asset identifier must not be empty".to_string());
@@ -177,17 +185,51 @@ pub fn classify_world_asset(world_dir: &Path, asset_id: &str) -> Result<WorldAss
     if asset_id.contains('\0') {
         return Err("asset path must not contain NUL byte".to_string());
     }
-    if asset_id.contains("://") || asset_id.contains(':') {
+
+    let (base_path, mesh_index) = match asset_id.split_once('#') {
+        None => (asset_id, None),
+        Some((path_part, frag)) => {
+            if path_part.is_empty() {
+                return Err(format!(
+                    "asset reference '{asset_id}' must specify a relative '.gltf' path before '#'"
+                ));
+            }
+            if frag.contains('#') {
+                return Err(format!(
+                    "invalid asset fragment in '{asset_id}' (expected single '#mesh=<u32>' fragment)"
+                ));
+            }
+            let Some(idx_str) = frag.strip_prefix("mesh=") else {
+                return Err(format!(
+                    "invalid asset fragment '#{frag}' in '{asset_id}' (expected '#mesh=<u32>')"
+                ));
+            };
+            if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid mesh index '{idx_str}' in '{asset_id}' (expected non-negative base-10 integer '#mesh=<u32>')"
+                ));
+            }
+            let idx_u32: u32 = idx_str
+                .parse()
+                .map_err(|_| format!("mesh index '{idx_str}' in '{asset_id}' exceeds u32 range"))?;
+            let idx = usize::try_from(idx_u32).map_err(|_| {
+                format!("mesh index '{idx_u32}' in '{asset_id}' exceeds platform usize")
+            })?;
+            (path_part, Some(idx))
+        }
+    };
+
+    if base_path.contains("://") || base_path.contains(':') {
         return Err(format!(
             "unknown or unsupported asset scheme '{asset_id}' (expected 'builtin:box' or a relative '.gltf' path)"
         ));
     }
-    if asset_id.starts_with('/') || asset_id.starts_with('\\') {
+    if base_path.starts_with('/') || base_path.starts_with('\\') {
         return Err(format!(
             "asset path '{asset_id}' must be relative to the world root directory"
         ));
     }
-    let rel = Path::new(asset_id);
+    let rel = Path::new(base_path);
     for comp in rel.components() {
         match comp {
             Component::Prefix(_) | Component::RootDir => {
@@ -207,7 +249,10 @@ pub fn classify_world_asset(world_dir: &Path, asset_id: &str) -> Result<WorldAss
             "unknown or unsupported asset '{asset_id}' (expected 'builtin:box' or a relative '.gltf' path)"
         ));
     }
-    Ok(WorldAssetKind::Gltf(world_dir.join(rel)))
+    Ok(WorldAssetKind::Gltf {
+        path: world_dir.join(rel),
+        mesh_index,
+    })
 }
 
 // -----------------------------------------------------------------------------

@@ -6,6 +6,8 @@
 
 pub mod history;
 pub use history::*;
+pub mod lighting;
+pub use lighting::*;
 pub mod m1;
 pub use m1::*;
 pub mod physics;

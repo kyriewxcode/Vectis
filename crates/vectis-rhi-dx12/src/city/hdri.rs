@@ -1,63 +1,204 @@
-//! Pure-Rust equirectangular HDRI loader (Radiance `.hdr` RGBE and `.png` fallback)
-//! with box-filter downsampling and full linear RGBA32F mip chain generation.
+//! Pure-Rust equirectangular HDRI loader (OpenEXR `.exr`, Radiance `.hdr` RGBE,
+//! and `.png` fallback) with energy-preserving 2x box-filter downsampling and
+//! full linear RGBA32F mip chain generation.
 use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
 
-const MAX_ENV_WIDTH: u32 = 1024;
-const MAX_ENV_HEIGHT: u32 = 512;
-const MAX_RADIANCE: f32 = 65_000.0;
+/// Maximum horizontal resolution retained in memory after energy-preserving box
+/// downsampling. Matches 1:1 equatorial texel density for a `512x512x6` cubemap.
+pub const MAX_ENV_WIDTH: u32 = 2048;
+/// Maximum vertical resolution retained in memory (`MAX_ENV_WIDTH / 2`).
+pub const MAX_ENV_HEIGHT: u32 = 1024;
+/// Upper radiance clamp kept strictly below IEEE-754 binary16 max finite (`65504.0`)
+/// so GPU `R16G16B16A16_FLOAT` cubemaps never overflow to `+Inf`.
+pub const MAX_RADIANCE: f32 = 65_000.0;
 
-pub(super) struct LoadedHdri {
+pub struct LoadedHdri {
     pub width: u32,
     pub height: u32,
     /// Full mip chain from level 0 (`width x height`) down to `1 x 1`, RGBA32F tightly packed.
     pub mips: Vec<(u32, u32, Vec<f32>)>,
 }
 
-pub(super) fn load_hdri(path: &Path) -> Result<LoadedHdri> {
+impl LoadedHdri {
+    /// Construct a `LoadedHdri` from tightly packed linear RGBA32F pixel data,
+    /// sanitizing non-finite/negative values, clamping radiance to `MAX_RADIANCE`,
+    /// downsampling to `MAX_ENV_WIDTH x MAX_ENV_HEIGHT` if needed, and building
+    /// the complete RGBA32F mip chain down to `1 x 1`.
+    pub fn from_rgba32f(width: u32, height: u32, mut rgba: Vec<f32>) -> Result<Self> {
+        ensure!(
+            width > 0 && height > 0 && width <= 16384 && height <= 16384,
+            "invalid HDRI dimensions {width}x{height}"
+        );
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .context("HDRI pixel buffer size overflow")?;
+        ensure!(
+            rgba.len() == expected_len,
+            "HDRI RGBA32F buffer length mismatch: got {}, expected {expected_len}",
+            rgba.len()
+        );
+
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = sanitize_radiance(px[0]);
+            px[1] = sanitize_radiance(px[1]);
+            px[2] = sanitize_radiance(px[2]);
+            px[3] = 1.0;
+        }
+
+        let (mut w, mut h) = (width, height);
+        // Energy-preserving 2x box downsample until within MAX_ENV_WIDTH x MAX_ENV_HEIGHT.
+        while w > MAX_ENV_WIDTH || h > MAX_ENV_HEIGHT {
+            let (nw, nh, next) = downsample_rgba32f(&rgba, w, h);
+            w = nw;
+            h = nh;
+            rgba = next;
+        }
+
+        let mut mips = Vec::new();
+        let (mut mw, mut mh) = (w, h);
+        let mut cur = rgba;
+        loop {
+            mips.push((mw, mh, cur));
+            if mw == 1 && mh == 1 {
+                break;
+            }
+            let prev = &mips.last().unwrap().2;
+            let (nw, nh, next) = downsample_rgba32f(prev, mw, mh);
+            mw = nw;
+            mh = nh;
+            cur = next;
+        }
+
+        Ok(Self {
+            width: w,
+            height: h,
+            mips,
+        })
+    }
+}
+
+#[inline]
+fn sanitize_radiance(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_RADIANCE)
+    } else {
+        0.0
+    }
+}
+
+pub fn load_hdri(path: &Path) -> Result<LoadedHdri> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let (mut w, mut h, mut rgba) = match ext.as_str() {
+    let (w, h, rgba) = match ext.as_str() {
+        "exr" => decode_openexr(path)?,
         "hdr" | "pic" => decode_radiance_hdr(path)?,
         "png" => decode_png_linear(path)?,
-        "exr" => bail!(
-            "compressed OpenEXR '{}' is not supported by the pure-Rust HDRI loader; convert to Radiance .hdr (e.g. san_giuseppe_bridge_4k.hdr)",
+        other => bail!(
+            "unsupported HDRI format '.{other}' for '{}'",
             path.display()
         ),
-        other => bail!("unsupported HDRI format '.{other}' for '{}'", path.display()),
+    };
+    LoadedHdri::from_rgba32f(w, h, rgba)
+}
+
+/// Pure-Rust OpenEXR decoder supporting NONE, RLE, ZIPS, ZIP, PIZ, PXR24, and B44
+/// compressions and F16/F32/U32 channels via the `exr` crate.
+pub fn decode_openexr(path: &Path) -> Result<(u32, u32, Vec<f32>)> {
+    use exr::prelude::*;
+
+    // Fast path: standard RGB/RGBA first layer (fills missing alpha with 1.0).
+    let rgba_result = read_first_rgba_layer_from_file(
+        path,
+        |resolution, _| {
+            let w = resolution.x();
+            let h = resolution.y();
+            (w, h, vec![0.0_f32; w * h * 4])
+        },
+        |buf, pos, (r, g, b, _a): (f32, f32, f32, f32)| {
+            let idx = (pos.y() * buf.0 + pos.x()) * 4;
+            buf.2[idx] = sanitize_radiance(r);
+            buf.2[idx + 1] = sanitize_radiance(g);
+            buf.2[idx + 2] = sanitize_radiance(b);
+            buf.2[idx + 3] = 1.0;
+        },
+    );
+
+    if let Ok(image) = rgba_result {
+        let (w, h, pixels) = image.layer_data.channel_data.pixels;
+        ensure!(
+            w > 0 && h > 0 && w <= 16384 && h <= 16384,
+            "invalid OpenEXR dimensions {w}x{h} in '{}'",
+            path.display()
+        );
+        return Ok((w as u32, h as u32, pixels));
+    }
+
+    // Fallback for single-channel luminance (`Y`) or non-standard channel naming.
+    let image = read_first_flat_layer_from_file(path)
+        .with_context(|| format!("decode OpenEXR '{}'", path.display()))?;
+    let size = image.layer_data.size;
+    let (w, h) = (size.x(), size.y());
+    ensure!(
+        w > 0 && h > 0 && w <= 16384 && h <= 16384,
+        "invalid OpenEXR dimensions {w}x{h} in '{}'",
+        path.display()
+    );
+
+    let channels = &image.layer_data.channel_data.list;
+    let find_channel = |targets: &[&str]| {
+        channels.iter().find(|ch| {
+            let name = ch.name.to_string();
+            let leaf = name.rsplit('.').next().unwrap_or(&name);
+            targets.iter().any(|t| leaf.eq_ignore_ascii_case(t))
+        })
     };
 
-    // Energy-preserving 2x box downsample until within MAX_ENV_WIDTH x MAX_ENV_HEIGHT.
-    while w > MAX_ENV_WIDTH || h > MAX_ENV_HEIGHT {
-        let (nw, nh, next) = downsample_rgba32f(&rgba, w, h);
-        w = nw;
-        h = nh;
-        rgba = next;
-    }
+    let sample_at = |ch: &AnyChannel<FlatSamples>, idx: usize| -> f32 {
+        let v = match &ch.sample_data {
+            FlatSamples::F16(vals) => vals[idx].to_f32(),
+            FlatSamples::F32(vals) => vals[idx],
+            FlatSamples::U32(vals) => vals[idx] as f32,
+        };
+        sanitize_radiance(v)
+    };
 
-    let mut mips = Vec::new();
-    let (mut mw, mut mh) = (w, h);
-    let mut cur = rgba;
-    loop {
-        mips.push((mw, mh, cur));
-        if mw == 1 && mh == 1 {
-            break;
+    let mut out = vec![0.0_f32; w * h * 4];
+    if let (Some(rc), Some(gc), Some(bc)) = (
+        find_channel(&["R", "Red"]),
+        find_channel(&["G", "Green"]),
+        find_channel(&["B", "Blue"]),
+    ) {
+        for i in 0..(w * h) {
+            out[i * 4] = sample_at(rc, i);
+            out[i * 4 + 1] = sample_at(gc, i);
+            out[i * 4 + 2] = sample_at(bc, i);
+            out[i * 4 + 3] = 1.0;
         }
-        let prev = &mips.last().unwrap().2;
-        let (nw, nh, next) = downsample_rgba32f(prev, mw, mh);
-        mw = nw;
-        mh = nh;
-        cur = next;
+        return Ok((w as u32, h as u32, out));
     }
 
-    Ok(LoadedHdri {
-        width: w,
-        height: h,
-        mips,
-    })
+    if let Some(yc) = find_channel(&["Y", "L", "Luminance"]) {
+        for i in 0..(w * h) {
+            let y = sample_at(yc, i);
+            out[i * 4] = y;
+            out[i * 4 + 1] = y;
+            out[i * 4 + 2] = y;
+            out[i * 4 + 3] = 1.0;
+        }
+        return Ok((w as u32, h as u32, out));
+    }
+
+    let names: Vec<String> = channels.iter().map(|c| c.name.to_string()).collect();
+    bail!(
+        "OpenEXR '{}' has no supported RGB or Y channels (found: {:?})",
+        path.display(),
+        names
+    );
 }
 
 fn rgbe_to_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
@@ -65,14 +206,7 @@ fn rgbe_to_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
         return [0.0, 0.0, 0.0];
     }
     let scale = (2.0_f32).powi(i32::from(e) - (128 + 8));
-    let clamp_v = |u: u8| {
-        let v = (f32::from(u) + 0.5) * scale;
-        if v.is_finite() {
-            v.clamp(0.0, MAX_RADIANCE)
-        } else {
-            0.0
-        }
-    };
+    let clamp_v = |u: u8| sanitize_radiance((f32::from(u) + 0.5) * scale);
     [clamp_v(r), clamp_v(g), clamp_v(b)]
 }
 

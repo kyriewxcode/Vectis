@@ -1,0 +1,2136 @@
+// Vectis V0.5 M25/M26/M28 NVIDIA ORCA Emerald Square (Dusk) Physical Local Lights Layer
+// Generated deterministically by tools/gen_v05_emerald_world.py from artifacts/emerald_square/light_fixtures.json.
+// 148 local lights (79 point, 69 spot; 8 shadow point + 16 shadow spot).
+// Filtered coincident duplicate: ToyHotel/Light_Tube36 (is_coincident_duplicate == true).
+schema_version 1
+
+light "es_lamp_plaza_01" {
+    kind "point"
+    position x=-34.1133 y=4.4778 z=53.3984
+    color r=1.0 g=0.72 b=0.34
+    intensity 420.0
+    range 18.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_024"
+}
+
+light "es_lamp_plaza_02" {
+    kind "point"
+    position x=-42.6133 y=4.4778 z=53.3984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_011"
+}
+
+light "es_lamp_plaza_03" {
+    kind "point"
+    position x=-53.4133 y=4.4778 z=42.7984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_017"
+}
+
+light "es_lamp_plaza_04" {
+    kind "point"
+    position x=-53.4133 y=4.4778 z=33.8984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_018"
+}
+
+light "es_lamp_plaza_05" {
+    kind "point"
+    position x=-42.8133 y=4.4778 z=23.2984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_019"
+}
+
+light "es_lamp_plaza_06" {
+    kind "point"
+    position x=-34.0133 y=4.4778 z=23.2984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_020"
+}
+
+light "es_lamp_plaza_07" {
+    kind "point"
+    position x=-23.4133 y=4.4778 z=33.7984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_021"
+}
+
+light "es_lamp_plaza_08" {
+    kind "point"
+    position x=-23.4133 y=4.4778 z=42.7984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_022"
+}
+
+light "es_lamp_plaza_09" {
+    kind "point"
+    position x=-52.1133 y=4.4778 z=63.6984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_023"
+}
+
+light "es_lamp_plaza_10" {
+    kind "point"
+    position x=-52.1133 y=4.4778 z=58.2984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_001"
+}
+
+light "es_lamp_plaza_11" {
+    kind "point"
+    position x=-63.5984 y=4.4778 z=51.3867
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_002"
+}
+
+light "es_lamp_plaza_12" {
+    kind "point"
+    position x=-58.1984 y=4.4778 z=51.3867
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_003"
+}
+
+light "es_lamp_plaza_13" {
+    kind "point"
+    position x=-63.5984 y=4.4778 z=24.1867
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_004"
+}
+
+light "es_lamp_plaza_14" {
+    kind "point"
+    position x=-58.1984 y=4.4778 z=24.1867
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_005"
+}
+
+light "es_lamp_plaza_15" {
+    kind "point"
+    position x=-52.0867 y=4.4778 z=13.1016
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_006"
+}
+
+light "es_lamp_plaza_16" {
+    kind "point"
+    position x=-52.0867 y=4.4778 z=18.5016
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_007"
+}
+
+light "es_lamp_plaza_17" {
+    kind "point"
+    position x=-24.2867 y=4.4778 z=13.1016
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_008"
+}
+
+light "es_lamp_plaza_18" {
+    kind "point"
+    position x=-24.2867 y=4.4778 z=18.5016
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_009"
+}
+
+light "es_lamp_plaza_19" {
+    kind "point"
+    position x=-13.3016 y=4.4778 z=24.8133
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_010"
+}
+
+light "es_lamp_plaza_20" {
+    kind "point"
+    position x=-18.7016 y=4.4778 z=24.8133
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_012"
+}
+
+light "es_lamp_plaza_21" {
+    kind "point"
+    position x=-13.3016 y=4.4778 z=52.0133
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_013"
+}
+
+light "es_lamp_plaza_22" {
+    kind "point"
+    position x=-18.7016 y=4.4778 z=52.0133
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_014"
+}
+
+light "es_lamp_plaza_23" {
+    kind "point"
+    position x=-24.6133 y=4.4778 z=63.5984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_015"
+}
+
+light "es_lamp_plaza_24" {
+    kind "point"
+    position x=-24.6133 y=4.4778 z=58.1984
+    color r=1.0 g=0.71 b=0.32
+    intensity 350.0
+    range 16.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_light_lamppost_5_016"
+}
+
+light "es_sconce_01" {
+    kind "point"
+    position x=-11.3309 y=4.6892 z=-26.7552
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_lamp_sconce3_001"
+}
+
+light "es_sconce_02" {
+    kind "point"
+    position x=-26.7141 y=4.7892 z=-11.272
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_lamp_sconce3_002"
+}
+
+light "es_sconce_03" {
+    kind "point"
+    position x=-13.1603 y=4.7892 z=-13.2014
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_lamp_sconce3_003"
+}
+
+light "es_sconce_04" {
+    kind "point"
+    position x=66.6691 y=4.7892 z=21.3448
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_001"
+}
+
+light "es_sconce_05" {
+    kind "point"
+    position x=66.6691 y=4.7892 z=28.1448
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_002"
+}
+
+light "es_sconce_06" {
+    kind "point"
+    position x=66.6691 y=4.7892 z=48.7448
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_003"
+}
+
+light "es_sconce_07" {
+    kind "point"
+    position x=66.6691 y=4.7892 z=55.7448
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_004"
+}
+
+light "es_sconce_08" {
+    kind "point"
+    position x=46.8859 y=4.7892 z=66.728
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_005"
+}
+
+light "es_sconce_09" {
+    kind "point"
+    position x=58.7859 y=4.7892 z=66.728
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_006"
+}
+
+light "es_sconce_10" {
+    kind "point"
+    position x=10.2027 y=4.7892 z=21.2448
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_007"
+}
+
+light "es_sconce_11" {
+    kind "point"
+    position x=10.2027 y=4.7892 z=28.1448
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_008"
+}
+
+light "es_sconce_12" {
+    kind "point"
+    position x=21.0859 y=4.7892 z=10.2615
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_009"
+}
+
+light "es_sconce_13" {
+    kind "point"
+    position x=28.0859 y=4.7892 z=10.2615
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_010"
+}
+
+light "es_sconce_14" {
+    kind "point"
+    position x=48.6859 y=4.7892 z=10.0615
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_011"
+}
+
+light "es_sconce_15" {
+    kind "point"
+    position x=55.5859 y=4.7892 z=10.0615
+    color r=1.0 g=0.68 b=0.3
+    intensity 220.0
+    range 12.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_lamp_sconce4_012"
+}
+
+light "es_streetlamp_01" {
+    kind "spot"
+    position x=-5.3141 y=5.6421 z=-55.5226
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_001"
+}
+
+light "es_streetlamp_02" {
+    kind "spot"
+    position x=-5.3141 y=5.6421 z=-21.1226
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_002"
+}
+
+light "es_streetlamp_03" {
+    kind "spot"
+    position x=-21.2474 y=5.6421 z=-5.3041
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_003"
+}
+
+light "es_streetlamp_04" {
+    kind "spot"
+    position x=-55.6474 y=5.6421 z=-5.3041
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_004"
+}
+
+light "es_streetlamp_05" {
+    kind "spot"
+    position x=-20.6326 y=5.6421 z=-71.3559
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_005"
+}
+
+light "es_streetlamp_06" {
+    kind "spot"
+    position x=-55.4326 y=5.6421 z=-71.3559
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_006"
+}
+
+light "es_streetlamp_07" {
+    kind "spot"
+    position x=-71.4659 y=5.6421 z=-55.5374
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_007"
+}
+
+light "es_streetlamp_08" {
+    kind "spot"
+    position x=-71.4659 y=5.6421 z=-21.0374
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated_no_stoplight61_008"
+}
+
+light "es_streetlamp_09" {
+    kind "spot"
+    position x=-5.3141 y=5.6421 z=21.2774
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_001"
+}
+
+light "es_streetlamp_10" {
+    kind "spot"
+    position x=-5.3141 y=5.6421 z=55.7774
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_002"
+}
+
+light "es_streetlamp_11" {
+    kind "spot"
+    position x=-55.5326 y=5.6421 z=5.3441
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_003"
+}
+
+light "es_streetlamp_12" {
+    kind "spot"
+    position x=-21.1326 y=5.6421 z=5.3441
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_004"
+}
+
+light "es_streetlamp_13" {
+    kind "spot"
+    position x=-71.4659 y=5.6421 z=20.9626
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_005"
+}
+
+light "es_streetlamp_14" {
+    kind "spot"
+    position x=-71.4659 y=5.6421 z=55.9626
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_006"
+}
+
+light "es_streetlamp_15" {
+    kind "spot"
+    position x=-55.7474 y=5.6421 z=71.3959
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_007"
+}
+
+light "es_streetlamp_16" {
+    kind "spot"
+    position x=-20.5474 y=5.6421 z=71.3959
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated_no_stoplight38_008"
+}
+
+light "es_streetlamp_17" {
+    kind "spot"
+    position x=5.3341 y=5.6421 z=-21.1374
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_001"
+}
+
+light "es_streetlamp_18" {
+    kind "spot"
+    position x=5.3341 y=5.6421 z=-55.4374
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_002"
+}
+
+light "es_streetlamp_19" {
+    kind "spot"
+    position x=55.5526 y=5.6421 z=-5.3041
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_003"
+}
+
+light "es_streetlamp_20" {
+    kind "spot"
+    position x=21.1526 y=5.6421 z=-5.3041
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_004"
+}
+
+light "es_streetlamp_21" {
+    kind "spot"
+    position x=71.3859 y=5.6421 z=-20.7226
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_005"
+}
+
+light "es_streetlamp_22" {
+    kind "spot"
+    position x=71.3859 y=5.6421 z=-55.5226
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_006"
+}
+
+light "es_streetlamp_23" {
+    kind "spot"
+    position x=56.1674 y=5.6421 z=-71.3559
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_007"
+}
+
+light "es_streetlamp_24" {
+    kind "spot"
+    position x=21.2674 y=5.6421 z=-71.3559
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated_no_stoplight1_29_008"
+}
+
+light "es_streetlamp_25" {
+    kind "spot"
+    position x=5.3341 y=5.6421 z=55.6626
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_001"
+}
+
+light "es_streetlamp_26" {
+    kind "spot"
+    position x=5.3341 y=5.6421 z=21.3626
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_002"
+}
+
+light "es_streetlamp_27" {
+    kind "spot"
+    position x=21.2674 y=5.6421 z=5.3441
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_003"
+}
+
+light "es_streetlamp_28" {
+    kind "spot"
+    position x=55.6674 y=5.6421 z=5.3441
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_004"
+}
+
+light "es_streetlamp_29" {
+    kind "spot"
+    position x=20.9526 y=5.6421 z=71.3959
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_005"
+}
+
+light "es_streetlamp_30" {
+    kind "spot"
+    position x=55.9526 y=5.6421 z=71.3959
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_006"
+}
+
+light "es_streetlamp_31" {
+    kind "spot"
+    position x=71.3859 y=5.6421 z=55.9774
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_007"
+}
+
+light "es_streetlamp_32" {
+    kind "spot"
+    position x=71.3859 y=5.6421 z=20.9774
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated_no_stoplight40_008"
+}
+
+light "es_signal_lamp_01" {
+    kind "spot"
+    position x=-10.5 y=5.6421 z=-5.4741
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated25_001"
+}
+
+light "es_signal_lamp_02" {
+    kind "spot"
+    position x=-71.4259 y=5.6421 z=-10.6
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated25_002"
+}
+
+light "es_signal_lamp_03" {
+    kind "spot"
+    position x=-66.1 y=5.6421 z=-71.3259
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated25_003"
+}
+
+light "es_signal_lamp_04" {
+    kind "spot"
+    position x=-5.3741 y=5.6421 z=-66.2
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_signal_separated25_004"
+}
+
+light "es_signal_lamp_05" {
+    kind "spot"
+    position x=-5.3741 y=5.6421 z=10.5
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated18_001"
+}
+
+light "es_signal_lamp_06" {
+    kind "spot"
+    position x=-10.6 y=5.6421 z=71.3259
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated18_002"
+}
+
+light "es_signal_lamp_07" {
+    kind "spot"
+    position x=-71.3259 y=5.6421 z=66.3
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated18_003"
+}
+
+light "es_signal_lamp_08" {
+    kind "spot"
+    position x=-66.2 y=5.6421 z=5.3741
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_park_signal_separated18_004"
+}
+
+light "es_signal_lamp_09" {
+    kind "spot"
+    position x=5.4741 y=5.6421 z=-10.5
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated13_10_001"
+}
+
+light "es_signal_lamp_10" {
+    kind "spot"
+    position x=10.6 y=5.6421 z=-71.4259
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated13_10_002"
+}
+
+light "es_signal_lamp_11" {
+    kind "spot"
+    position x=71.2259 y=5.6421 z=-66.2
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated13_10_003"
+}
+
+light "es_signal_lamp_12" {
+    kind "spot"
+    position x=66.2 y=5.6421 z=-5.4741
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_signal_separated13_10_004"
+}
+
+light "es_signal_lamp_13" {
+    kind "spot"
+    position x=10.6 y=5.6421 z=5.4741
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated17_001"
+}
+
+light "es_signal_lamp_14" {
+    kind "spot"
+    position x=5.3741 y=5.6421 z=66.2
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated17_002"
+}
+
+light "es_signal_lamp_15" {
+    kind "spot"
+    position x=71.3259 y=5.6421 z=10.6
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated17_003"
+}
+
+light "es_signal_lamp_16" {
+    kind "spot"
+    position x=66.2 y=5.6421 z=71.3259
+    color r=1.0 g=0.74 b=0.38
+    intensity 900.0
+    range 22.0
+    direction x=0.0 y=-1.0 z=0.0
+    inner_cone_deg 42.0
+    outer_cone_deg 68.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_signal_separated17_004"
+}
+
+light "es_bspot_01" {
+    kind "spot"
+    position x=-19.4522 y=0.9461 z=57.396
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=0.545183 y=0.521984 z=0.655979
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot7_240_001"
+}
+
+light "es_bspot_02" {
+    kind "spot"
+    position x=-57.4485 y=0.9461 z=57.4955
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.551382 y=0.521983 z=0.650778
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot7_240_002"
+}
+
+light "es_bspot_03" {
+    kind "spot"
+    position x=-57.4478 y=0.9461 z=19.404
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.545183 y=0.521984 z=-0.655979
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot7_240_003"
+}
+
+light "es_bspot_04" {
+    kind "spot"
+    position x=-19.204 y=0.9461 z=19.3522
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=0.655979 y=0.521984 z=-0.545183
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot7_240_004"
+}
+
+light "es_bspot_05" {
+    kind "spot"
+    position x=39.4371 y=46.6461 z=-24.7684
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.802892 y=0.521995 z=0.287897
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_sheleg_light_building_spot_8_001"
+}
+
+light "es_bspot_06" {
+    kind "spot"
+    position x=39.504 y=46.6461 z=-37.7522
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.655979 y=0.521984 z=0.545183
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_sheleg_light_building_spot_8_002"
+}
+
+light "es_bspot_07" {
+    kind "spot"
+    position x=37.6675 y=46.6461 z=-39.3373
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.295505 y=0.522009 z=0.800114
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_sheleg_light_building_spot_8_003"
+}
+
+light "es_bspot_08" {
+    kind "spot"
+    position x=24.3325 y=46.6461 z=-39.3199
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.152097 y=0.521989 z=0.839282
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_sheleg_light_building_spot_8_004"
+}
+
+light "es_bspot_09" {
+    kind "spot"
+    position x=11.4316 y=46.6461 z=-39.3371
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=0.287897 y=0.521995 z=0.802892
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_sheleg_light_building_spot_8_005"
+}
+
+light "es_bspot_10" {
+    kind "spot"
+    position x=39.4373 y=46.6461 z=-10.7325
+    color r=1.0 g=0.78 b=0.46
+    intensity 1200.0
+    range 28.0
+    direction x=-0.800114 y=0.522009 z=-0.295505
+    inner_cone_deg 24.0
+    outer_cone_deg 44.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_sheleg_light_building_spot_8_006"
+}
+
+light "es_uplight_01" {
+    kind "spot"
+    position x=-38.3004 y=1.0564 z=32.494
+    color r=0.95 g=0.84 b=0.56
+    intensity 1000.0
+    range 24.0
+    direction x=-0.004 y=0.929466 z=0.368886
+    inner_cone_deg 28.0
+    outer_cone_deg 50.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot_up_233_001"
+}
+
+light "es_uplight_02" {
+    kind "spot"
+    position x=-44.206 y=1.0564 z=38.2004
+    color r=0.95 g=0.84 b=0.56
+    intensity 1000.0
+    range 24.0
+    direction x=0.368886 y=0.929466 z=0.004
+    inner_cone_deg 28.0
+    outer_cone_deg 50.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot_up_233_002"
+}
+
+light "es_uplight_03" {
+    kind "spot"
+    position x=-38.4996 y=1.0564 z=44.306
+    color r=0.95 g=0.84 b=0.56
+    intensity 1000.0
+    range 24.0
+    direction x=0.004 y=0.929466 z=-0.368886
+    inner_cone_deg 28.0
+    outer_cone_deg 50.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot_up_233_003"
+}
+
+light "es_uplight_04" {
+    kind "spot"
+    position x=-32.494 y=1.0564 z=38.3996
+    color r=0.95 g=0.84 b=0.56
+    intensity 1000.0
+    range 24.0
+    direction x=-0.368886 y=0.929466 z=-0.004
+    inner_cone_deg 28.0
+    outer_cone_deg 50.0
+    cast_shadows #true
+    shadow_bias 0.004
+    source_radius 0.1
+    enabled #true
+    fixture_entity "es_park_light_building_spot_up_233_004"
+}
+
+light "es_gspot_01" {
+    kind "spot"
+    position x=-68.547 y=0.4643 z=-8.2198
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=0.733227 y=0.139005 z=-0.665624
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_building_ground_spot6_001"
+}
+
+light "es_gspot_02" {
+    kind "spot"
+    position x=-8.3198 y=0.4643 z=-8.353
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=-0.665624 y=0.139005 z=-0.733227
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_building_ground_spot6_002"
+}
+
+light "es_gspot_03" {
+    kind "spot"
+    position x=68.5361 y=0.4986 z=-8.0807
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=-0.665624 y=0.139005 z=-0.733227
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_sheleg_light_building_ground_spot7_001"
+}
+
+light "es_gspot_04" {
+    kind "spot"
+    position x=8.253 y=0.4643 z=-8.3198
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=0.733227 y=0.139005 z=-0.665624
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_sheleg_light_building_ground_spot7_002"
+}
+
+light "es_gspot_05" {
+    kind "spot"
+    position x=68.545 y=0.4986 z=8.2327
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=-0.606471 y=0.138993 z=0.782863
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_building_ground_spot8_001"
+}
+
+light "es_gspot_06" {
+    kind "spot"
+    position x=8.211 y=0.4643 z=68.5396
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=0.606471 y=0.138993 z=-0.782863
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_building_ground_spot8_002"
+}
+
+light "es_gspot_07" {
+    kind "spot"
+    position x=8.3198 y=0.4643 z=8.253
+    color r=1.0 g=0.78 b=0.46
+    intensity 650.0
+    range 20.0
+    direction x=0.665624 y=0.139005 z=0.733227
+    inner_cone_deg 26.0
+    outer_cone_deg 48.0
+    cast_shadows #false
+    shadow_bias 0.003
+    source_radius 0.08
+    enabled #true
+    fixture_entity "es_toyhotel_light_building_ground_spot8_003"
+}
+
+light "es_tube_01" {
+    kind "point"
+    position x=-9.8654 y=2.6785 z=-41.1911
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_001"
+}
+
+light "es_tube_02" {
+    kind "point"
+    position x=-9.8654 y=2.6785 z=-52.1911
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_002"
+}
+
+light "es_tube_03" {
+    kind "point"
+    position x=-9.8654 y=2.6785 z=-63.1911
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_003"
+}
+
+light "es_tube_04" {
+    kind "point"
+    position x=-13.6111 y=2.6785 z=-66.8346
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_004"
+}
+
+light "es_tube_05" {
+    kind "point"
+    position x=-24.6111 y=2.6785 z=-66.8346
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_005"
+}
+
+light "es_tube_06" {
+    kind "point"
+    position x=-35.6111 y=2.6785 z=-66.8346
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_006"
+}
+
+light "es_tube_07" {
+    kind "point"
+    position x=-41.1089 y=2.7785 z=-10.1454
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_007"
+}
+
+light "es_tube_08" {
+    kind "point"
+    position x=-52.1089 y=2.7785 z=-10.1454
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_008"
+}
+
+light "es_tube_09" {
+    kind "point"
+    position x=-63.2089 y=2.7785 z=-10.1454
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_kwowcoffee_light_tube34_009"
+}
+
+light "es_tube_10" {
+    kind "point"
+    position x=52.3211 y=2.5387 z=-9.8252
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_001"
+}
+
+light "es_tube_11" {
+    kind "point"
+    position x=63.3211 y=2.5387 z=-9.8252
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_002"
+}
+
+light "es_tube_12" {
+    kind "point"
+    position x=66.8647 y=2.7387 z=-13.6211
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_003"
+}
+
+light "es_tube_13" {
+    kind "point"
+    position x=66.8647 y=2.7387 z=-24.6211
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_004"
+}
+
+light "es_tube_14" {
+    kind "point"
+    position x=66.8647 y=2.7387 z=-35.6211
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_005"
+}
+
+light "es_tube_15" {
+    kind "point"
+    position x=9.9064 y=3.3632 z=-30.1111
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_006"
+}
+
+light "es_tube_16" {
+    kind "point"
+    position x=10.4272 y=83.0656 z=-19.2138
+    color r=1.0 g=0.86 b=0.64
+    intensity 480.0
+    range 26.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.25
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_007"
+}
+
+light "es_tube_17" {
+    kind "point"
+    position x=19.1262 y=83.0656 z=-10.4072
+    color r=1.0 g=0.86 b=0.64
+    intensity 480.0
+    range 26.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.25
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_008"
+}
+
+light "es_tube_18" {
+    kind "point"
+    position x=19.1262 y=83.0656 z=-27.9072
+    color r=1.0 g=0.86 b=0.64
+    intensity 480.0
+    range 26.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.25
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_009"
+}
+
+light "es_tube_19" {
+    kind "point"
+    position x=27.9272 y=83.0656 z=-19.2138
+    color r=1.0 g=0.86 b=0.64
+    intensity 480.0
+    range 26.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.25
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_010"
+}
+
+light "es_tube_20" {
+    kind "point"
+    position x=10.2063 y=2.8634 z=-41.1111
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_011"
+}
+
+light "es_tube_21" {
+    kind "point"
+    position x=10.2063 y=2.8634 z=-52.1111
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_012"
+}
+
+light "es_tube_22" {
+    kind "point"
+    position x=10.2063 y=2.8634 z=-63.1411
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_013"
+}
+
+light "es_tube_23" {
+    kind "point"
+    position x=24.8311 y=3.3012 z=-9.8754
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_014"
+}
+
+light "es_tube_24" {
+    kind "point"
+    position x=30.2711 y=3.3012 z=-9.8781
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_015"
+}
+
+light "es_tube_25" {
+    kind "point"
+    position x=41.3211 y=2.5387 z=-9.8252
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_016"
+}
+
+light "es_tube_26" {
+    kind "point"
+    position x=9.9064 y=3.3632 z=-24.6711
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_sheleg_light_tube_11_017"
+}
+
+light "es_tube_27" {
+    kind "point"
+    position x=9.8803 y=2.7078 z=41.1089
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_light_tube35_001"
+}
+
+light "es_tube_28" {
+    kind "point"
+    position x=9.9803 y=2.7078 z=52.2089
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_light_tube35_003"
+}
+
+light "es_tube_29" {
+    kind "point"
+    position x=9.9803 y=2.7078 z=63.1089
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_light_tube35_004"
+}
+
+light "es_tube_30" {
+    kind "point"
+    position x=13.6889 y=2.8078 z=66.8197
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_light_tube35_005"
+}
+
+light "es_tube_31" {
+    kind "point"
+    position x=24.6889 y=2.8078 z=66.8197
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_light_tube35_006"
+}
+
+light "es_tube_32" {
+    kind "point"
+    position x=35.5889 y=2.8078 z=66.8197
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_toyhotel_light_tube35_007"
+}
+
+light "es_tube_33" {
+    kind "point"
+    position x=12.7411 y=2.7785 z=-86.6558
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_011"
+}
+
+light "es_tube_34" {
+    kind "point"
+    position x=2.4711 y=2.7785 z=-86.6558
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_016"
+}
+
+light "es_tube_35" {
+    kind "point"
+    position x=-86.6654 y=2.7785 z=12.7289
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_032"
+}
+
+light "es_tube_36" {
+    kind "point"
+    position x=-86.6654 y=2.7785 z=2.4989
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_033"
+}
+
+light "es_tube_37" {
+    kind "point"
+    position x=12.7189 y=2.7785 z=86.6554
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_050"
+}
+
+light "es_tube_38" {
+    kind "point"
+    position x=2.5089 y=2.7785 z=86.6554
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_051"
+}
+
+light "es_tube_39" {
+    kind "point"
+    position x=86.6356 y=2.7785 z=12.6711
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_065"
+}
+
+light "es_tube_40" {
+    kind "point"
+    position x=86.6356 y=2.7785 z=2.4011
+    color r=1.0 g=0.82 b=0.54
+    intensity 160.0
+    range 10.0
+    cast_shadows #false
+    shadow_bias 0.002
+    source_radius 0.12
+    enabled #true
+    fixture_entity "es_endcap_light_tube46_070"
+}

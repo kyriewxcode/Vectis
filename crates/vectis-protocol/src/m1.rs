@@ -7,10 +7,20 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use vectis_math::{Aabb64, Camera, ChunkCoord, DVec3, Obb64, OrthoCamera, Projection, Quat, Vec3};
 
-use crate::{
-    identity_rotation_xyzw, is_identity_rotation, AdapterInfo, AdapterSelection, DxcToolInfo,
-    EntityInitialParams, PhysicsBackendInfo, PhysicsBodyState, PhysicsConfig, PhysicsContact,
+pub use crate::lighting::{
+    InspectedLight, LightKind, LightProvenance, LocalLightSpec, PickLightContributor,
+    DEFAULT_LIGHT_COLOR, DEFAULT_LIGHT_SHADOW_BIAS, DEFAULT_LIGHT_SOURCE_RADIUS,
+    DEFAULT_SPOT_INNER_CONE_DEG, DEFAULT_SPOT_OUTER_CONE_DEG, IBL_MODES, LIGHT_PROVENANCE_FIELDS,
 };
+use crate::{
+    identity_rotation_xyzw, is_identity_rotation, validate_render_v05_fields, AdapterInfo,
+    AdapterSelection, DxcToolInfo, EntityInitialParams, PhysicsBackendInfo, PhysicsBodyState,
+    PhysicsConfig, PhysicsContact, DEFAULT_SUN_ANGULAR_RADIUS_DEG,
+};
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
 
 /// Exact source span inside a `.vworld` or `.vlayer` file (1-based line & column).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +53,8 @@ pub struct WorldValidateReport {
     pub schema_version: u32,
     pub layers_checked: Vec<String>,
     pub entity_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub light_count: usize,
     pub chunk_count: usize,
     pub issues: Vec<WorldValidationIssue>,
 }
@@ -113,9 +125,17 @@ pub enum DiagnosticChannel {
     OverdrawLod,
 }
 
-/// Extra V0.4 linear HDR / lighting decomposition diagnostic channel names.
-pub const EXTRA_DIAGNOSTIC_CHANNELS: &[&str] =
-    &["hdr", "direct", "ambient", "reflection", "emissive", "ao"];
+/// Extra V0.4/V0.5 linear HDR, lighting decomposition, and shadow diagnostic channel names.
+pub const EXTRA_DIAGNOSTIC_CHANNELS: &[&str] = &[
+    "hdr",
+    "direct",
+    "ambient",
+    "reflection",
+    "emissive",
+    "ao",
+    "local_direct",
+    "shadow_mask",
+];
 
 /// Valid V0.4 shading modes.
 pub const SHADING_MODES: &[&str] = &["pbr", "pure_texture"];
@@ -409,6 +429,21 @@ pub struct RenderOptions {
     pub hdri_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_channels: Vec<String>,
+    /// Enable V0.5 clustered local lighting (defaults to enabled when scene defines local lights).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lights: Option<bool>,
+    /// Enable V0.5 soft solar shadows (PCSS on raster path or cone-sampled inline DXR 1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_shadows: Option<bool>,
+    /// Optional solar angular half-radius in degrees overriding world `lighting.sun_angular_radius_deg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_angular_radius_deg: Option<f64>,
+    /// Enable V0.5 local-light shadows (inline DXR 1.1 or non-DXR 4x4 spot shadow atlas fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_shadows: Option<bool>,
+    /// V0.5 IBL shading mode when `hdri_path` is active (`"split_sum"` default, or `"legacy"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ibl_mode: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -426,6 +461,11 @@ impl Default for RenderOptions {
             fxaa: None,
             hdri_path: None,
             extra_channels: Vec::new(),
+            local_lights: None,
+            soft_shadows: None,
+            sun_angular_radius_deg: None,
+            local_shadows: None,
+            ibl_mode: None,
         }
     }
 }
@@ -447,6 +487,28 @@ impl RenderOptions {
         self.fxaa.unwrap_or(false)
     }
 
+    pub fn effective_local_lights(&self) -> bool {
+        self.local_lights.unwrap_or(true)
+    }
+
+    pub fn effective_soft_shadows(&self) -> bool {
+        self.soft_shadows.unwrap_or(false)
+    }
+
+    pub fn effective_sun_angular_radius_deg(&self, world_default: Option<f64>) -> f64 {
+        self.sun_angular_radius_deg
+            .or(world_default)
+            .unwrap_or(DEFAULT_SUN_ANGULAR_RADIUS_DEG)
+    }
+
+    pub fn effective_local_shadows(&self) -> bool {
+        self.local_shadows.unwrap_or(false)
+    }
+
+    pub fn effective_ibl_mode(&self) -> &str {
+        self.ibl_mode.as_deref().unwrap_or("split_sum")
+    }
+
     pub fn validate(&self) -> Result<(), crate::ProtocolError> {
         if self.mesh_budget == 0 {
             return Err(crate::ProtocolError::new(
@@ -459,6 +521,11 @@ impl RenderOptions {
             self.exposure,
             self.shading_mode.as_deref(),
             &self.extra_channels,
+        )?;
+        validate_render_v05_fields(
+            "rendering.",
+            self.sun_angular_radius_deg,
+            self.ibl_mode.as_deref(),
         )
     }
 }
@@ -570,6 +637,9 @@ pub struct SnapshotDiagnostics {
     pub spatial_dependencies: Option<Vec<SpatialDependency>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<crate::FrozenInfo>,
+    /// Effective local lights active in this snapshot (omitted when empty for V0.1–V0.4 compat).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_lights: Vec<LocalLightSpec>,
 }
 
 pub type SessionTimingsMs = SnapshotDiagnostics;
@@ -770,6 +840,11 @@ impl SnapshotManifest {
             || !self.timings_ms.entity_physics.is_empty()
             || !self.timings_ms.physics_contacts.is_empty()
     }
+
+    /// Return all local lights frozen in this snapshot (sorted by `light_id`).
+    pub fn local_lights(&self) -> &[LocalLightSpec] {
+        &self.timings_ms.local_lights
+    }
 }
 
 /// Result returned by `vectis_session_run`.
@@ -883,6 +958,9 @@ pub struct PickResult {
     /// Optional M23 pixel-to-material, texture, UV, and channel provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_provenance: Option<MaterialProvenance>,
+    /// Optional M28 pixel-to-local-light radiance, occlusion, and `.vlayer` provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_provenance: Option<LightProvenance>,
 }
 
 /// Spatial query kinds supported on a published snapshot.
@@ -948,6 +1026,8 @@ pub struct InspectRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk: Option<ChunkCoord>,
     #[serde(default)]
     pub include_world_globals: bool,
@@ -989,6 +1069,8 @@ pub struct InspectResult {
     pub world_revision: String,
     pub resident_chunks: Vec<ChunkCoord>,
     pub entities: Vec<InspectedEntity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lights: Vec<InspectedLight>,
     pub world_globals: Vec<InspectedField>,
 }
 
@@ -1088,5 +1170,34 @@ mod tests {
         let mut bad_cam = req;
         bad_cam.perspective_camera.as_mut().unwrap().fov_y_deg = 180.0;
         assert!(validate_v04_views(&[bad_cam]).is_err());
+    }
+
+    #[test]
+    fn v05_render_options_and_extra_channels_roundtrip_and_validate() {
+        let opts_json = serde_json::json!({
+            "shadows": true,
+            "local_lights": true,
+            "soft_shadows": true,
+            "sun_angular_radius_deg": 0.5,
+            "local_shadows": true,
+            "ibl_mode": "split_sum",
+            "extra_channels": ["hdr", "local_direct", "shadow_mask"]
+        });
+        let opts: RenderOptions =
+            serde_json::from_value(opts_json).expect("decode v05 RenderOptions");
+        opts.validate().expect("valid v05 RenderOptions");
+        assert!(opts.effective_local_lights());
+        assert!(opts.effective_soft_shadows());
+        assert!(opts.effective_local_shadows());
+        assert_eq!(opts.effective_sun_angular_radius_deg(Some(0.3)), 0.5);
+        assert_eq!(opts.effective_ibl_mode(), "split_sum");
+
+        let mut bad_ibl = opts.clone();
+        bad_ibl.ibl_mode = Some("invalid_ibl".to_string());
+        assert!(bad_ibl.validate().is_err());
+
+        let mut bad_radius = opts;
+        bad_radius.sun_angular_radius_deg = Some(0.0);
+        assert!(bad_radius.validate().is_err());
     }
 }
