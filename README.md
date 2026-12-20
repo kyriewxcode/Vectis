@@ -68,6 +68,18 @@ at your option.
 - **LookDev & Interactive Viewport (M22)**: Added `--eye`, `--target`, `--fov`, `--sun`, `--move-scale`, `--gpu-budget`, `--cpu-budget`, `--exposure`, `--shading-mode pure_texture`, `--fxaa`, and `--hdri` (Radiance `.hdr` / `.png` IBL) across viewport and capture paths.
 - **MCP Material Provenance & Baselines (M23)**: Live stdio `vectis-mcp` pixel-pick tracing to submesh, material hash, texture URI, UV, and ORM channel role -> override repair with `0` geometry rewrites -> visual/numeric verification -> bit-exact undo; RTX 5080 Bistro 1080p/1440p warm baselines (`2.37 ms` / `3.47 ms` P99) with V0.2 8/8 120 FPS regression preserved. See the [V0.4 verification report](docs/V0.4验收.md).
 
+## Profiling a city benchmark
+
+Every `city bench` run writes `profile.json` beside `frames.jsonl`. Use a release build for performance comparisons. For example, after generating a 10,000-instance city and selecting an adapter with `--list-adapters`, run
+
+```powershell
+& $v --no-debug-layer --adapter-luid $luid city bench --world out/skyline/world.vworld --out out/profile --scenario low --cache warm --frames 241
+```
+
+Start with `slowest_frames` for the ten largest frame intervals. Each group in the profile ranks stages by descending P99 in milliseconds and gives the sample count and peak frame ID. Match `peak_frame` to `frame` in the measured JSONL. Optional GPU passes count only frames where they ran. Warmup and drain are excluded from these distributions.
+
+CPU stages measure main-thread wall time. Streaming and submission exclude the explicit streaming and GPU queue waits listed in `waits_ms`. Bookkeeping includes processing the preceding sample. GPU execution overlaps CPU work, so inspect the two timelines separately. A queue stall can reflect earlier submissions.
+
 ## Roadmap
 
 See the [Vectis architecture plan](docs/roadmap/vectis_architecture_plan.md) and [progress board](docs/roadmap/index.html) for architectural context and upcoming milestones (multi-light local lighting, shadow upgrades, Split-Sum IBL, and 10M+ triangle real-world scenes).

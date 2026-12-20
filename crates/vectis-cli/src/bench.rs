@@ -14,7 +14,9 @@ use std::{
 };
 use vectis_math::{Camera, DVec3};
 use vectis_protocol::DiagnosticChannel as Ch;
-use vectis_render::metrics::{Frame, Samples, Stats};
+use vectis_render::metrics::{CpuStages, Frame, Samples, Stats};
+
+mod profile;
 use vectis_rhi_dx12::city::{FrameResult, View};
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum, PartialEq)]
@@ -260,6 +262,7 @@ fn run_frames(
     let mut samples = Samples::default();
     let mut previous = Instant::now();
     for i in 0..n {
+        let view_start = Instant::now();
         let mut v = if let Some(tr) = track {
             tr.view(i, b.frames, b.width, b.height)?
         } else {
@@ -278,17 +281,27 @@ fn run_frames(
         };
         let tick = f.tick + 1;
         let prev_wait = f.renderer.queue_wait();
+        let stream_start = Instant::now();
         let step = f.step(tick, p, predicted)?;
+        let submit_start = Instant::now();
         let frame = f.renderer.submitted() + 1;
         let before = f.renderer.memory();
         f.renderer.submit(frame, &v)?;
+        let collect_start = Instant::now();
         f.record()?;
         let ready = f.renderer.take_ready()?;
         let now = Instant::now();
         let queue_wait = f.renderer.queue_wait() - prev_wait;
         let wall = now.duration_since(previous);
-        previous = now;
         samples.start(Frame {
+            cpu_stages_ms: Some(CpuStages {
+                // The existing frame clock includes processing the preceding sample.
+                bookkeeping: ms(view_start - previous),
+                view: ms(stream_start - view_start),
+                streaming: ms((submit_start - stream_start).saturating_sub(step.wait)),
+                submit: ms((collect_start - submit_start).saturating_sub(queue_wait)),
+                collect_results: ms(now - collect_start),
+            }),
             frame,
             tick,
             cpu_ms: ms(wall.saturating_sub(step.wait + queue_wait)),
@@ -305,6 +318,7 @@ fn run_frames(
             retiring_bytes: before.pending,
             ..Default::default()
         })?;
+        previous = now;
         resolve(&mut samples, ready)?;
     }
     resolve(&mut samples, f.renderer.drain()?)?;
@@ -567,6 +581,10 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
         gpu_budget
     );
     write_rows(&b.out.join("frames.jsonl"), &rows)?;
+    fs::write(
+        b.out.join("profile.json"),
+        serde_json::to_vec_pretty(&profile::report(&rows)?)?,
+    )?;
     if track.is_some() {
         ensure!(
             rows.iter().any(|x| x.visible > 0),
