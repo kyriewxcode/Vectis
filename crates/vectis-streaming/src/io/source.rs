@@ -67,13 +67,18 @@ impl<K: Ord + Clone, V> Pool<K, V> {
 pub(super) struct Source {
     root: PathBuf,
     pub(super) manifest: WorldManifest,
-    catalog: AssetCatalogManifest,
+    pub(super) catalog: AssetCatalogManifest,
+    pub(super) assets: super::AssetSource,
     files: Pool<ChunkCoord, BakedChunk>,
     resources: Pool<ResourceKey, Resource>,
 }
 
 impl Source {
-    pub(super) fn open(root: &Path, manifest: &WorldManifest) -> Result<Self, String> {
+    pub(super) fn open(
+        root: &Path,
+        manifest: &WorldManifest,
+        assets: super::AssetSource,
+    ) -> Result<Self, String> {
         if manifest.format_version != CHUNK_FORMAT_VERSION {
             return Err(format!(
                 "unsupported manifest version {}",
@@ -86,6 +91,7 @@ impl Source {
             root: root.to_owned(),
             manifest: manifest.clone(),
             catalog,
+            assets,
             files: Pool::new(),
             resources: Pool::new(),
         })
@@ -281,6 +287,12 @@ impl Source {
                 ))
                 .map_err(|e| e.to_string())?,
             );
+            if self.assets == super::AssetSource::RenderPack {
+                if self.manifest.shared_meshes.get(asset) != Some(&binding.shared_mesh_hash) {
+                    return Err(format!("packed geometry binding mismatch for {asset}"));
+                }
+                continue;
+            }
             let keys = std::iter::once(geometry.clone())
                 .chain(
                     binding
@@ -293,6 +305,7 @@ impl Source {
                     binding
                         .texture_hashes
                         .iter()
+                        .filter(|_| self.assets == super::AssetSource::Baked)
                         .cloned()
                         .map(ResourceKey::Texture),
                 );
@@ -314,13 +327,17 @@ impl Source {
             {
                 return Err(format!("geometry binding mismatch for {asset}"));
             }
+            // External pixels are resolved from the same catalog by the renderer.
+            // Keep hashes in the binding digest and check material slots either way.
             for hash in &binding.submesh_materials {
                 let Resource::Material(mat) = &*resources[&ResourceKey::Material(hash.clone())]
                 else {
                     unreachable!()
                 };
                 for (_slot, tex) in mat.all_texture_bindings() {
-                    if !binding.texture_hashes.contains(&tex.texture_hash) {
+                    if !binding.texture_hashes.contains(&tex.texture_hash)
+                        || !self.catalog.textures.contains_key(&tex.texture_hash)
+                    {
                         return Err(format!("missing texture binding for {asset}"));
                     }
                 }

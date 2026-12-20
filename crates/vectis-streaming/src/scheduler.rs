@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use vectis_math::{ChunkCoord, DVec3};
 use vectis_protocol::{EntityInitialParams, EntityPhysicsSpec, SnapshotEntityRecord, StreamConfig};
-use vectis_world::{load_asset_catalog, stream_index::load_index, WorldManifest};
+use vectis_world::{stream_index::load_index, WorldManifest};
 
-use crate::io::{IoCompletion, LoadedChunk, RequestId, Resource, ResourceKey, StreamingIo};
+use crate::io::{
+    AssetSource, IoCompletion, LoadedChunk, RequestId, Resource, ResourceKey, StreamingIo,
+};
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Usage {
@@ -85,6 +87,17 @@ impl Scheduler {
         config: &StreamConfig,
         workers: usize,
     ) -> Result<Self, String> {
+        Self::with_asset_source(dir, world, config, workers, AssetSource::Baked)
+    }
+
+    /// Reserve only the payloads owned by the streaming scheduler.
+    pub fn with_asset_source(
+        dir: &Path,
+        world: &WorldManifest,
+        config: &StreamConfig,
+        workers: usize,
+        assets: AssetSource,
+    ) -> Result<Self, String> {
         if config.max_chunks == 0
             || config.cpu_budget == 0
             || world.chunk_size <= 0.0
@@ -92,7 +105,9 @@ impl Scheduler {
         {
             return Err("invalid chunk size or empty streaming budget".into());
         }
-        let catalog = load_asset_catalog(dir, &world.world_revision).map_err(|e| e.to_string())?;
+        let max_chunks = config.max_chunks.min(world.chunks.len().max(1));
+        let io = StreamingIo::with_asset_source(dir, world, max_chunks, workers, assets)?;
+        let catalog = io.catalog();
         let index = load_index(dir, world).map_err(|e| format!("{e}, rebuild the world"))?;
         let mut footprints = BTreeMap::new();
         for entry in index.chunks {
@@ -106,6 +121,9 @@ impl Scheduler {
                     .get(&name)
                     .ok_or_else(|| format!("missing catalog binding {name}"))?;
                 let g = &asset.geometry_hash;
+                if assets == AssetSource::RenderPack {
+                    continue;
+                }
                 fp.assets.insert(
                     ResourceKey::Geometry(g.clone()),
                     catalog
@@ -125,14 +143,14 @@ impl Scheduler {
                     );
                 }
                 for t in &asset.texture_hashes {
-                    fp.assets.insert(
-                        ResourceKey::Texture(t.clone()),
-                        catalog
-                            .textures
-                            .get(t)
-                            .ok_or_else(|| format!("unknown texture {t}"))?
-                            .decoded_bytes,
-                    );
+                    let texture = catalog
+                        .textures
+                        .get(t)
+                        .ok_or_else(|| format!("unknown texture {t}"))?;
+                    if assets == AssetSource::Baked {
+                        fp.assets
+                            .insert(ResourceKey::Texture(t.clone()), texture.decoded_bytes);
+                    }
                 }
             }
             footprints.insert(entry.chunk, fp);
@@ -142,9 +160,8 @@ impl Scheduler {
         {
             return Err("streaming index lists wrong chunks".into());
         }
-        let max_chunks = config.max_chunks.min(world.chunks.len().max(1));
         Ok(Self {
-            io: StreamingIo::new(dir, world, max_chunks, workers)?,
+            io,
             max_chunks,
             chunk_size: world.chunk_size,
             cpu_budget: config.cpu_budget,

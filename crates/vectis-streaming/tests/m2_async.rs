@@ -232,6 +232,80 @@ fn m2_async_shared_io() {
 }
 
 #[test]
+fn external_textures_keep_bindings_without_rgba8_reservations() {
+    use vectis_protocol::{RunMode, StreamConfig};
+    use vectis_streaming::scheduler::Scheduler;
+
+    let project = Project::new("external-textures");
+    vectis_city::generate(&project.root.join("fixture"), 256).unwrap();
+    let world = project.bake("fixture/assets/district_0_0.gltf", 120);
+    let mut config = StreamConfig {
+        mode: RunMode::Bench,
+        seed: 42,
+        radius: 1,
+        max_chunks: 1,
+        cpu_budget: 256 << 20,
+        gpu_budget: 256 << 20,
+        timeout_ms: 10000,
+        track: Vec::new(),
+    };
+    let mut full = Scheduler::new(&project.build, &world, &config, 1).unwrap();
+    full.request(A, 1).unwrap();
+    full.wait_for(&[A], WAIT).unwrap();
+    full.commit(&[A]).unwrap();
+    let chunk = &full.visible()[&A];
+    let digest = chunk.binding_digest;
+    let pixels: u64 = chunk
+        .resources
+        .iter()
+        .filter(|(k, _)| matches!(k, ResourceKey::Texture(_)))
+        .map(|(_, r)| r.cpu_bytes())
+        .sum();
+    assert!(pixels > 0);
+    config.cpu_budget = full.usage().cpu_bytes - pixels;
+    drop(full);
+
+    let catalog = load_asset_catalog(&project.build, &world.world_revision).unwrap();
+    for entry in catalog.textures.values() {
+        fs::remove_file(project.build.join(&entry.pixels_path)).unwrap();
+    }
+    let mut external = Scheduler::with_asset_source(
+        &project.build,
+        &world,
+        &config,
+        1,
+        vectis_streaming::io::AssetSource::ExternalTextures,
+    )
+    .unwrap();
+    external.request(A, 1).unwrap();
+    external.wait_for(&[A], WAIT).unwrap();
+    external.commit(&[A]).unwrap();
+    let chunk = &external.visible()[&A];
+    assert_eq!(chunk.binding_digest, digest);
+    assert!(chunk
+        .resources
+        .keys()
+        .all(|k| !matches!(k, ResourceKey::Texture(_))));
+    assert_eq!(external.usage().cpu_bytes, config.cpu_budget);
+    let mut packed = Scheduler::with_asset_source(
+        &project.build,
+        &world,
+        &config,
+        1,
+        vectis_streaming::io::AssetSource::RenderPack,
+    )
+    .unwrap();
+    packed.request(A, 1).unwrap();
+    packed.wait_for(&[A], WAIT).unwrap();
+    packed.commit(&[A]).unwrap();
+    let records = &packed.visible()[&A];
+    assert_eq!(records.binding_digest, digest);
+    assert_eq!(records.entities, chunk.entities);
+    assert!(records.resources.is_empty());
+    assert_eq!(packed.usage().cpu_bytes, records.instance_bytes);
+}
+
+#[test]
 fn m2_async_shutdown() {
     let project = Project::new("shutdown");
     let manifest = project.bake("builtin:box", 120);

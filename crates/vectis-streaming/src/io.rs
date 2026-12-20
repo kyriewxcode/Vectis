@@ -16,6 +16,15 @@ use vectis_world::{LoadedGeometryAsset, LoadedTextureAsset, MaterialAsset, World
 
 use source::Source;
 
+/// Render-only clients may already own the decoded assets. Chunks always
+/// provide validated entity records, transforms and asset identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetSource {
+    Baked,
+    ExternalTextures,
+    RenderPack,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum ResourceKey {
     Geometry(String),
@@ -215,11 +224,21 @@ impl StreamingIo {
         capacity: usize,
         workers: usize,
     ) -> Result<Self, String> {
+        Self::with_asset_source(build_dir, manifest, capacity, workers, AssetSource::Baked)
+    }
+
+    pub(crate) fn with_asset_source(
+        build_dir: &Path,
+        manifest: &WorldManifest,
+        capacity: usize,
+        workers: usize,
+        assets: AssetSource,
+    ) -> Result<Self, String> {
         if capacity == 0 || workers == 0 {
             return Err("streaming requires positive queue capacity and worker count".into());
         }
         let mut io = Self {
-            source: Arc::new(Source::open(build_dir, manifest)?),
+            source: Arc::new(Source::open(build_dir, manifest, assets)?),
             shared: Arc::default(),
             workers: Vec::new(),
             capacity,
@@ -236,6 +255,10 @@ impl StreamingIo {
         Ok(io)
     }
 
+    pub(crate) fn catalog(&self) -> &vectis_world::AssetCatalogManifest {
+        &self.source.catalog
+    }
+
     /// Invalidates every ticket, even if the new revision has the same coordinates.
     /// An invalid catalog leaves the previous world and its active requests intact.
     pub fn switch_world(
@@ -243,7 +266,7 @@ impl StreamingIo {
         build_dir: &Path,
         manifest: &WorldManifest,
     ) -> Result<(), String> {
-        let source = Source::open(build_dir, manifest)?;
+        let source = Source::open(build_dir, manifest, self.source.assets)?;
         let mut queue = self.shared.queue.lock().unwrap();
         if queue.closed {
             return Err("streaming queue closed".into());
