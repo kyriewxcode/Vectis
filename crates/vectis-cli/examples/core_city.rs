@@ -81,6 +81,9 @@ mod app {
         /// Record 201 GPU LOD samples and five images moving forward 32 m and back.
         #[arg(long, conflicts_with_all = ["capture", "debug_shots", "indexed"])]
         lod_walk: Option<PathBuf>,
+        /// Use shaded RGB on the same forward/return route for shadow cache checks.
+        #[arg(long, requires = "lod_walk")]
+        walk_rgb: bool,
         /// Window or smoke test width in pixels. Capture presets stay at 1080p.
         #[arg(long, default_value_t = 1600, value_parser = clap::value_parser!(u32).range(1..=8192))]
         width: u32,
@@ -182,6 +185,10 @@ mod app {
         v.fxaa = true;
         v.exposure = 0.92;
         v.shadows = true;
+        v.virtual_shadows = !matches!(
+            std::env::var("VECTIS_VSM").as_deref(),
+            Ok("0" | "off" | "false")
+        );
         v.hi_z = true;
         v.mesh_shaders = lod_error.is_some();
         v.cluster_lod_error = lod_error.unwrap_or_default();
@@ -366,6 +373,7 @@ mod app {
             audit_batch: args.audit_batch.is_some(),
             capture: args.capture.map(|dir| (dir, shots)),
             lod_walk: args.lod_walk,
+            walk_rgb: args.walk_rgb,
             resume_error: if args.lod_error > 0. {
                 args.lod_error
             } else {
@@ -419,6 +427,7 @@ mod app {
         audit_batch: bool,
         capture: Option<CaptureShots>,
         lod_walk: Option<PathBuf>,
+        walk_rgb: bool,
         resume_error: f32,
         startup: Instant,
         size: PhysicalSize<u32>,
@@ -437,7 +446,7 @@ mod app {
         virtual_geometry: bool,
         selected: Option<usize>,
         profile_frames: Option<u32>,
-        samples: Option<Vec<f64>>,
+        samples: Option<Vec<(f64, u32)>>,
         smoke: bool,
         error: Option<anyhow::Error>,
     }
@@ -507,7 +516,11 @@ mod app {
                 el.exit();
             } else if let Some(dir) = self.lod_walk.take() {
                 fs::create_dir_all(&dir)?;
-                self.mode = DisplayMode::Lod;
+                self.mode = if self.walk_rgb {
+                    DisplayMode::Rgb
+                } else {
+                    DisplayMode::Lod
+                };
                 self.warm_up()?;
                 let start = self.pose;
                 let mut trace = Vec::with_capacity(201);
@@ -529,7 +542,8 @@ mod app {
                     trace.push(serde_json::json!({
                         "step": i, "frame": frame.frame, "pose": pose, "lod_error": error,
                         "levels": m.lod_histogram, "fixed": fixed, "triangles": m.triangles,
-                        "skipped": m.lod_skipped, "gpu_ms": frame.gpu_ms
+                        "skipped": m.lod_skipped, "gpu_ms": frame.gpu_ms, "vsm": frame.vsm,
+                        "sun_depth_ms": frame.passes.get("sun_depth"), "rgb": self.walk_rgb
                     }));
                 }
                 fs::write(dir.join("lod.json"), serde_json::to_vec(&trace)?)?;
@@ -590,6 +604,13 @@ mod app {
                     self.vt_idle = 0;
                     let start = Instant::now();
                     let first = self.frames;
+                    // Keep cold start and camera cuts separate from steady-state timings.
+                    let entry = if self.profile_frames.is_some() {
+                        self.draw()?;
+                        Some(self.read_frame()?.clone())
+                    } else {
+                        None
+                    };
                     loop {
                         self.draw()?;
                         if self.vt_idle >= 6 {
@@ -608,8 +629,8 @@ mod app {
                         start.elapsed().as_secs_f64(),
                         self.frames - first
                     );
-                    if let Some(count) = self.profile_frames {
-                        self.profile(name, count)?;
+                    if let (Some(count), Some(entry)) = (self.profile_frames, entry) {
+                        self.profile(name, count, &entry)?;
                     }
                 }
                 el.exit();
@@ -619,7 +640,7 @@ mod app {
             Ok(())
         }
 
-        fn profile(&mut self, name: &str, count: u32) -> Result<()> {
+        fn profile(&mut self, name: &str, count: u32, entry: &Frame) -> Result<()> {
             self.read_frame()?;
             self.samples = Some(Vec::with_capacity(count as usize));
             let start = Instant::now();
@@ -628,13 +649,16 @@ mod app {
             }
             let last = self.read_frame()?.clone();
             let elapsed = start.elapsed().as_secs_f64();
-            let mut times = self.samples.take().unwrap();
+            let samples = self.samples.take().unwrap();
+            let updated: u64 = samples.iter().map(|s| u64::from(s.1)).sum();
+            let mut times: Vec<_> = samples.into_iter().map(|s| s.0).collect();
             ensure!(times.len() == count as usize, "incomplete GPU profile");
             times.sort_unstable_by(f64::total_cmp);
             let report = serde_json::json!({
                 "preset": name, "frames": count, "fps": f64::from(count) / elapsed,
                 "gpu_median_ms": times[times.len()/2],
                 "gpu_p95_ms": times[(times.len()*95).div_ceil(100)-1],
+                "entry": entry, "warm_vsm_updates": updated,
                 "last": last,
             });
             println!("{report}");
@@ -667,7 +691,7 @@ mod app {
         fn sample(&mut self, result: FrameResult) {
             let t = result.telemetry;
             if let Some(times) = &mut self.samples {
-                times.push(t.gpu_ms);
+                times.push((t.gpu_ms, t.vsm.map_or(0, |v| v.updated)));
             }
             if let Some(mut frame) = self.pending.remove(&t.frame) {
                 frame.gpu_ms = t.gpu_ms;
@@ -676,6 +700,7 @@ mod app {
                 frame.triangles = t.triangles;
                 frame.near = t.near;
                 frame.occlusion = t.occlusion;
+                frame.vsm = t.vsm;
                 frame.mesh = t.mesh;
                 frame.fence = t.fence;
                 frame.frequency = t.frequency;

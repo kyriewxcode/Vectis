@@ -5,7 +5,7 @@
 | 入口 | 范围 | 按键 |
 | --- | --- | --- |
 | [view.cmd](view.cmd) | 约 168 米宽的商业街。使用高清 BC7 贴图、Mesh Shader、Hi-Z 和自动 Cluster LOD | 1 正常着色，7 过度绘制，8 Meshlet，9 LOD，0 切换原始层，方括号调误差，H 显隐 HUD |
-| [view_core.cmd](view_core.cmd) | 导出的约 1 平方公里核心区。使用静态索引绘制和调整过的商业街路面 UV | 1–5 切机位，F1–F7 切通道，G 切换曲线与详细信息，H 显隐 HUD |
+| [view_core.cmd](view_core.cmd) | 约 1 平方公里核心区。使用分簇 LOD、Hi-Z、虚拟纹理和虚拟太阳阴影 | 1–6 切机位，F1–F10 切通道，G 切换曲线与详细信息，H 显隐 HUD |
 
 按住鼠标左键拖动转向，WASD 移动，Q/E 下降或上升，Shift 加速，Esc 退出。两套预览均为静态场景，边界外无城市模型。核心区保留了导出数据里的悬空物件和缺水面的河床。
 
@@ -141,7 +141,11 @@ RTX 5080 上以 1920 × 1080、固定朝向、2 px 目标误差前进 32 米，�
 
 ## 核心区
 
+核心区默认开启[虚拟阴影贴图](../../docs/virtual_sun_shadows.md)。按 `G` 查看 **VIRTUAL SUN SHADOWS**。相机静止且纹理加载稳定后，`Updated` 和阴影绘制次数应归零。移动或转动镜头会复用世界坐标相同的阴影页。设置 `$env:VECTIS_VSM = '0'` 后重新启动可对照旧版 CSM，设为 `'1'` 恢复分页。独立商业街入口仍使用原阴影路径。
+
 核心区默认使用 GPU Mesh Shader 分组 LOD 和 Hi-Z。初次运行按材质槽构建 `city/road/cluster-lod.bin`，复用原始静态顶点。默认保留根层级并按需加载细节页，`--resident-lod` 可将整张簇表常驻显存。纹理仍按 VT 页流送。`--indexed` 跳过生成和加载，回到索引渲染。没有 Mesh Shader 支持的设备回退到索引路径。
+
+按 G 查看详细面板。Subpixel meshlets 是读取顶点前剔除的整簇数。Triangles 是剩余簇输出的三角形数。扣除背面和亚像素三角形后得到 Raster input，它只统计主视图 Mesh Shader 路径。按 0 只锁定 LOD 层级。要单独测试亚像素剔除，启动前将 `$env:VECTIS_PACKED_SUBPIXEL='0'` 设为关闭，改为 `'1'` 后重启即可恢复。详见[分簇与实测](../../docs/v02_meshlets.md#vice-city-核心区分组-lod)。
 
 ```powershell
 cargo build --locked --release -p vectis-cli --example core_city

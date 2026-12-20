@@ -42,29 +42,48 @@ struct Command {
 };
 
 cbuffer View : register(b0) {
-    float4 rows[4], planes[6], lodConfig, sun;
-    uint4 counts; // active, command capacity, width, height
-    float4 eye, rightRay, upRay; // rightRay.w = HDRI lighting gain, upRay.w = RTAO radius (m)
-    uint4 lighting; // shadow atlas SRV, sky SRV, sky UAV, shadow tile size
-    float4 lightEast, lightNorth, cascades[4];
-    uint4 cloudGrid; // transfer SRV / UAV, lattice SRV / UAV
-    float4 oldRows[4], eyeShift; // current eye in the previous frame, history usable
-    uint4 hiz; // occluder depth SRV and pyramid level count
-    uint4 weather;
-    uint4 v04Views; // hdr SRV, fxaaSrc SRV, env SRV, env sampler
-    uint4 v04Flags; // shadingMode (0=pbr, 1=pure_texture), fxaa sampler, envMaxMip, dxrHasAlpha
-    uint4 v05Lights;      // [localLightsSrv, clusterSrv, clusterUav, activeLightCount]
-    float4 v05Cluster;    // [tileSizePx(32), tilesX, tilesY, slicesZ(16)]
-    float4 v05ClusterZ;   // [near, far, logScale/invRange, logBias]
-    uint4 v05Diag;        // [localDirectUav, shadowMaskUav, v05Flags, frameSeed]
-    float4 v05SunShadow;  // [snappedSunZ, tanSunRadius, softSamples, pcssMaxTexels]
-    uint4 v05LocalShadow; // [spotAtlasSrv, spotMatsSrv, spotShadowCount, tileSize(512)]
-    uint4 v05Ibl;         // [irradianceSrv, prefilteredSrv, brdfLutSrv, envCubeSrv]
-    uint4 v05IblParams;   // [iblMaxMip(5), brdfSmp, cubeSmp, iblFlags]
-    float clusterLodError; // allowed projected simplification error in pixels
-    uint packedCutSrv, packedPageBase, packedPadding; // zero for dense and .vworld scenes
+    // DXC requires consistent explicit packing throughout a cbuffer. These
+    // offsets preserve the View ABI with either optional extension enabled.
+    float4 rows[4] : packoffset(c0);
+    float4 planes[6] : packoffset(c4);
+    float4 lodConfig : packoffset(c10);
+    float4 sun : packoffset(c11);
+    uint4 counts : packoffset(c12); // active, command capacity, width, height
+    float4 eye : packoffset(c13);
+    float4 rightRay : packoffset(c14); // w = HDRI lighting gain
+    float4 upRay : packoffset(c15); // w = RTAO radius (m)
+    uint4 lighting : packoffset(c16); // shadow atlas SRV, sky SRV, sky UAV, shadow tile size
+    float4 lightEast : packoffset(c17);
+    float4 lightNorth : packoffset(c18);
+    float4 cascades[4] : packoffset(c19);
+    uint4 cloudGrid : packoffset(c23); // transfer SRV / UAV, lattice SRV / UAV
+    float4 oldRows[4] : packoffset(c24);
+    float4 eyeShift : packoffset(c28); // current eye in the previous frame, history usable
+    uint4 hiz : packoffset(c29); // occluder depth SRV and pyramid level count
+    uint4 weather : packoffset(c30);
+    uint4 v04Views : packoffset(c31); // hdr SRV, fxaaSrc SRV, env SRV, env sampler
+    uint4 v04Flags : packoffset(c32); // shadingMode, fxaa sampler, envMaxMip, dxrHasAlpha
+    uint4 v05Lights : packoffset(c33); // [localLightsSrv, clusterSrv, clusterUav, activeLightCount]
+    float4 v05Cluster : packoffset(c34); // [tileSizePx(32), tilesX, tilesY, slicesZ(16)]
+    float4 v05ClusterZ : packoffset(c35); // [near, far, logScale/invRange, logBias]
+    uint4 v05Diag : packoffset(c36); // [localDirectUav, shadowMaskUav, v05Flags, frameSeed]
+    float4 v05SunShadow : packoffset(c37); // [snappedSunZ, tanSunRadius, softSamples, pcssMaxTexels]
+    uint4 v05LocalShadow : packoffset(c38); // [spotAtlasSrv, spotMatsSrv, spotShadowCount, tileSize(512)]
+    uint4 v05Ibl : packoffset(c39); // [irradianceSrv, prefilteredSrv, brdfLutSrv, envCubeSrv]
+    uint4 v05IblParams : packoffset(c40); // [iblMaxMip(5), brdfSmp, cubeSmp, iblFlags]
+    float clusterLodError : packoffset(c41.x); // allowed projected simplification error in pixels
+    uint packedCutSrv : packoffset(c41.y);
+    uint packedPageBase : packoffset(c41.z);
+    uint packedSubpixel : packoffset(c41.w); // subpixel applies to single-sample packed meshes
 #ifdef VECTIS_VT
-    uint4 vtConfig; // metadata SRV, request UAV, first atlas SRV, page table byte offset
+    uint4 vtConfig : packoffset(c42); // metadata SRV, request UAV, first atlas SRV, page table byte offset
+#endif
+#ifdef VECTIS_PACKED_SCENE
+    // Reserve c42 for VT even when virtual textures are disabled.
+    uint4 vsmConfig : packoffset(c43);      // enabled, dirty rectangle count, streamed mask levels, reserved
+    float4 vsmOrigin[4] : packoffset(c44);  // relative east/min, north/max, absolute eye sun Z
+    uint4 vsmTable[256] : packoffset(c48);  // four 16x16 levels, four page IDs per vector
+    uint4 vsmRects[1024] : packoffset(c304); // level, virtual XY, physical XY, extent in pages
 #endif
 };
 // High byte reserved for interactive DisplayMode. Zero for all native captures.
@@ -104,6 +123,7 @@ void Reset() {
     meshStats.Store4(0,0);
     meshStats.Store4(16,0);
     meshStats.Store4(32,0);
+    meshStats.Store2(48,0);
     #endif
 }
 [numthreads(8,8,1)]
@@ -317,14 +337,21 @@ float3 fallbackTangent(float3 n) {
 
 // Strict glTF 2.0 alphaMode == "MASK" discard test: alpha < alphaCutoff discards,
 // alpha == alphaCutoff (e.g. 153/255 == 0.6f) is KEPT.
-void alphaMaskDiscard(Material m, float2 uv0, float2 uv1, float vertexAlpha) {
+void alphaMaskDiscard(Material m, float2 uv0, float2 uv1, float vertexAlpha, bool residentMask = false) {
     if ((m.flags & MAT_FLAG_ALPHA_BLEND) != 0u) discard;
     if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u) {
         float alpha = m.baseColorFactor.a * vertexAlpha;
         if (m.baseTex != 0xffffffff) {
             float2 uv = selectUv(m.uvSets, 0u, uv0, uv1);
-            // Depth, shadow and heat passes consult the exact same mapping
-            // as the color pass, without streaming hidden or off-screen pages.
+            // Coarse VSM pages must be independent of the camera's streamed mip set.
+            // Nearby shadows use the exact color mapping without generating feedback.
+#if defined(VECTIS_PACKED_SCENE) && defined(VECTIS_VT)
+            if (residentMask && vtConfig.x != 0u) {
+                Texture2D<float4> tail = ResourceDescriptorHeap[NonUniformResourceIndex(m.baseTex)];
+                SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(m.baseSmp)];
+                alpha *= tail.Sample(smp, uv).a;
+            } else
+#endif
             alpha *= sampleMaterial(m.baseTex, m.baseSmp, uv, false).a;
         }
         if (alpha < m.emissiveAndCutoff.w) {

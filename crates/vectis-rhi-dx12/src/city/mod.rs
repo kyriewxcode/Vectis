@@ -33,6 +33,7 @@ use occlusion::Occlusion;
 mod dxil_cache;
 mod memory;
 mod mips;
+mod vsm;
 mod vt;
 mod vt_cache;
 mod vt_source;
@@ -172,6 +173,8 @@ pub struct View {
     pub local_lights_enabled: bool,
     pub local_lights: Vec<vectis_protocol::LocalLightSpec>,
     pub soft_shadows: bool,
+    /// Cache sunlight in virtual pages for packed scenes with PCF shadows.
+    pub virtual_shadows: bool,
     pub sun_angular_radius_deg: f32,
     pub local_shadows: bool,
     pub ibl_mode: IblMode,
@@ -212,6 +215,7 @@ impl View {
             local_lights_enabled: true,
             local_lights: Vec::new(),
             soft_shadows: false,
+            virtual_shadows: true,
             sun_angular_radius_deg: vectis_protocol::DEFAULT_SUN_ANGULAR_RADIUS_DEG as f32,
             local_shadows: false,
             ibl_mode: IblMode::SplitSum,
@@ -707,7 +711,7 @@ impl Renderer {
         self.storage
             .update(&mut self.ctx, completed, entities.iter(), resident, sources)?;
         self.storage.entities.extend_from_slice(entities);
-        self.invalidate_dxr();
+        self.invalidate_scene_caches();
         self.collect_mesh();
         Ok(())
     }
@@ -728,7 +732,7 @@ impl Renderer {
             sources,
         )?;
         self.storage.entities.extend_from_slice(entities);
-        self.invalidate_dxr();
+        self.invalidate_scene_caches();
         self.collect_mesh();
         Ok(())
     }
@@ -746,7 +750,7 @@ impl Renderer {
             rotations,
         )?;
         if changed {
-            self.invalidate_dxr();
+            self.invalidate_scene_caches();
         }
         Ok(changed)
     }
@@ -769,7 +773,7 @@ impl Renderer {
             sources,
         )?;
         if changed {
-            self.invalidate_dxr();
+            self.invalidate_scene_caches();
         }
         Ok(changed)
     }
@@ -821,7 +825,7 @@ impl Renderer {
             &cells,
             &Sources::from_chunks(chunks),
         )?;
-        self.invalidate_dxr();
+        self.invalidate_scene_caches();
         self.collect_mesh();
         Ok(())
     }
@@ -931,12 +935,19 @@ impl Renderer {
         }
         path
     }
+    fn invalidate_scene_caches(&mut self) {
+        self.invalidate_dxr();
+        if let Some(cache) = self.targets.as_mut().and_then(|t| t.vsm.as_mut()) {
+            *cache = vsm::Cache::default();
+        }
+    }
     fn effective_view(&self, requested: &View) -> View {
         let mut v = requested.clone();
         if v.lod_colors && v.channels.contains(&Channel::OverdrawLod) {
             v.channels.insert(Channel::EntityId);
         }
         self.render_path(&v).apply_to(&mut v);
+        v.virtual_shadows &= self.storage.is_packed_scene() && !v.soft_shadows && !v.dxr;
         v
     }
     pub fn prepare(&mut self, v: &View) -> Result<()> {
@@ -1107,6 +1118,10 @@ impl Renderer {
         }
         slot.mark_mesh_submitted(fence);
         let targets = self.targets.as_mut().unwrap();
+        if let Some(flight) = &mut slot.vsm {
+            // Publish only after submission. All atlas accesses share the direct queue.
+            targets.vsm = flight.next.take();
+        }
         if let Some(rays) = &slot.rays {
             rays.publish(&mut targets.rays);
         }

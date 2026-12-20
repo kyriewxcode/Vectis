@@ -75,6 +75,70 @@ fn fixture(dir: &Path, lod: &Path) -> Result<()> {
 }
 
 #[test]
+fn virtual_sun_caches_only_submitted_pages_and_resets_on_light_change() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    fixture(tmp.path(), &tmp.path().join("lod.bin"))?;
+    let mut r = Renderer::open_packed_scene(tmp.path(), 256 << 20, true)?;
+    let camera = |x| Camera::look_at(DVec3::new(x, 0., -4.), DVec3::new(x, 0., 0.), 60., 1.);
+    let mut v = View::new(192, 192, camera(0.));
+    v.shadows = true;
+    v.cluster_lod_error = 2.;
+    // Discarding a command list must not let a later frame sample unwritten pages.
+    assert!(r
+        .submit_with(0, &v, |_, _| anyhow::bail!("cancel submission"))
+        .is_err());
+    for frame in 1..=3 {
+        r.submit(frame, &v)?;
+    }
+    let frames = r.drain()?;
+    assert_eq!(frames.len(), 3);
+    let first = frames[0].telemetry.vsm.unwrap();
+    assert_eq!(first.requested, first.updated);
+    assert!(first.requested > 0 && first.draws > 0 && first.triangles > 0);
+    for frame in &frames[1..] {
+        let s = frame.telemetry.vsm.unwrap();
+        assert_eq!((s.updated, s.rects, s.draws, s.triangles), (0, 0, 0, 0));
+        assert!(frame.data == frames[0].data);
+    }
+    v.camera = camera(8.);
+    r.submit(4, &v)?;
+    let shifted = r.drain()?[0].telemetry.vsm.unwrap();
+    assert!(shifted.updated > 0 && shifted.updated < shifted.requested);
+    // Rotate in place, then return past a physical wrap. A hot hit must agree
+    // with fresh rendering, including the portion outside the previous view.
+    v.camera = Camera::look_at(DVec3::new(8., 0., -4.), DVec3::new(8., 0., -8.), 60., 1.);
+    r.submit(5, &v)?;
+    let turned = r.drain()?[0].telemetry.vsm.unwrap();
+    assert!(turned.updated > 0);
+    v.camera = camera(260.);
+    r.submit(6, &v)?;
+    assert!(r.drain()?[0].telemetry.vsm.unwrap().evicted > 0);
+    v.camera = camera(0.);
+    r.submit(7, &v)?;
+    let returned = r.drain()?;
+    assert!(returned[0].data == frames[0].data);
+    v.sun = Some([30., 35.]);
+    r.submit(8, &v)?;
+    let changed = r.drain()?[0].telemetry.vsm.unwrap();
+    assert!(changed.updated > 0 && changed.updated == changed.requested);
+    v.cluster_lod_error = 0.;
+    r.submit(9, &v)?;
+    let locked = r.drain()?[0].telemetry.vsm.unwrap();
+    assert_eq!(locked.updated, locked.requested);
+    v.virtual_shadows = false;
+    let csm = r.capture(&v)?;
+    assert!(csm.telemetry.vsm.is_none() && csm.telemetry.passes.contains_key("sun_cull"));
+    v.virtual_shadows = true;
+    v.soft_shadows = true;
+    assert!(r.capture(&v)?.telemetry.vsm.is_none());
+    v.soft_shadows = false;
+    v.shadows = false;
+    assert!(r.capture(&v)?.telemetry.vsm.is_none());
+    assert_eq!(r.messages(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
 fn packed_mesh_depth_and_color_follow_the_same_cut() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let lod = tmp.path().join("lod.bin");
@@ -107,7 +171,58 @@ fn packed_mesh_depth_and_color_follow_the_same_cut() -> Result<()> {
         let stats = frame.telemetry.mesh.unwrap();
         assert_eq!(stats.lod_histogram[level], 1);
         assert_eq!((stats.triangles, stats.lod_skipped), (triangles, 1));
+        assert_eq!(stats.subpixel, 0);
         assert!(!stats.streaming && stats.resident_bytes > 0);
+    }
+    // At z=-1024 the square spans ~0.325 pixels. Even dimensions put it
+    // between samples, while an odd viewport places a sample on its center.
+    // At -336 the edge is within 0.006 px of a sample: keep it for raster snap.
+    let enabled = !matches!(
+        std::env::var("VECTIS_PACKED_SUBPIXEL").as_deref(),
+        Ok("0" | "off" | "false")
+    );
+    let mut clipped = Camera::look_at(
+        DVec3::new(-1024., 0., -1024.),
+        DVec3::new(0., 0., 0.),
+        60.,
+        1.,
+    );
+    // Keep the shared vertex behind the near plane and two corners in front.
+    clipped.near = 1024. * std::f32::consts::SQRT_2 + 0.25;
+    // The whole meshlet covers a sample but two of its triangles cannot.
+    let offset = Camera::look_at(
+        DVec3::new(0.5, 0.4, -1024.),
+        DVec3::new(0.5, 0.4, 0.),
+        60.,
+        1.,
+    );
+    for (w, h, cam, tiny, expected, covered) in [
+        (192, 192, camera(-1024.), true, 0, false),
+        (193, 192, camera(-1024.), true, 0, false),
+        (192, 193, camera(-1024.), true, 0, false),
+        (193, 193, camera(-1024.), false, 0, true),
+        (193, 193, offset, false, 2, true),
+        (192, 192, camera(-336.), false, 0, false),
+        (192, 192, clipped, false, 0, false),
+    ] {
+        let mut view = View::new(w, h, cam);
+        view.channels = v.channels.clone();
+        view.hi_z = true;
+        let indexed = r.capture(&view)?;
+        assert_eq!(indexed.ids()?.contains(&23), covered, "{w}x{h} {cam:?}");
+        view.mesh_shaders = true;
+        let mesh = r.capture(&view)?;
+        mesh.verify()?;
+        assert!(mesh.data == indexed.data, "{w}x{h} {cam:?}");
+        let stats = mesh.telemetry.mesh.unwrap();
+        assert_eq!(stats.subpixel_meshlets, u32::from(enabled && tiny));
+        assert_eq!(stats.triangles, if enabled && tiny { 0 } else { 4 });
+        assert_eq!(stats.backfaces, 0);
+        assert_eq!(
+            stats.subpixel,
+            if enabled { expected } else { 0 },
+            "{w}x{h} {cam:?}"
+        );
     }
     assert_eq!(r.messages(), Vec::<String>::new());
     Ok(())

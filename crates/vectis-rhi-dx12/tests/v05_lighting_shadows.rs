@@ -265,7 +265,9 @@ fn write_uv_sphere_gltf(
             let b = (r + 1) * stride + s;
             let c = (r + 1) * stride + (s + 1);
             let d = r * stride + (s + 1);
-            indices.extend_from_slice(&[a, b, d, b, c, d]);
+            // Increasing phi runs south. Cross the theta tangent with the
+            // phi tangent so the front face agrees with the radial normal.
+            indices.extend_from_slice(&[a, d, b, b, d, c]);
         }
     }
     write_pbr_gltf(
@@ -1186,7 +1188,11 @@ fn v05_m27_split_sum_ibl_white_furnace_and_live_exr() -> Result<()> {
             }
         }
         ensure!(
-            count > 100 && sphere_max_err <= 0.02,
+            count > 100,
+            "insufficient front-facing samples on {id_name}: {count}"
+        );
+        ensure!(
+            sphere_max_err <= 0.02,
             "White Furnace failed on {id_name}: count={count}, max_err={sphere_max_err:.4} > 0.02"
         );
     }

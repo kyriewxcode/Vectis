@@ -42,6 +42,24 @@ float2 tileOrigin(uint level) {
     return float2(level & 1u, level >> 1u);
 }
 
+#ifdef VECTIS_PACKED_SCENE
+// The logical 2048x2048 window starts at a texel corner. Increasing virtual
+// Y points south, whereas lightPoint returns north as its second component.
+float2 vsmTexel(float3 p, uint level) {
+    return (lightPoint(p) - vsmOrigin[level].xy) * float2(1.0, -1.0) / cascades[level].w;
+}
+
+float vsmDepth(float3 p, uint level) {
+    // Cached pages survive camera motion. Both sides must compare in world Z.
+    float worldDepth = dot(p, sun.xyz) + vsmOrigin[level].z;
+    return 0.5 + worldDepth / 32768.0;
+}
+
+uint2 vsmUnpackXY(uint packed) {
+    return uint2(packed & 0xffffu, packed >> 16u);
+}
+#endif
+
 // Sweep the caster towards possible receivers, clipping the interval of
 // distances against the four side planes. An offscreen caster can still
 // shadow visible pixels. SkyPS also draws ground beyond the far clip plane.
@@ -107,6 +125,7 @@ void SunCull(uint3 id : SV_DispatchThreadID) {
 }
 
 struct SunVertex {
+    nointerpolation uint residentMask : TEXCOORD2;
     float4 clip : SV_Position;
     float4 edges : SV_ClipDistance0;
     float2 uv0 : TEXCOORD0;
@@ -122,10 +141,29 @@ SunVertex SunVS(uint id : SV_VertexID) {
     Vertex v = fetchVertex(first + id);
     float3 p = origins[inst.chunk].xyz
         + (inst.position + quatRotate(inst.rotation, v.position * inst.scale));
-    float2 xy = lightClip(p, level);
     SunVertex o;
-    o.edges = float4(1.0 + xy, 1.0 - xy);
-    o.clip = float4(0.5 * xy + (tileOrigin(level) - 0.5) * float2(1.0, -1.0), lightDepth(p), 1.0);
+    o.residentMask = 0u;
+#ifdef VECTIS_PACKED_SCENE
+    [branch] if (vsmConfig.x != 0u) {
+        // The indirect command encodes a dirty rectangle instead of a cascade.
+        uint4 rect = vsmRects[level];
+        uint cascade = rect.x;
+        o.residentMask = uint(cascade >= vsmConfig.z);
+        float2 local = vsmTexel(p, cascade) - float2(vsmUnpackXY(rect.y) << 7u);
+        float2 physical = float2(vsmUnpackXY(rect.z) << 7u) + local;
+        float2 extent = float2(vsmUnpackXY(rect.w) << 7u);
+        // Clip in rectangle-local texels. Neighboring physical pages can belong
+        // to other cascades and may not be rewritten during this frame.
+        o.edges = float4(local, extent - local);
+        o.clip = float4(physical * float2(1.0 / 2048.0, -1.0 / 2048.0) + float2(-1.0, 1.0),
+                        vsmDepth(p, cascade), 1.0);
+    } else
+#endif
+    {
+        float2 xy = lightClip(p, level);
+        o.edges = float4(1.0 + xy, 1.0 - xy);
+        o.clip = float4(0.5 * xy + (tileOrigin(level) - 0.5) * float2(1.0, -1.0), lightDepth(p), 1.0);
+    }
     o.uv0 = v.uv0;
     o.uv1 = v.uv1;
     o.alpha = vertexColor(v).a;
@@ -134,7 +172,7 @@ SunVertex SunVS(uint id : SV_VertexID) {
 }
 
 void SunPS(SunVertex i) {
-    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1, i.alpha);
+    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1, i.alpha, i.residentMask != 0u);
 }
 
 // Clamped bilinear depth comparison strictly inside [tileMin, tileMax].
@@ -157,12 +195,12 @@ float sampleShadowBilinear(
     return lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);
 }
 
-void csmReceiverAndCompare(
+void sunReceiverAndBias(
     float3 p,
     float3 n,
     uint level,
     out float3 receiver,
-    out float compare,
+    out float bias,
     out float stepSize,
     out float sinTheta
 ) {
@@ -174,11 +212,98 @@ void csmReceiverAndCompare(
     float normalBias = min((0.35 + 1.10 * sinTheta) * stepSize, maxNormalBias);
     receiver = p + n * normalBias;
     float slopeTan = min(sinTheta / max(facing, 0.05), 4.0);
-    compare = lightDepth(receiver) + stepSize * (0.42 + 0.55 * slopeTan) / 32768.0;
+    bias = stepSize * (0.42 + 0.55 * slopeTan) / 32768.0;
 }
+
+void csmReceiverAndCompare(
+    float3 p, float3 n, uint level, out float3 receiver,
+    out float compare, out float stepSize, out float sinTheta
+) {
+    float bias;
+    sunReceiverAndBias(p, n, level, receiver, bias, stepSize, sinTheta);
+    compare = lightDepth(receiver) + bias;
+}
+
+#ifdef VECTIS_PACKED_SCENE
+// Return a zero-based physical page or an invalid sentinel. Check before
+// looking up the packed four-ID vector, including at logical window edges.
+uint vsmPage(uint level, int2 texel) {
+    if (any(uint2(texel) >= 2048u)) return 0xffffffffu;
+    uint2 page = uint2(texel) >> 7u;
+    uint i = level * 256u + page.y * 16u + page.x;
+    return vsmTable[i >> 2u][i & 3u] - 1u;
+}
+
+int2 vsmPageBase(uint page) {
+    return int2(page & 31u, page >> 5u) * 128;
+}
+
+// Only the two-texel border needs per-tap translation. Negative visibility
+// requests a retry of the complete filter on a coarser level.
+float vsmBorderPCF(Texture2D<float> atlas, uint level, float2 texel, float compare, float2x2 rot) {
+    float sum = 0.0;
+    float weight = 0.0;
+    [loop] for (int y = -2; y <= 2; ++y) {
+        [loop] for (int x = -2; x <= 2; ++x) {
+            float2 grid = float2(x, y);
+            int2 tap = int2(floor(texel + mul(rot, grid * 0.62)));
+            uint page = vsmPage(level, tap);
+            if (page >= 1024u) return -1.0;
+            int2 coord = vsmPageBase(page) + (tap & 127);
+            float w = exp(-0.28 * dot(grid, grid));
+            sum += w * (compare >= atlas.Load(int3(coord, 0)) ? 1.0 : 0.0);
+            weight += w;
+        }
+    }
+    return sum / weight;
+}
+
+float vsmVisibility(float3 p, float3 n, uint level, float2 screenPos) {
+    Texture2D<float> atlas = ResourceDescriptorHeap[lighting.x];
+    float s, c;
+    sincos(ignHash(screenPos) * (2.0 * PI), s, c);
+    float2x2 rot = float2x2(c, -s, s, c);
+    [loop] for (uint l = level; l < 4u; ++l) {
+        float3 receiver;
+        float bias, stepSize, sinTheta;
+        sunReceiverAndBias(p, n, l, receiver, bias, stepSize, sinTheta);
+        float2 texel = vsmTexel(receiver, l);
+        int2 center = int2(floor(texel));
+        uint page = vsmPage(l, center);
+        if (page >= 1024u) continue;
+        float compare = vsmDepth(receiver, l) + bias;
+        int2 local = center & 127;
+        // The furthest rotated tap is sqrt(8)*0.62 < 2 texels from the center.
+        [branch] if (any(local < 2) || any(local > 125)) {
+            float border = vsmBorderPCF(atlas, l, texel, compare, rot);
+            if (border >= 0.0) return border;
+            continue;
+        }
+        // All 25 taps address one page. Round in logical space before applying
+        // the integer translation so a relocated tile doesn't shift the filter.
+        int2 offset = vsmPageBase(page) + local - center;
+        float sum = 0.0;
+        float weight = 0.0;
+        [unroll] for (int y = -2; y <= 2; ++y) {
+            [unroll] for (int x = -2; x <= 2; ++x) {
+                float2 grid = float2(x, y);
+                float w = exp(-0.28 * dot(grid, grid));
+                int2 coord = int2(floor(texel + mul(rot, grid * 0.62))) + offset;
+                sum += w * (compare >= atlas.Load(int3(coord, 0)) ? 1.0 : 0.0);
+                weight += w;
+            }
+        }
+        return sum / weight;
+    }
+    return 1.0;
+}
+#endif
 
 // 5x5 rotated Gaussian-weighted PCF clamped strictly within the cascade's atlas tile.
 float visibilityPCF(float3 p, float3 n, uint level, float2 screenPos) {
+#ifdef VECTIS_PACKED_SCENE
+    [branch] if (vsmConfig.x != 0u) return vsmVisibility(p, n, level, screenPos);
+#endif
     float3 receiver;
     float compare, stepSize, sinTheta;
     csmReceiverAndCompare(p, n, level, receiver, compare, stepSize, sinTheta);
@@ -353,6 +478,7 @@ SunVertex SpotShadowVS(uint id : SV_VertexID) {
     );
 
     SunVertex o;
+    o.residentMask = 0u;
     // Clip strictly to the spot's own frustum before atlas tile placement.
     o.edges = float4(clip.w + clip.x, clip.w - clip.x, clip.w + clip.y, clip.w - clip.y);
     float tileX = m.biasTile.y;

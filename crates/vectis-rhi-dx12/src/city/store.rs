@@ -218,6 +218,7 @@ pub(super) struct Storage {
     dxc: DxcToolInfo,
     arenas: [Arena; 5],
     packed_geometry: Option<[ID3D12Resource; 2]>,
+    pub(super) packed_cutouts: BTreeMap<u32, Vec<u32>>,
     /// Static scenes share one immutable index-only hierarchy across all views.
     pub(super) packed_lod: Option<mesh::Flight>,
     pub(super) packed_pages: Option<mesh::packed::Index>,
@@ -382,6 +383,7 @@ impl Storage {
             dxc,
             arenas,
             packed_geometry: None,
+            packed_cutouts: BTreeMap::new(),
             packed_lod: None,
             packed_pages: None,
             render_pack: pack,

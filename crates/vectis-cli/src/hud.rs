@@ -122,6 +122,7 @@ impl Panel {
         let memory = geometry + if lod.is_some() { 114. } else { 78. };
         let bottom = memory
             + 94.
+            + if f.vsm.is_some() { 22. } else { 0. }
             + if mesh.is_some() { 22. } else { 0. }
             + if self.vt.is_some() { 22. } else { 0. };
         p.rect_filled(
@@ -264,7 +265,10 @@ impl Panel {
             geometry + 61.,
             11.,
             blue,
-            &format!("Frustum {rejected}"),
+            &format!(
+                "{} {rejected}",
+                if self.packed { "Other" } else { "Frustum" }
+            ),
         );
         right(geometry + 61., violet, &format!("Hi-Z {hiz}"));
         if let Some(m) = lod {
@@ -332,6 +336,15 @@ impl Panel {
             meter(row, "VT", resident as u64, slots as u64, mint, "pg");
         }
         let missing = self.vt.map_or(0, |v| v[3]);
+        if let Some(v) = f.vsm {
+            row += 22.;
+            label(28., row, 12., violet, "VSM");
+            right(
+                row,
+                white,
+                &format!("{} updated   {} / 1024 pg", v.updated, v.resident),
+            );
+        }
         let pages = mesh.map_or(0, |m| m.missing_pages);
         let status = if self.packed {
             match self.lod_error {
@@ -424,14 +437,47 @@ impl Panel {
                             "Frustum / Hi-Z",
                             format!(
                                 "{} / {}",
-                                m.culled.saturating_sub(m.occluded_meshlets),
+                                m.culled
+                                    .saturating_sub(m.occluded_meshlets)
+                                    .saturating_sub(m.subpixel_meshlets),
                                 m.occluded_meshlets
                             ),
                         ),
-                        ("Backfaces", m.backfaces.to_string()),
                     ]);
+                    if self.packed {
+                        geometry.push(("Subpixel meshlets", m.subpixel_meshlets.to_string()));
+                        geometry.push((
+                            "Backfaces / subpixel",
+                            format!("{} / {}", m.backfaces, m.subpixel),
+                        ));
+                        geometry.push((
+                            "Raster input",
+                            tris.saturating_sub(m.backfaces)
+                                .saturating_sub(m.subpixel)
+                                .to_string(),
+                        ));
+                    } else {
+                        geometry.push(("Backfaces", m.backfaces.to_string()));
+                    }
                 }
                 sections.push(("VISIBILITY", geometry));
+                if let Some(v) = f.vsm {
+                    sections.push((
+                        "VIRTUAL SUN SHADOWS",
+                        vec![
+                            ("Resident pages", format!("{} / 1024", v.resident)),
+                            (
+                                "Updated / needed",
+                                format!("{} / {}", v.updated, v.requested),
+                            ),
+                            ("Evicted / regions", format!("{} / {}", v.evicted, v.rects)),
+                            (
+                                "Draws / triangles",
+                                format!("{} / {}", v.draws, v.triangles),
+                            ),
+                        ],
+                    ));
+                }
                 if let Some(m) = &f.mesh {
                     let mut lod = Vec::new();
                     if let Some(error) = self.lod_error {

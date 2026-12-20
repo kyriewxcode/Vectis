@@ -298,6 +298,7 @@ impl App<'_> {
             row.triangles = t.triangles;
             row.near = t.near;
             row.occlusion = t.occlusion;
+            row.vsm = t.vsm;
             row.mesh = t.mesh;
             row.dxr = t.dxr;
             row.fence = t.fence;

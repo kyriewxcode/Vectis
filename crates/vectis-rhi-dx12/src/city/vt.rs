@@ -365,6 +365,9 @@ impl Runtime {
     pub fn atlas_budget_bytes(&self) -> u64 {
         self.atlas_budget_bytes
     }
+    pub(super) fn generation(&self, texture: u32) -> u64 {
+        self.cache.generation(self.meta[texture as usize][3])
+    }
     pub fn progress(&self) -> (usize, CacheStats) {
         (self.slots, self.cache.stats())
     }

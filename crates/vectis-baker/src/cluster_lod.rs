@@ -75,6 +75,9 @@ impl Hierarchy {
 
 const GROUP_SIZE: usize = 4;
 const MAX_LEVEL: u32 = 8;
+// Packed clusters reference the source VB and are not subject to the VMS
+// streaming format's 8-level limit. The cap guards against tiny reductions.
+const INDEXED_MAX_LEVEL: u32 = 14;
 const MIN_TRIS: usize = 8;
 // Normal, both UV channels and linear vertex color. Preserve source vertices,
 // including their tangent frames, rather than interpolating new ones at seams.
@@ -92,13 +95,22 @@ struct Group {
     nodes: Vec<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Reduction {
+    Exact,
+    Paired,
+    Interior,
+    Contour,
+}
+
 fn partition(
     groups: Vec<Group>,
     vertices: &VertexDataAdapter<'_>,
     positions: &[u32],
+    target: usize,
 ) -> Vec<Group> {
     let mut ids = vec![0; groups.len()];
-    let count = if groups.len() <= GROUP_SIZE {
+    let count = if groups.len() <= target {
         1
     } else {
         let mut indices = Vec::new();
@@ -107,7 +119,7 @@ fn partition(
             indices.extend(group.indices.iter().map(|&i| positions[i as usize]));
             sizes.push(group.indices.len() as u32);
         }
-        meshopt::partition_clusters_with_positions(&mut ids, &indices, &sizes, vertices, GROUP_SIZE)
+        meshopt::partition_clusters_with_positions(&mut ids, &indices, &sizes, vertices, target)
     };
     let mut result: Vec<_> = (0..count).map(|_| Group::default()).collect();
     for (id, group) in ids.into_iter().zip(groups) {
@@ -215,6 +227,9 @@ struct Builder<'a> {
     vertices: VertexDataAdapter<'a>,
     attributes: Vec<f32>,
     positions: Vec<u32>,
+    // A source position can be shared through several UV/normal wedges.
+    // A coarser cut must never move it independently across material slots.
+    shared: Vec<bool>,
     locked: Vec<bool>,
     colored: bool,
     // Fully resident packs already have vertex attributes on the GPU. Keep
@@ -257,21 +272,45 @@ impl Builder<'_> {
         Ok(id)
     }
 
-    fn simplify(&mut self, indices: &[u32], paired: bool) -> Option<(Vec<u32>, f32)> {
+    fn simplify(&mut self, indices: &[u32], mode: Reduction) -> Option<(Vec<u32>, f32)> {
+        let paired = mode != Reduction::Exact;
+        let retry = matches!(mode, Reduction::Interior | Reduction::Contour);
         let triangles = indices.len() / 3;
-        if triangles <= MIN_TRIS {
+        let min_tris = if retry { 4 } else { MIN_TRIS };
+        if triangles <= min_tris {
             return None;
         }
-        let edges = exterior(indices, &self.positions, paired);
+        // Only the complete opaque primitive can relax its own outer contour.
+        // Never relax a partition cut. Preserve shared and non-manifold edges.
+        let contour = mode == Reduction::Contour;
+        let constraints = |indices: &[u32]| {
+            let mut edges = exterior(indices, &self.positions, paired);
+            if contour {
+                let pos = |id: u32| self.positions[id as usize] as usize;
+                let key = |(a, b)| (pos(a).min(pos(b)), pos(a).max(pos(b)));
+                edges = edges
+                    .chunk_by(|a, b| key(*a) == key(*b))
+                    .filter(|pair| {
+                        let (a, b) = pair[0];
+                        pair.len() > 1 || self.shared[pos(a)] || self.shared[pos(b)]
+                    })
+                    .flatten()
+                    .copied()
+                    .collect();
+            }
+            edges
+        };
+        let edges = constraints(indices);
         for &(a, b) in &edges {
             self.locked[a as usize] = true;
             self.locked[b as usize] = true;
         }
         let mut error = 0.;
-        // Retain the individual attribute wedges. meshopt can collapse
-        // the two sides of a paired seam together, but cannot arbitrarily
-        // cross discontinuities (Permissive is deliberately disabled).
-        let regularization = if paired {
+        // Retry stalled packed groups across internal attribute wedges.
+        // Constrained edges must still match by original vertex ID.
+        let regularization = if retry {
+            SimplifyOptions::Permissive | SimplifyOptions::RegularizeLight
+        } else if paired {
             SimplifyOptions::RegularizeLight
         } else {
             SimplifyOptions::Regularize
@@ -283,10 +322,13 @@ impl Builder<'_> {
             &WEIGHTS,
             std::mem::size_of_val(&WEIGHTS),
             &self.locked,
-            3 * (triangles / 2).max(MIN_TRIS),
+            3 * (triangles / 2).max(min_tris),
             f32::MAX,
-            SimplifyOptions::LockBorder
-                | SimplifyOptions::Sparse
+            (if contour {
+                SimplifyOptions::Prune
+            } else {
+                SimplifyOptions::LockBorder
+            }) | SimplifyOptions::Sparse
                 | regularization
                 | SimplifyOptions::ErrorAbsolute
                 | SimplifyOptions::PreserveFolds,
@@ -317,7 +359,7 @@ impl Builder<'_> {
                 .0
                 .iter()
                 .any(|tri| collinear(tri, self.g))
-            || exterior(&reduced, &self.positions, paired) != edges
+            || constraints(&reduced) != edges
         {
             return None;
         }
@@ -379,18 +421,37 @@ impl Builder<'_> {
         if groups.is_empty() {
             return Ok(());
         }
-        for _ in 0..MAX_LEVEL {
+        let packed = self.indexed.is_some();
+        let limit = if packed { INDEXED_MAX_LEVEL } else { MAX_LEVEL };
+        for round in 0..limit {
             let previous_count = groups.len();
             let mut advanced = false;
             let mut next = Vec::new();
-            for group in partition(groups, &self.vertices, &self.positions) {
-                let Some((indices, delta)) = self.simplify(&group.indices, paired).or_else(|| {
-                    if paired {
-                        self.simplify(&group.indices, false)
-                    } else {
-                        None
-                    }
-                }) else {
+            // Repartition the entire frontier, including stalled groups. Keep
+            // each replacement atomic so neighbouring branches can refine
+            // independently without ever emitting half of a replacement.
+            let target = match (packed, round) {
+                (true, 0) => 8,
+                (true, 1) => 6,
+                _ => GROUP_SIZE,
+            };
+            let merged = partition(groups, &self.vertices, &self.positions, target);
+            let whole = merged.len() == 1;
+            for group in merged {
+                // Prefer ordinary collapses. Only try simplifying a free
+                // contour when a whole primitive still exceeds a meshlet.
+                let modes = [
+                    paired.then_some(Reduction::Paired),
+                    Some(Reduction::Exact),
+                    packed.then_some(Reduction::Interior),
+                    (packed && whole && group.indices.len() / 3 > meshlet::CLUSTER_MAX_TRIS)
+                        .then_some(Reduction::Contour),
+                ];
+                let reduced = modes
+                    .into_iter()
+                    .flatten()
+                    .find_map(|mode| self.simplify(&group.indices, mode));
+                let Some((indices, delta)) = reduced else {
                     next.push(group);
                     continue;
                 };
@@ -520,10 +581,25 @@ fn build_inner<'a>(
         0,
     )
     .map_err(|_| invalid("invalid cluster LOD vertex layout"))?;
+    let positions = meshopt::generate_position_remap(&vertices);
+    let mut shared = Vec::new();
+    if indexed.is_some() {
+        shared.resize(positions.len(), false);
+        let mut owners = vec![usize::MAX; positions.len()];
+        for (slot, sub) in g.submeshes.iter().enumerate() {
+            let first = sub.first_index as usize;
+            for &i in &g.indices[first..first + sub.index_count as usize] {
+                let p = positions[i as usize] as usize;
+                shared[p] |= owners[p] != usize::MAX && owners[p] != slot;
+                owners[p] = slot;
+            }
+        }
+    }
     let mut builder = Builder {
         g,
         attributes,
-        positions: meshopt::generate_position_remap(&vertices),
+        positions,
+        shared,
         locked: vec![false; g.vertices.len()],
         vertices,
         colored: indexed.is_none() && g.vertices.iter().any(|v| v.color != [255; 4]),
@@ -921,6 +997,50 @@ mod tests {
         g.submeshes[1].first_index -= 3;
         g.vertices[0].position[0] = f32::NAN;
         assert!(build(&g).is_err());
+    }
+
+    #[test]
+    fn indexed_regrouping_keeps_shared_seam_and_protected_neighbour() {
+        let g = tiles(true);
+        let h = build_indexed(&g, |slot| slot == 0).unwrap();
+        let second = build_indexed(&g, |slot| slot == 0).unwrap();
+        assert_eq!(h.nodes, second.nodes);
+        assert_eq!(h.clusters, second.clusters);
+        let start = g.submeshes[1].first_index as usize;
+        let mut roots = Vec::new();
+        let mut children = vec![0; h.nodes.len()];
+        let mut leaves = 0;
+        for (id, (node, cluster)) in h.nodes.iter().zip(&h.clusters).enumerate() {
+            if node.level == 0 {
+                leaves += cluster.len();
+            }
+            if cluster[0] >= ROW * ROW {
+                assert_eq!(node.level, 0);
+                assert!(node.parent.is_none());
+                continue;
+            }
+            assert!(cluster.iter().all(|&i| i < ROW * ROW));
+            if let Some(p) = node.parent {
+                let parent = &h.nodes[p as usize];
+                assert!(p as usize > id && parent.level > node.level);
+                assert!(parent.error > node.error);
+                assert!(distance(parent.center, node.center) + node.radius <= parent.radius);
+                children[p as usize] += 1;
+            } else {
+                roots.extend_from_slice(cluster);
+            }
+        }
+        assert_eq!(leaves, g.indices.len());
+        assert!(children.into_iter().any(|count| count > GROUP_SIZE));
+        assert!(h.nodes.iter().any(|node| node.level >= 4));
+        assert!(roots.len() < start / 4);
+        let seam = |indices: &[u32]| {
+            boundary(indices)
+                .into_iter()
+                .filter(|&(a, b, _)| a % ROW == SIDE && b % ROW == SIDE)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seam(&roots), seam(&g.indices[..start]));
     }
 
     #[test]

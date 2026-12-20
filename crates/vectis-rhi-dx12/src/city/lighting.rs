@@ -19,6 +19,7 @@ const SKY: [u32; 2] = [192, 96];
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Lighting {
     pub shadow: bool,
+    pub virtual_sun: bool,
     pub atmosphere: bool,
     pub clouds: bool,
 }
@@ -26,9 +27,9 @@ pub(super) struct Lighting {
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct LightFrame {
     descriptors: [u32; 4],
-    east: [f32; 4],
-    north: [f32; 4],
-    cascades: [[f32; 4]; 4],
+    pub(super) east: [f32; 4],
+    pub(super) north: [f32; 4],
+    pub(super) cascades: [[f32; 4]; 4],
     clouds: [u32; 4],
 }
 pub(super) fn depth_texture(
@@ -79,6 +80,7 @@ impl Lighting {
         let lit = v.needs_lighting() && v.shading_mode == ShadingMode::Pbr;
         Self {
             shadow: lit && v.shadows,
+            virtual_sun: lit && v.shadows && v.virtual_shadows,
             atmosphere: lit && v.environment && v.physical_sky,
             clouds: lit && v.environment && v.weather.enabled,
         }
@@ -149,11 +151,18 @@ impl Lighting {
         let base = scene.view_base;
         let at = |i| scene.texture_heap.at(base + i);
         if self.shadow {
-            let count = u64::from(max_commands.max(1));
+            let side = if self.virtual_sun {
+                vsm::SIDE
+            } else {
+                TILE * 2
+            };
             resources.insert(
                 "sun_atlas",
-                depth_texture(device, [TILE * 2; 2], "sun_atlas", dsv.at(1), at(0))?,
+                depth_texture(device, [side; 2], "sun_atlas", dsv.at(1), at(0))?,
             );
+        }
+        if self.shadow && !self.virtual_sun {
+            let count = u64::from(max_commands.max(1));
             resources.insert("sun_count", uav(device, 32, "sun_count")?);
             resources.insert(
                 "sun_draws",
@@ -219,7 +228,10 @@ impl Lighting {
         Ok(())
     }
     pub fn declare(self, graph: &mut Graph, opaque: &mut Vec<Access>) {
-        if self.shadow {
+        if self.virtual_sun {
+            graph.pass("sun_depth", [Write("sun_atlas", Depth)]);
+            opaque.push(Read("sun_atlas", Shader));
+        } else if self.shadow {
             graph.pass("sun_reset", [Write("sun_count", Uav)]);
             graph.pass("sun_cull", [Update("sun_count"), Write("sun_draws", Uav)]);
             graph.pass(

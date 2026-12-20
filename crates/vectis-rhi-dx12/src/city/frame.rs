@@ -4,6 +4,8 @@ use vectis_render::{graph::Name, metrics::OcclusionStats};
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Telemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub vsm: Option<vectis_render::metrics::VsmStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshStats>,
     pub frame: u64,
     pub fence: u64,
@@ -271,6 +273,7 @@ impl Capture {
 }
 
 const MAX_STAMPS: u32 = 80;
+const STATS_BYTES: u64 = 48 + targets::MESH_STATS_BYTES;
 const HIZ_OFFSET: usize = size_of::<ViewData>() + size_of::<lighting::LightFrame>();
 const WEATHER_OFFSET: usize = HIZ_OFFSET + size_of::<occlusion::HistoryFrame>();
 const V04_OFFSET: usize = WEATHER_OFFSET + 16;
@@ -338,6 +341,8 @@ pub(super) struct Slot {
     total: u32,
     history: Option<bool>,
     pub(super) rays: Option<raytracing::Flight>,
+    pub(super) vsm: Option<vsm::Flight>,
+    sun_upload: vsm::Upload,
     capture: Option<Capture>,
 }
 impl Slot {
@@ -362,13 +367,15 @@ impl Slot {
             slot_index,
             allocator,
             list,
-            view: create_upload_buffer(d, &[0; 1024], "view constants")?,
+            view: create_upload_buffer(d, &vec![0; vsm::VIEW_BYTES], "view constants")?,
+            vsm: None,
+            sun_upload: vsm::Upload::default(),
             origins: create_upload_buffer(d, &vec![0; 16 * chunks.max(1)], "chunk origins")?,
             local_lights_buf: None,
             spot_mats_buf: None,
             wire_buf: None,
             mesh: None,
-            stats: readback(d, 96, "stats.readback")?,
+            stats: readback(d, STATS_BYTES, "stats.readback")?,
             query: query.context("timestamp query heap")?,
             stamps: readback(d, MAX_STAMPS as u64 * 8, "timestamp.readback")?,
             passes: Vec::new(),
@@ -488,13 +495,27 @@ impl Slot {
         write(
             &self.view,
             V05_SHADOW_IBL_OFFSET + size_of::<V05ShadowIblFrame>(),
-            bytemuck::bytes_of(&[v.cluster_lod_error.to_bits(), cut, pages, 0]),
+            bytemuck::bytes_of(&[
+                v.cluster_lod_error.to_bits(),
+                cut,
+                pages,
+                u32::from(t.packed_subpixel),
+            ]),
         )?;
         let vt_config =
             s.vt.as_ref()
                 .map_or([0; 4], |vt| vt.config(self.slot_index));
         write(&self.view, 672, bytemuck::bytes_of(&vt_config))?;
         let (lights, snapped_sun_z) = t.lighting.constants(v, s, [x, y, z]);
+        self.vsm = if let Some(cache) = &t.vsm {
+            let projection = vsm::Projection::new(&lights, [x, y, z]);
+            let flight = cache.prepare(&mut self.sun_upload, &self.view, s, v, &f, projection)?;
+            self.sun_upload.stage(d)?;
+            Some(flight)
+        } else {
+            write(&self.view, vsm::OFFSET, &[0; 16])?;
+            None
+        };
         write(
             &self.view,
             size_of::<ViewData>(),
@@ -785,6 +806,12 @@ impl Slot {
                         list.SetPipelineState(cull);
                         list.Dispatch(self.total.div_ceil(64).max(1), 1, 1);
                     }
+                    "sun_depth" if t.lighting.virtual_sun => {
+                        self.vsm
+                            .as_ref()
+                            .context("missing virtual sun plan")?
+                            .draw(list, p, t, &self.sun_upload)?;
+                    }
                     "sun_reset" | "sun_cull" | "sun_depth" | "atmosphere" | "cloud_lattice"
                     | "cloud_integrate" => t.lighting_pass(name, list, p)?,
                     "local_shadow_reset" | "local_shadow_cull" | "local_shadow_depth"
@@ -840,7 +867,7 @@ impl Slot {
                                 48,
                                 &t.resources["mesh_stats"],
                                 0,
-                                48,
+                                targets::MESH_STATS_BYTES,
                             );
                         }
                         if t.hiz.is_some() {
@@ -916,7 +943,7 @@ impl Slot {
         let counts = read(
             &self.stats,
             if self.mesh.is_some() {
-                96
+                STATS_BYTES as usize
             } else if self.history.is_some() {
                 48
             } else {
@@ -961,9 +988,14 @@ impl Slot {
         let mesh = if let Some(flight) = self.mesh.take() {
             let [meshlets, culled, submitted, occluded_meshlets]: [u32; 4] =
                 bytemuck::pod_read_unaligned(&counts[48..64]);
+            let [backfaces, subpixel, subpixel_meshlets]: [u32; 3] =
+                bytemuck::pod_read_unaligned(&counts[92..104]);
             ensure!(
                 occluded_meshlets <= culled
+                    && subpixel_meshlets <= culled - occluded_meshlets
                     && culled <= meshlets
+                    && backfaces <= submitted
+                    && subpixel <= submitted - backfaces
                     && submitted <= occlusion.as_ref().map_or(triangles, |o| o.triangles)
                     && (occlusion.is_some() || occluded_meshlets == 0)
                     && (meshlets - culled..=(meshlets - culled).saturating_mul(64))
@@ -982,7 +1014,9 @@ impl Slot {
                     .stats
                     .lod_skipped
                     .saturating_add(bytemuck::pod_read_unaligned(&counts[88..92])),
-                backfaces: bytemuck::pod_read_unaligned(&counts[92..96]),
+                backfaces,
+                subpixel,
+                subpixel_meshlets,
                 triangles: submitted,
                 ..flight.stats
             })
@@ -990,6 +1024,7 @@ impl Slot {
             None
         };
         let telemetry = Telemetry {
+            vsm: self.vsm.take().map(|flight| flight.stats),
             mesh,
             dxr,
             occlusion,

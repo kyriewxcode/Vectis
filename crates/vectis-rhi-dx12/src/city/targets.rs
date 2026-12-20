@@ -5,6 +5,10 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 
+// ByteAddressBuffer in Reset, Amplify and DrawClusters. The final two
+// words count subpixel triangles and whole meshlets, respectively.
+pub(super) const MESH_STATS_BYTES: u64 = 56;
+
 pub(super) struct Targets {
     pub plan: Plan,
     pub resources: BTreeMap<Name, ID3D12Resource>,
@@ -15,6 +19,7 @@ pub(super) struct Targets {
     pub mask: u64,
     pub mesh: Option<mesh::Cache>,
     pub hierarchy: bool,
+    pub packed_subpixel: bool,
     mesh_budget: u64,
     virtual_geometry: bool,
     pub capture: bool,
@@ -38,6 +43,7 @@ pub(super) struct Targets {
     rtv: Heap,
     pub(super) dsv: Heap,
     pub lighting: Lighting,
+    pub vsm: Option<vsm::Cache>,
     pub local_lights: local_lights::LocalLightTargets,
     pub hiz: Option<Occlusion>,
     pub rays: raytracing::Cache,
@@ -94,7 +100,7 @@ impl Targets {
         resources.insert("stats", uav(d, 32, "stats")?);
         let hierarchy = view.mesh_shaders && scene.has_mesh_hierarchy();
         if view.mesh_shaders {
-            resources.insert("mesh_stats", uav(d, 48, "mesh_stats")?);
+            resources.insert("mesh_stats", uav(d, MESH_STATS_BYTES, "mesh_stats")?);
             graph.pass("reset", [Write("stats", Uav), Write("mesh_stats", Uav)]);
         } else {
             graph.pass("reset", [Write("stats", Uav)]);
@@ -460,11 +466,18 @@ impl Targets {
         Ok(Self {
             mesh: view.mesh_shaders.then(mesh::Cache::default),
             hierarchy,
+            packed_subpixel: view.mesh_shaders
+                && scene.is_packed_scene()
+                && !matches!(
+                    std::env::var("VECTIS_PACKED_SUBPIXEL").as_deref(),
+                    Ok("0" | "off" | "false")
+                ),
             mesh_budget: view.mesh_budget,
             virtual_geometry: view.virtual_geometry,
             plan,
             rays: raytracing::Cache::default(),
             lighting,
+            vsm: lighting.virtual_sun.then(vsm::Cache::default),
             local_lights,
             hiz,
             resources,

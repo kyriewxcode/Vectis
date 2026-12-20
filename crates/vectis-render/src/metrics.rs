@@ -23,6 +23,13 @@ pub struct MeshStats {
     /// Single-sided triangles rejected by the mesh shader before rasterization.
     #[serde(default)]
     pub backfaces: u32,
+    /// Additional triangles rejected because no pixel center can be covered.
+    #[serde(default)]
+    pub subpixel: u32,
+    /// Subset of culled whose entire bounds miss the pixel-center grid.
+    #[serde(default)]
+    pub subpixel_meshlets: u32,
+    /// Mesh shader output triangles before per-primitive culling.
     pub triangles: u32,
     pub uploads: u32,
     pub evictions: u32,
@@ -102,8 +109,21 @@ pub struct CpuStages {
     pub submit: f64,
     pub collect_results: f64,
 }
+/// Virtual sun shadow traffic. Draw/triangle counts include dirty rectangles only.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VsmStats {
+    pub requested: u32,
+    pub updated: u32,
+    pub evicted: u32,
+    pub resident: u32,
+    pub rects: u32,
+    pub draws: u32,
+    pub triangles: u64,
+}
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Frame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsm: Option<VsmStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_stages_ms: Option<CpuStages>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +248,7 @@ fn legacy_mesh_stats_deserialize_without_streaming() -> Result<()> {
         "fallback_instances": 2
     }))?;
     assert_eq!(old.fallback_instances, 2);
+    assert_eq!(old.subpixel, 0);
     assert!(!old.streaming);
     assert_eq!((old.traversal_groups, old.hierarchy_groups), (0, 0));
     assert_eq!((old.requested_pages, old.required_pages), (0, 0));

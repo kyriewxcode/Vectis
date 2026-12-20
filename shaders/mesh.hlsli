@@ -57,6 +57,35 @@ groupshared ClusterPayload payload;
 groupshared uint liveMask;
 groupshared uint hiddenMask;
 groupshared uint lodMask;
+#ifdef VECTIS_PACKED_SCENE
+groupshared uint tinyMask;
+
+// Reflection in Y preserves the half-integer sample grid, including odd
+// viewports. Expand by four raster steps for snapping and projection error.
+bool missesSamples(float2 lo, float2 hi) {
+    float2 halfSize = 0.5 * counts.zw;
+    float2 first = floor(lo * halfSize + (halfSize + (0.5 - 1.0 / 64.0)));
+    float2 last  = floor(hi * halfSize + (halfSize + (0.5 + 1.0 / 64.0)));
+    return any(first == last);
+}
+
+// Project an enclosing interval before fetching any vertex. For p = c+d,
+// p.xy/p.w - c.xy/c.w = (d.xy - (c.xy/c.w)*d.w)/(c.w+d.w).
+// Bound numerator and denominator independently. Never decide near a clip
+// plane. Both the depth-only and the colour pass use the same predicate.
+bool tinyBounds(float3 center, float3 extent) {
+    float4 q = float4(center, 1);
+    float w = dot(rows[3], q);
+    float dw = dot(abs(rows[3].xyz), extent);
+    float z = dot(rows[2], q);
+    float dz = dot(abs(rows[2].xyz), extent);
+    if (w - dw <= 1e-5 || z <= dz || z + dz >= w - dw) return false;
+    float2 mid = float2(dot(rows[0], q), dot(rows[1], q)) / w;
+    float2 r = float2(dot(abs(rows[0].xyz), extent), dot(abs(rows[1].xyz), extent));
+    float2 h = (r + abs(mid) * dw) / (w - dw);
+    return all(abs(mid) + h < 1.0) && missesSamples(mid - h, mid + h);
+}
+#endif
 
 // All children of a replacement group evaluate the same parent predicate.
 // Nested spheres and monotone accumulated error make this a cut of the tree:
@@ -119,6 +148,9 @@ void Amplify(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
         liveMask = 0;
         hiddenMask = 0;
         lodMask = 0;
+#ifdef VECTIS_PACKED_SCENE
+        tinyMask = 0;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     uint bit = 1u << lane;
@@ -167,16 +199,24 @@ void Amplify(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
             precise float tol = 1e-5*(1+dotOrdered(ap.xyz,abs(center))+ap.w+r);
             rejected = rejected || d+r < -tol;
         }
-#if defined(VECTIS_CLUSTER_HIZ)
+#if defined(VECTIS_CLUSTER_HIZ) || defined(VECTIS_PACKED_SCENE)
         if (!rejected) {
             float3 extent = abs(ax) * le.x + abs(ay) * le.y + abs(az) * le.z;
             // Be conservative about the different f32 operation order when
             // transforming an AABB versus each indexed vertex.
             extent += 1e-5 * (1.0 + abs(center) + extent + abs(inst.position));
-            if (occludedBounds(center, extent, false)) {
+#ifdef VECTIS_PACKED_SCENE
+            if (packedSubpixel != 0u && tinyBounds(center, extent)) {
+                rejected = true;
+                InterlockedOr(tinyMask, bit);
+            }
+#endif
+#if defined(VECTIS_CLUSTER_HIZ)
+            if (!rejected && occludedBounds(center, extent, false)) {
                 rejected = true;
                 InterlockedOr(hiddenMask, bit);
             }
+#endif
         }
 #endif
         if (!rejected) InterlockedOr(liveMask, bit);
@@ -192,27 +232,47 @@ void Amplify(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
         meshStats.InterlockedAdd(4, tested - live);
         meshStats.InterlockedAdd(12, countbits(hiddenMask));
         if (lodMask != 0) meshStats.InterlockedAdd(40, countbits(lodMask));
+#ifdef VECTIS_PACKED_SCENE
+        if (tinyMask != 0) meshStats.InterlockedAdd(52, countbits(tinyMask));
+#endif
 #endif
     }
     DispatchMesh(live, 1, 1, payload);
 }
 
-groupshared float4 clusterClip[64];
+groupshared float2 clusterNdc[64];
 groupshared uint clusterFlags;
 struct TriangleVisibility { bool reject : SV_CullPrimitive; };
 
-// Leave near-plane intersections and subpixel winding ambiguity to the
-// rasterizer. Its SV_IsFrontFace result is the final authority in the PS.
-bool definitelyBackFacing(uint3 indices) {
-    if ((clusterFlags & MAT_FLAG_DOUBLE_SIDED) != 0u) return false;
-    float4 a = clusterClip[indices.x], b = clusterClip[indices.y], c = clusterClip[indices.z];
-    if (min(min(a.w, b.w), c.w) <= 0.0 || a.z >= a.w || b.z >= b.w || c.z >= c.w) return false;
-    if (any(abs(a.xy) > a.w) || any(abs(b.xy) > b.w) || any(abs(c.xy) > c.w)) return false;
-    float2 u = (b.xy / b.w - a.xy / a.w) * (0.5 * counts.zw);
-    float2 v = (c.xy / c.w - a.xy / a.w) * (0.5 * counts.zw);
-    float area = u.x * v.y - u.y * v.x;
-    float margin = (dot(abs(u) + abs(v), float2(1,1)) + 1.0) * (1.0 / 64.0);
-    return area < -margin;
+// Divide once per vertex. The sentinel keeps any clipped triangle, including
+// near-plane intersections, in the hardware clipper. Use bit tests for NaNs
+// and infinities even when DXC enables fast math.
+float2 cullNdc(float4 p) {
+    uint4 bits = asuint(p);
+    bool valid = bits.w > asuint(1e-6f) && bits.w < asuint(1e20f) &&
+                 bits.z > 0u && bits.z < bits.w && all(asuint(abs(p.xy)) <= bits.ww);
+    return valid ? p.xy / p.w : 2.0;
+}
+
+// 0: keep, 1: back face, 2: no single-sample center within the triangle bounds.
+uint rejectReason(uint3 indices) {
+    float2 a = clusterNdc[indices.x], b = clusterNdc[indices.y], c = clusterNdc[indices.z];
+    float2 hi = max(a, max(b, c));
+    if (any(hi > 1.0)) return 0u;
+    float2 halfSize = 0.5 * counts.zw;
+    if ((clusterFlags & MAT_FLAG_DOUBLE_SIDED) == 0u) {
+        float2 u = (b - a) * halfSize, v = (c - a) * halfSize;
+        float area = u.x * v.y - u.y * v.x;
+        float margin = (dot(abs(u) + abs(v), float2(1,1)) + 1.0) * (1.0 / 64.0);
+        if (area < -margin) return 1u;
+    }
+#ifdef VECTIS_PACKED_SCENE
+    if (packedSubpixel != 0u) {
+        float2 lo = min(a, min(b, c));
+        if (missesSamples(lo, hi)) return 2u;
+    }
+#endif
+    return 0u;
 }
 
 [outputtopology("triangle")]
@@ -280,7 +340,7 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
         }
 #endif
         Interpolants o = transformVertex(inst, v);
-        clusterClip[lane] = o.clip;
+        clusterNdc[lane] = cullNdc(o.clip);
         if (lane == 0) clusterFlags = materials[o.mid].flags;
         // Use the original meshlet index, independent of compacted dispatch order.
         if (viewportMode() == 7u) o.sid = (inst.shortId * 0x9e3779b9u) ^ cluster;
@@ -288,7 +348,7 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
         verts[lane] = o;
     }
     GroupMemoryBarrierWithGroupSync();
-    bool rejected = false;
+    uint reason = 0u;
     if (lane < nt) {
 #ifdef VECTIS_PACKED_SCENE
         uint tri = packedWord(base,8u + nv + lane);
@@ -297,14 +357,18 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
         uint tri = packed.Load(triBase + 4 * lane);
 #endif
         uint3 indices = uint3(tri, tri >> 8, tri >> 16) & 255;
-        rejected = definitelyBackFacing(indices);
+        reason = rejectReason(indices);
         TriangleVisibility result;
-        result.reject = rejected;
+        result.reject = reason != 0u;
         visibility[lane] = result;
         tris[lane] = indices;
     }
 #ifndef VECTIS_LOD_DEPTH
-    uint backs = WaveActiveCountBits(rejected);
+    uint backs = WaveActiveCountBits(reason == 1u);
     if (WaveIsFirstLane() && backs != 0) meshStats.InterlockedAdd(44, backs);
+#ifdef VECTIS_PACKED_SCENE
+    uint tiny = WaveActiveCountBits(reason == 2u);
+    if (WaveIsFirstLane() && tiny != 0) meshStats.InterlockedAdd(48, tiny);
+#endif
 #endif
 }

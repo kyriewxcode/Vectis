@@ -387,6 +387,17 @@ impl Storage {
             if flags != 0 {
                 self.binding_alpha.insert(ab[0], flags);
             }
+            if flags & MAT_FLAG_ALPHA_MASK != 0 {
+                let mut textures: Vec<_> = ids[ab[0] as usize..ab[1] as usize]
+                    .iter()
+                    .map(|&id| &mats[id as usize])
+                    .filter(|m| m.flags & MAT_FLAG_ALPHA_MASK != 0 && m.base_tex != u32::MAX)
+                    .map(|m| m.base_tex)
+                    .collect();
+                textures.sort_unstable();
+                textures.dedup();
+                self.packed_cutouts.insert(ab[0], textures);
+            }
         }
         let vb_size = c.vertices.checked_mul(32).context("vertex size overflow")?;
         let ib_size = c.triangles.checked_mul(12).context("index size overflow")?;

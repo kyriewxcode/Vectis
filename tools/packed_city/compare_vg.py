@@ -2,6 +2,7 @@
 """Compare two core_city --capture directories offline (requires NumPy and Pillow).
 
     python tools/packed_city/compare_vg.py INDEXED VG --views street map --require-streaming
+    python tools/packed_city/compare_vg.py OLD_VG NEW_VG --streaming-baseline
 
 The RGB check uses the maximum channel difference per pixel. Changes of at least
 64/255 trigger review over 5% of the frame or half of any sampled 32x32 tile.
@@ -103,6 +104,16 @@ def gpu_passes(a, b, verbose):
     )
 
 
+def raster_stats(mesh):
+    # Older captures predate one or both mutually exclusive rejection counters.
+    backs = mesh.get("backfaces", 0)
+    tiny = mesh.get("subpixel", 0)
+    remaining = mesh["triangles"] - backs - tiny
+    if any(type(x) is not int or x < 0 for x in (backs, tiny, remaining)):
+        raise ValueError("invalid mesh primitive rejection counts")
+    return remaining, backs, tiny
+
+
 def compare(indexed, candidate, args):
     info = metadata(indexed)
     other = metadata(candidate)
@@ -111,10 +122,10 @@ def compare(indexed, candidate, args):
         raise ValueError(f"{candidate.name}: mismatched {', '.join(mismatch)}")
     before, n, a = telemetry(indexed)
     after, m, b = telemetry(candidate)
-    expected = "mesh" if args.resident_baseline else "indexed"
+    expected = "stream" if args.streaming_baseline else "mesh" if args.resident_baseline else "indexed"
     if before != expected or n == 0:
         raise ValueError(f"{indexed}: expected a nonempty {expected} baseline")
-    if args.require_streaming and after != "stream":
+    if (args.require_streaming or args.streaming_baseline) and after != "stream":
         raise ValueError(f"{candidate}: expected mesh.streaming=true, got {after}")
     size = (info["width"], info["height"])
     summary, risky = screen(rgb(indexed, size), rgb(candidate, size))
@@ -126,6 +137,10 @@ def compare(indexed, candidate, args):
             alerts.append("incomplete mesh cut")
         elif n != m or a["mesh"]["lod_histogram"] != b["mesh"]["lod_histogram"]:
             alerts.append("different cluster selection")
+    if args.streaming_baseline:
+        # Cache revisions may deliberately change the cut and its histogram.
+        if a["mesh"]["missing_pages"] or b["mesh"]["missing_pages"]:
+            alerts.append("incomplete mesh cut")
     if not m or b["visible"] < a["visible"]:
         alerts.append(f"check coverage (visible {a['visible']}->{b['visible']})")
     if a["dropped"] or b["dropped"]:
@@ -140,6 +155,16 @@ def compare(indexed, candidate, args):
         f"GPU {a['gpu_ms']:.3f}->{b['gpu_ms']:.3f} ms  {summary}"
     )
     print("  ms  " + gpu_passes(a["passes"], b["passes"], args.all_passes))
+    if before != "indexed" and after != "indexed":
+        old, new = a["mesh"], b["mesh"]
+        r0, backs0, tiny0 = raster_stats(old)
+        r1, backs1, tiny1 = raster_stats(new)
+        delta = f" ({(r1 - r0) / r0:+.1%})" if r0 else ""
+        print(
+            f"  raster tris {r0:,}->{r1:,}{delta}  backfaces {backs0:,}->{backs1:,}  "
+            f"subpixel {tiny0:,}->{tiny1:,}"
+        )
+        print(f"  meshlets LOD 0/1/2/3/4/5+ {old['lod_histogram']} -> {new['lod_histogram']}")
     if after == "stream":
         mesh = b["mesh"]
         print(
@@ -153,11 +178,13 @@ def compare(indexed, candidate, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("indexed", type=Path)
+    parser.add_argument("indexed", type=Path, metavar="baseline")
     parser.add_argument("vg", type=Path)
     parser.add_argument("--views", nargs="+", help="preset names, default all common views")
     parser.add_argument("--require-streaming", action="store_true", help="reject fallback and resident-only paths")
-    parser.add_argument("--resident-baseline", action="store_true", help="compare against --resident-lod and verify the settled cut")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--resident-baseline", action="store_true", help="compare against --resident-lod and verify the settled cut")
+    baseline.add_argument("--streaming-baseline", action="store_true", help="compare two streaming cache versions and report LOD changes")
     parser.add_argument("--all-passes", action="store_true", help="include GPU passes below 0.05 ms")
     args = parser.parse_args()
     try:

@@ -105,6 +105,8 @@ pub(super) struct Cache {
     capacity: usize,
     entries: HashMap<SourceKey, [u32; 4]>,
     sources: Vec<Arc<Source>>,
+    // Per-source residency changes, including evictions and rolled-back uploads.
+    generations: Vec<u64>,
     pages: Vec<Page>,
     table: Vec<u32>,
     owners: Vec<u32>,
@@ -125,6 +127,7 @@ impl Cache {
             capacity: slots,
             entries: HashMap::new(),
             sources: Vec::new(),
+            generations: Vec::new(),
             pages: Vec::new(),
             table: Vec::new(),
             owners: Vec::new(),
@@ -181,9 +184,17 @@ impl Cache {
         }
         self.table.resize(self.pages.len(), 0);
         self.sources.push(Arc::new(source));
+        self.generations.push(0);
         let entry = [width, height, tail | (u32::from(srgb) << 16), first];
         self.entries.insert(key, entry);
         Ok(entry)
+    }
+
+    pub(super) fn generation(&self, first: u32) -> u64 {
+        if first == 0 {
+            return 0;
+        }
+        self.generations[self.pages[(first - 1) as usize].source as usize]
     }
 
     pub(super) fn table(&self) -> &[u32] {
@@ -201,6 +212,9 @@ impl Cache {
     /// Recording failed after update. Forget the speculative slot assignments,
     /// but keep source IDs and feedback valid for the next submission.
     pub(super) fn invalidate(&mut self) {
+        for &id in &self.owners {
+            self.generations[self.pages[id as usize].source as usize] += 1;
+        }
         self.owners.clear();
         self.table.fill(0);
         self.stats.missing = self.demand.len();
@@ -349,11 +363,14 @@ impl Cache {
                 self.owners.len() - 1
             } else {
                 let (_, slot) = victims.pop().unwrap();
-                self.table[self.owners[slot] as usize] = 0;
+                let old = self.owners[slot] as usize;
+                self.generations[self.pages[old].source as usize] += 1;
+                self.table[old] = 0;
                 self.owners[slot] = *id;
                 slot
             };
             self.table[*id as usize] = slot as u32 + 1;
+            self.generations[self.pages[*id as usize].source as usize] += 1;
             *id = slot as u32;
         }
     }
@@ -407,6 +424,7 @@ mod tests {
         let next = cache.update(&[], 1, true)?;
         assert_eq!(next[0].1[34 * 16 + 16], 22);
         assert_eq!(cache.table(), &[1, 2, 0, 0, 0, 0]);
+        assert_eq!((cache.generation(1), cache.generation(4)), (2, 0));
         // Refresh only page 0. Page 1 must be evicted before page 0.
         assert!(cache.update(&[1], 1, true)?.is_empty());
         let coarser = cache.update(&[4], 2, true)?;
@@ -414,7 +432,9 @@ mod tests {
         assert_eq!(coarser[0].1[0], 33);
         assert_eq!(cache.table(), &[1, 0, 2, 0, 0, 0]);
         assert_eq!(cache.stats().evictions, 1);
+        assert_eq!((cache.generation(1), cache.generation(4)), (4, 0));
         cache.invalidate();
+        assert_eq!((cache.generation(1), cache.generation(4)), (6, 0));
         assert_eq!(cache.table(), &[0; 6]);
         assert_eq!(cache.stats().missing, 1);
         assert_eq!(cache.update(&[], 2, true)?.len(), 1);

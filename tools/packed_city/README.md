@@ -40,6 +40,10 @@ Remove-Item Env:VECTIS_VT_MIB
 - `cluster-lod.vg-pages` 按父节点误差降序存放 64 KiB 的细节页。相同切换误差的子簇跨页时，最后一页到达前使用父簇，避免只显示部分子簇。
 - `cluster-lod.vg-json` 记录每个共享网格的根簇数、页范围、误差和来源校验信息。
 
+比较烘焙器改动时，先把旧的 `cluster-lod.bin` 与 `cluster-lod.json` 复制到另一个目录。对同一个场景包执行 `python -B tools/packed_city/compare_lod.py <旧目录> <新目录> --pack <场景包>`。脚本检查节点边界、父组、误差和原始三角形总数，按实例展开统计固定簇和最粗层。该统计在摄像机剔除前计算。比较两份实际流送截图可以使用 `python -B tools/packed_city/compare_vg.py <旧截图目录> <新截图目录> --streaming-baseline --require-streaming`。
+
+打包场景默认开启双阶段亚像素剔除。`VECTIS_PACKED_SUBPIXEL=0` 可关闭两阶段。主视图中，`mesh.subpixel_meshlets` 是 `mesh.culled` 中提前剔除的整簇，`mesh.triangles` 统计余下的三角形，送往光栅器的数量等于 `mesh.triangles - mesh.backfaces - mesh.subpixel`。阴影、透明物体和深度预绘不计入该数。
+
 CPU 按视锥内各实例的最大投影误差估算共享网格的页需求。GPU 按实例选级，并执行簇级视锥和 Hi-Z 测试。交互视口每批异步读入最多 32 页。捕获会等待选中的细节页到位。原始几何仍服务于透明、阴影和索引回退，完整几何的占用不会降到页池大小。另设的 `--mesh-budget-mib` 默认 1024 MiB，限制细节页缓存。预算不足时保留父簇。要求 0 像素误差时必须能装下视野所需的所有细节页。
 
 `--resident-lod` 用同一套分簇结果完整驻留。`--indexed` 绕过分簇，设备不支持 Mesh Shader 时也使用索引渲染。近景阴影保留原始索引，远处级联可按阴影纹素误差使用根簇索引。将环境变量 `VECTIS_PACKED_SHADOW_LOD` 设为 `0` 可禁用这项优化。
@@ -53,6 +57,12 @@ python tools/packed_city/compare_vg.py "$pack\indexed" "$pack\streamed" --requir
 ```
 
 `--profile-frames` 在隐藏窗口关闭垂直同步，预热并等待两个页池稳定后，每个机位向标准输出写一行 JSON，包含计时段吞吐量、GPU 中位数、P95 和末帧数据。`--preset` 可限定单机位。对比脚本核对相机和图像，读取 `mesh.triangles` 作为主视图 Mesh Shader 提交量。`triangles` 和 `occlusion.triangles` 分别是视锥剔除和实例 Hi-Z 后的原始三角形计数，不包含簇级简化。
+
+## 核心区太阳阴影
+
+打包场景默认使用四级虚拟阴影贴图。设置环境变量 `VECTIS_VSM=0` 可切回 CSM。阴影使用独立的 4096 × 4096 深度图集。计数器 `vsm` 记录每帧请求、重画、替换、驻留的页数，以及更新矩形、绘制和三角形数。阴影页未命中时在使用前同步录制补页命令，无需回读 GPU 请求。
+
+`--smoke --profile-frames 32` 的 `entry` 记录每次切机位的第一个 GPU 样本。`warm_vsm_updates` 汇总随后预热完成的计时段内重画的页数。`--lod-walk <目录> --walk-rgb` 复用原往返路线，输出真实着色画面和每帧的阴影计时。`compare_vsm.py` 可比较固定机位、暖帧和移动画面，见[实测数据与复现步骤](../../docs/virtual_sun_shadows.md)。
 
 ## 视口
 
