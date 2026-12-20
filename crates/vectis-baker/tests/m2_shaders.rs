@@ -1,12 +1,15 @@
 //! Real DXC integration. These tests do not require a GPU or a graphics device.
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vectis_baker::{build_world, load_m1_shaders, load_world_shader};
 use vectis_protocol::{ErrorCode, WorldBuildRequest};
 use vectis_world::{load_world_manifest, sha256_hex, WorldManifest};
+
+static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     root: PathBuf,
@@ -16,13 +19,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let seq = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "Vectis shaders {} {}",
+            "Vectis shaders {} {} {}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            seq,
         ));
         fs::create_dir(&root).unwrap();
         let shaders = root.join("shaders");

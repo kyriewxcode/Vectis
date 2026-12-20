@@ -53,9 +53,24 @@ at your option.
 - [V0.2 verification and reproduction](docs/V0.2验收.md) covers the detailed street, full-scene comparisons, camera playback, streaming, frame measurements and agent edits.
 - [120 FPS regression check](docs/V0.2性能复验.md) uses the full frame P99 for all eight warmed routes. Run `python -B tools/verify_v02.py --part target --frames 1001 --out out/check-120` on an idle GPU. The command fails if any route exceeds 8.33 ms.
 
+### M12–M18 — V0.3 physics, vehicles, characters and storage evaluation
+- On Windows, launch the interactive 4-chunk drivable street viewport with [view_v03.cmd](examples/driving_city/view_v03.cmd) (`--replay` for 60 Hz recorded playback, `--smoke` for hidden swapchain verification). See the [driving city guide](examples/driving_city/README.md).
+- **Double-Precision Jolt Physics (M12–M14)**: Vendored JoltPhysics `v5.7.0` (`vectis-physics-jolt`) with opt-in `--physics` (disabled by default to preserve static V0.2 parity), 64-bit `Quat`/`Obb64` transforms across baking, rendering, picking, and dynamic DXR TLAS updates, plus chunk-streamed colliders with missing-chunk stall protection (`examples/physics_box`, `examples/physics_ramp`).
+- **Vehicles, Characters & Ragdoll (M15–M16)**: 4-wheel suspension sedan (`sedan_01`), capsule character with 0.15 m curb & 0.30 m stair climb (`driver_01`), mutually exclusive enter/exit handoff, 7-limb/6-joint constrained ragdoll with recovery, and a fixed 60 Hz simulation clock decoupled from 120 FPS display interpolation.
+- **Storage & DirectStorage Evaluation (M17)**: Five-way geometry page streaming evaluation (`vectis-storage-eval`) comparing loose `.vpage` files, uncompressed/GDeflate `VMPK` packs, DirectStorage 1.4.0 VRAM direct transfers, GDeflate GPU decompression, and a 2 MiB `ID3D12Heap` placed-slot ring with dual-queue fence retirement. See [M17 storage evaluation](docs/M17存储评估.md).
+- **Provenance & Verification (M18)**: Pixel-pick-to-KDL provenance for physics overrides (e.g., `physics.suspension.stiffness`) with deterministic replay/undo, headless `demo-v03` (3× bit-exact determinism + milestone captures), `bench-drive` (physics OFF vs ON), and `tools/verify_v03.py`.
+
+### M19–M23 — V0.4 real-world Bistro, glTF 2.0 PBR, linear HDR and material provenance
+- On Windows, launch the 2.83M-triangle Amazon Lumberyard Bistro street viewport with [view_v04.cmd](examples/bistro_lookdev/view_v04.cmd) (`--smoke` for hidden 10-frame swapchain check). See the [Bistro + LookDev guide](examples/bistro_lookdev/README.md).
+- **Real-World Asset Audit & Staging (M19)**: Offline-verified Bistro v5.2 (`2,829,226` triangles, 132 materials, 405 textures), Khronos `glTF-Sample-Assets` fixtures, and deterministic staging of four fixed cameras, an 8-waypoint collision-free descent track, and four calibrated street LookDev props.
+- **Linear HDR & Exposure Pipeline (M20)**: Pre-exposure linear HDR (`R16G16B16A16_FLOAT` fast path / `R32G32B32A32_FLOAT` readback), `TonemapPS` (exposure -> Narkowicz ACES -> IEC 61966-2-1 sRGB), and six opt-in extended diagnostic channels (`hdr`, `direct`, `ambient`, `reflection`, `emissive`, `ao`) keeping 7-channel default compatibility.
+- **glTF 2.0 PBR & Five-Path Alpha-`MASK` (M21)**: Upgraded binary `VGEO`/`VMSH`/`VMS2` formats (with `VMS1` backward read), strict negative validation, texture-only incremental rebakes with zero geometry rewrites, mirrored tangent/normal/ORM isolation, `TEXCOORD_1` & sampler matrix support, emissive HDR, and exact `alphaCutoff` parity across Indexed, Mesh Shaders, CSM, inline DXR 1.1, and WARP.
+- **LookDev & Interactive Viewport (M22)**: Added `--eye`, `--target`, `--fov`, `--sun`, `--move-scale`, `--gpu-budget`, `--cpu-budget`, `--exposure`, `--shading-mode pure_texture`, `--fxaa`, and `--hdri` (Radiance `.hdr` / `.png` IBL) across viewport and capture paths.
+- **MCP Material Provenance & Baselines (M23)**: Live stdio `vectis-mcp` pixel-pick tracing to submesh, material hash, texture URI, UV, and ORM channel role -> override repair with `0` geometry rewrites -> visual/numeric verification -> bit-exact undo; RTX 5080 Bistro 1080p/1440p warm baselines (`2.37 ms` / `3.47 ms` P99) with V0.2 8/8 120 FPS regression preserved. See the [V0.4 verification report](docs/V0.4验收.md).
+
 ## Roadmap
 
-The [V0.3 roadmap](docs/roadmap/vectis_architecture_plan.md#7-v02-演进路线) covers physics, vehicles and hardware-accelerated streaming.
+See the [Vectis architecture plan](docs/roadmap/vectis_architecture_plan.md) and [progress board](docs/roadmap/index.html) for architectural context and upcoming milestones (multi-light local lighting, shadow upgrades, Split-Sum IBL, and 10M+ triangle real-world scenes).
 
 ## Quick Start (Windows)
 
@@ -101,3 +116,28 @@ $quality = @('--virtual-geometry','--dxr','--shadows','--physical-sky','--hi-z',
 ```
 
 To export the showcase cameras without opening a window, run `python -B tools/render_gallery.py --out out/gallery-run` with the release binaries. The script creates its own skyline city, compares the diagnostic buffers against reference draws and saves the full-size PNGs under `out/gallery-run/gallery/`.
+
+For the V0.3 drivable street scene (Jolt physics, 4-wheel sedan, capsule character, and ragdoll), launch the interactive viewport or run the headless acceptance demo and M17 storage evaluation:
+
+```powershell
+# Interactive V0.3 viewport (add --replay or --smoke)
+.\examples\driving_city\view_v03.cmd
+
+# Headless V0.3 acceptance demo (3x determinism, pixel picking, milestone captures)
+& $v demo-v03 --world examples\driving_city\world.vworld --out out\v03-demo-run
+
+# V0.3 driving benchmark (Physics OFF vs ON) & M17 storage evaluation
+& $v --no-debug-layer bench-drive --world examples\driving_city\world.vworld --out out\bench-drive-1080p-on --width 1920 --height 1080 --frames 1001 --physics on --physical-sky --shadows --hi-z
+cargo test --locked -p vectis-storage-eval
+```
+
+For the V0.4 real-world Bistro + LookDev scene (after staging offline assets per [examples/bistro_lookdev/README.md](examples/bistro_lookdev/README.md)), launch the interactive street viewport or run offline verification:
+
+```powershell
+# Interactive V0.4 Bistro viewport (add --smoke for hidden 10-frame swapchain check)
+.\examples\bistro_lookdev\view_v04.cmd
+
+# Offline CPU reference math self-test (no GPU required) and full V0.4 verification
+python -W error -B tools/verify_v04.py --self-test
+python -B -u tools/verify_v04.py --out out\v04-verification\repro --part all
+```
