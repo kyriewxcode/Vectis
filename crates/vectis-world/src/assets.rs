@@ -14,9 +14,9 @@ use vectis_protocol::{ErrorCode, ProtocolError};
 
 use crate::format::{SharedMeshAsset, CHUNK_FORMAT_VERSION};
 use crate::gltf_import::{
-    AlphaMode, ColorSpace, GltfImportSettings, GltfVertex, ImportedGltfAsset,
-    ImportedGltfGeometry, ImportedGltfMaterial, ImportedGltfTexture, TextureMagFilter,
-    TextureMinFilter, TexturePixelFormat, TextureSamplerDesc, TextureWrap, GLTF_IMPORTER_VERSION,
+    AlphaMode, ColorSpace, GltfImportSettings, GltfVertex, ImportedGltfAsset, ImportedGltfGeometry,
+    ImportedGltfMaterial, ImportedGltfTexture, TextureMagFilter, TextureMinFilter,
+    TexturePixelFormat, TextureSamplerDesc, TextureWrap, GLTF_IMPORTER_VERSION,
     GLTF_VERTEX_STRIDE_BYTES,
 };
 use crate::kdl_parse::sha256_hex;
@@ -687,11 +687,11 @@ impl GeometryAsset {
             [1.0, 1.0, -1.0, 0.0, 0.0, -1.0],
         ];
         let face_tangents: [[f32; 4]; 6] = [
-            [1.0, 0.0, 0.0, 1.0],  // +Y
-            [1.0, 0.0, 0.0, 1.0],  // -Y
-            [0.0, 0.0, 1.0, 1.0],  // +X
-            [0.0, 0.0, -1.0, 1.0], // -X
-            [1.0, 0.0, 0.0, -1.0], // +Z
+            [1.0, 0.0, 0.0, 1.0],   // +Y
+            [1.0, 0.0, 0.0, 1.0],   // -Y
+            [0.0, 0.0, 1.0, 1.0],   // +X
+            [0.0, 0.0, -1.0, 1.0],  // -X
+            [1.0, 0.0, 0.0, -1.0],  // +Z
             [-1.0, 0.0, 0.0, -1.0], // -Z
         ];
         let quad_uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -1318,10 +1318,7 @@ pub fn decode_geometry_bytes(
     raw_bytes: &[u8],
     path_label: &str,
 ) -> Result<GeometryAsset, ProtocolError> {
-    let first_non_ws = raw_bytes
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace());
+    let first_non_ws = raw_bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
     if first_non_ws == Some(b'{') {
         match serde_json::from_slice::<GeometryAsset>(raw_bytes) {
             Ok(asset) => return Ok(asset),
@@ -1406,12 +1403,14 @@ pub fn decode_geometry_bytes(
 
     let vcount = header.vertex_count as usize;
     let icount = header.index_count as usize;
-    let vertex_bytes = vcount.checked_mul(GLTF_VERTEX_STRIDE_BYTES).ok_or_else(|| {
-        ProtocolError::new(
-            ErrorCode::VerificationFailed,
-            format!("geometry {path_label} vertex byte length overflow"),
-        )
-    })?;
+    let vertex_bytes = vcount
+        .checked_mul(GLTF_VERTEX_STRIDE_BYTES)
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::VerificationFailed,
+                format!("geometry {path_label} vertex byte length overflow"),
+            )
+        })?;
     let index_bytes = icount
         .checked_mul(std::mem::size_of::<u32>())
         .ok_or_else(|| {
@@ -1447,7 +1446,7 @@ pub fn decode_geometry_bytes(
     };
 
     let mut vertices = Vec::with_capacity(vcount);
-    for chunk in v_slice.chunks_exact(GLTF_VERTEX_STRIDE_BYTES) {
+    for chunk in v_slice.as_chunks::<GLTF_VERTEX_STRIDE_BYTES>().0 {
         vertices.push(GltfVertex {
             position: [read_f32(chunk, 0), read_f32(chunk, 4), read_f32(chunk, 8)],
             normal: [
@@ -1467,8 +1466,8 @@ pub fn decode_geometry_bytes(
     }
 
     let mut indices = Vec::with_capacity(icount);
-    for chunk in i_slice.chunks_exact(4) {
-        indices.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in i_slice.as_chunks::<4>().0 {
+        indices.push(u32::from_le_bytes(chunk));
     }
 
     Ok(GeometryAsset {

@@ -558,7 +558,12 @@ fn resolve_material_provenance(
 
         let start = sm.first_index as usize;
         let end = start + sm.index_count as usize;
-        for (tri_local, tri) in geom.indices[start..end].as_chunks::<3>().0.iter().enumerate() {
+        for (tri_local, tri) in geom.indices[start..end]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let v0 = &geom.vertices[tri[0] as usize];
             let v1 = &geom.vertices[tri[1] as usize];
             let v2 = &geom.vertices[tri[2] as usize];
@@ -1005,9 +1010,7 @@ pub(crate) fn inspect_selected(
 mod tests {
     use super::*;
     use vectis_math::ChunkCoord;
-    use vectis_protocol::{
-        PerspectiveCamera, RunMode, SnapshotDiagnostics, ViewManifest,
-    };
+    use vectis_protocol::{PerspectiveCamera, RunMode, SnapshotDiagnostics, ViewManifest};
     use vectis_world::{
         asset_catalog_path, build_submesh_material_sources, encode_geometry_binary,
         import_gltf_static, load_and_merge_world_with_assets, shared_geometry_path,
@@ -1173,7 +1176,8 @@ mod tests {
                         .iter()
                         .map(|p| mat_hashes[p.material_slot].clone())
                         .collect();
-                    let sources = build_submesh_material_sources(imported, &mat_hashes, &tex_hashes);
+                    let sources =
+                        build_submesh_material_sources(imported, &mat_hashes, &tex_hashes);
                     let mut uniq_tex = BTreeSet::new();
                     for s in &sources {
                         for ts in &s.texture_slots {
@@ -1213,11 +1217,15 @@ mod tests {
             world_revision: rev.to_string(),
             entries: prov_entries,
         };
-        let prov_path = build_dir.join("revisions").join(rev).join("provenance.json");
+        let prov_path = build_dir
+            .join("revisions")
+            .join(rev)
+            .join("provenance.json");
         fs::write(&prov_path, serde_json::to_vec_pretty(&prov).unwrap()).unwrap();
         merged
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_test_snapshot(
         snapshot_root: &Path,
         snapshot_id: &str,
@@ -1322,11 +1330,8 @@ mod tests {
             &build_dir,
             "rev-m23-fault",
         );
-        let merged_clean = bake_world_for_pick_test(
-            &rig_dir.join("world.vworld"),
-            &build_dir,
-            "rev-m23-clean",
-        );
+        let merged_clean =
+            bake_world_for_pick_test(&rig_dir.join("world.vworld"), &build_dir, "rev-m23-clean");
 
         let cam_closeup = PerspectiveCamera {
             eye: [2.15, 0.55, 2.252],
@@ -1377,7 +1382,10 @@ mod tests {
             })
             .expect("pick faulty panel");
             assert!(pick_fault.hit);
-            assert_eq!(pick_fault.entity_id.as_deref(), Some("prop_m23_matte_panel"));
+            assert_eq!(
+                pick_fault.entity_id.as_deref(),
+                Some("prop_m23_matte_panel")
+            );
             let mp_f = pick_fault
                 .material_provenance
                 .expect("material_provenance must be populated");
@@ -1402,7 +1410,11 @@ mod tests {
             assert_eq!(mr_f.color_space, "linear");
             assert_eq!(mr_f.tex_coord, 0);
             assert_eq!(mr_f.channel_roles, "R=occlusion, G=roughness, B=metallic");
-            assert_eq!(mr_f.sampled_rgba8, [255, 20, 0, 255], "faulty roughness G must be 20");
+            assert_eq!(
+                mr_f.sampled_rgba8,
+                [255, 20, 0, 255],
+                "faulty roughness G must be 20"
+            );
             assert!((mr_f.decoded_linear[1] - (20.0 / 255.0)).abs() < 1e-4);
 
             let albedo_f = mp_f
@@ -1440,7 +1452,11 @@ mod tests {
                 mr_c.source_uri.as_deref(),
                 Some("prop_m23_panel_orm_linear.png")
             );
-            assert_eq!(mr_c.sampled_rgba8, [255, 217, 0, 255], "clean roughness G must be 217");
+            assert_eq!(
+                mr_c.sampled_rgba8,
+                [255, 217, 0, 255],
+                "clean roughness G must be 217"
+            );
             assert!((mr_c.decoded_linear[1] - (217.0 / 255.0)).abs() < 1e-4);
         }
 
@@ -1539,7 +1555,8 @@ mod tests {
         }
 
         // Verify MASK alpha cutoff (alphaCutoff=0.6: 152 discarded, 153 & 154 kept!) on cutout_fence.gltf!
-        let fence_gltf = root.join("artifacts/v04/assets/materials/emissive_and_mask/cutout_fence.gltf");
+        let fence_gltf =
+            root.join("artifacts/v04/assets/materials/emissive_and_mask/cutout_fence.gltf");
         let fence_imported = import_gltf_static(&fence_gltf).unwrap();
         let fence_world_dir = tmp.join("fence_world");
         let fence_layers = fence_world_dir.join("layers");

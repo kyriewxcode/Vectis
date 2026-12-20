@@ -403,13 +403,8 @@ impl Renderer {
         sources: &Sources<'_>,
     ) -> Result<()> {
         let completed = self.completed();
-        self.storage.update(
-            &mut self.ctx,
-            completed,
-            entities.iter(),
-            resident,
-            sources,
-        )?;
+        self.storage
+            .update(&mut self.ctx, completed, entities.iter(), resident, sources)?;
         self.storage.entities.extend_from_slice(entities);
         self.invalidate_dxr();
         self.collect_mesh();

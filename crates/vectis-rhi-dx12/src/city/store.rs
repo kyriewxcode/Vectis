@@ -281,11 +281,7 @@ impl Storage {
             Arena::new::<Vertex>(d, vert_cap, "mesh vertices")?,
             Arena::new::<u32>(d, idx_cap, "mesh indices")?,
             Arena::new::<Instance>(d, instance_slots, "static instances")?,
-            Arena::new::<Material>(
-                d,
-                cat.materials.len().max(1) as u64 * 4,
-                "shared materials",
-            )?,
+            Arena::new::<Material>(d, cat.materials.len().max(1) as u64 * 4, "shared materials")?,
             Arena::new::<u32>(d, num_bindings * 4, "material bindings")?,
         ];
         let active = create_upload_buffer(d, &[0; 4], "active slots")?;
@@ -511,8 +507,10 @@ impl Storage {
             }
         }
         let upload_buf = create_upload_buffer(&ctx.device, &staging_bytes, "hdri_staging")?;
-        let allocator: ID3D12CommandAllocator =
-            unsafe { ctx.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        let allocator: ID3D12CommandAllocator = unsafe {
+            ctx.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }?;
         let list: ID3D12GraphicsCommandList = unsafe {
             ctx.device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
@@ -551,8 +549,10 @@ impl Storage {
         if self.staged.is_empty() {
             return Ok(());
         }
-        let allocator: ID3D12CommandAllocator =
-            unsafe { ctx.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        let allocator: ID3D12CommandAllocator = unsafe {
+            ctx.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }?;
         let list: ID3D12GraphicsCommandList = unsafe {
             ctx.device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
@@ -721,20 +721,21 @@ impl Storage {
             owned = world::load_and_validate_material_asset(&self.library.root, hash)?.0;
             &owned
         };
-        let mut resolve_slot = |binding: &Option<world::MaterialTextureBinding>| -> Result<(u32, u32, u32)> {
-            if let Some(tb) = binding {
-                let desc = self
-                    .textures
-                    .get(&tb.texture_hash)
-                    .with_context(|| format!("missing texture binding {}", tb.texture_hash))?
-                    .upload
-                    .descriptor;
-                let smp = self.sampler(d, tb.sampler)?;
-                Ok((desc, smp, tb.uv_set))
-            } else {
-                Ok((u32::MAX, 0, 0))
-            }
-        };
+        let mut resolve_slot =
+            |binding: &Option<world::MaterialTextureBinding>| -> Result<(u32, u32, u32)> {
+                if let Some(tb) = binding {
+                    let desc = self
+                        .textures
+                        .get(&tb.texture_hash)
+                        .with_context(|| format!("missing texture binding {}", tb.texture_hash))?
+                        .upload
+                        .descriptor;
+                    let smp = self.sampler(d, tb.sampler)?;
+                    Ok((desc, smp, tb.uv_set))
+                } else {
+                    Ok((u32::MAX, 0, 0))
+                }
+            };
         let (base_tex, base_smp, base_uv) = resolve_slot(&m.base_color_texture)?;
         let (mr_tex, mr_smp, mr_uv) = resolve_slot(&m.metallic_roughness_texture)?;
         let (normal_tex, normal_smp, normal_uv) = resolve_slot(&m.normal_texture)?;

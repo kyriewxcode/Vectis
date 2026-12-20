@@ -35,8 +35,12 @@ fn find_hardware_adapter() -> Result<Option<AdapterSelection>> {
 }
 
 fn rel_kdl_path(from_dir: &Path, target: &Path) -> String {
-    let from = from_dir.canonicalize().unwrap_or_else(|_| from_dir.to_path_buf());
-    let to = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+    let from = from_dir
+        .canonicalize()
+        .unwrap_or_else(|_| from_dir.to_path_buf());
+    let to = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
     let from_c: Vec<_> = from.components().collect();
     let to_c: Vec<_> = to.components().collect();
     let mut common = 0usize;
@@ -108,7 +112,9 @@ fn open_renderer(
 
 fn read_f32x4(bytes: &[u8]) -> Vec<[f32; 4]> {
     bytes
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|c| {
             [
                 f32::from_le_bytes(c[0..4].try_into().unwrap()),
@@ -122,8 +128,10 @@ fn read_f32x4(bytes: &[u8]) -> Vec<[f32; 4]> {
 
 fn read_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -192,8 +200,7 @@ fn v04_m20_hdr_exposure_invariance_channel_sum_and_tonemap_parity() -> Result<()
 
         ensure!(ao.len() == (w * h) as usize, "AO buffer size mismatch");
         ensure!(
-            hdr.iter()
-                .all(|p| p.iter().all(|c| c.is_finite())),
+            hdr.iter().all(|p| p.iter().all(|c| c.is_finite())),
             "non-finite HDR value at exposure {exp}"
         );
         let peak_hdr = hdr
@@ -266,7 +273,11 @@ fn v04_m20_hdr_exposure_invariance_channel_sum_and_tonemap_parity() -> Result<()
     }
 
     ensure!(rgb_by_exp[0] != rgb_by_exp[1] && rgb_by_exp[1] != rgb_by_exp[2]);
-    ensure!(renderer.messages().is_empty(), "DX12 messages: {:?}", renderer.messages());
+    ensure!(
+        renderer.messages().is_empty(),
+        "DX12 messages: {:?}",
+        renderer.messages()
+    );
     Ok(())
 }
 
@@ -363,7 +374,10 @@ fn v04_m21_mask_five_path_emissive_pure_texture_fxaa_and_hdri() -> Result<()> {
     fx_on.fxaa = true;
     let fo = renderer.capture(&fx_off)?;
     let fn_ = renderer.capture(&fx_on)?;
-    ensure!(fo.data[&Ch::Rgb] != fn_.data[&Ch::Rgb], "FXAA had no effect");
+    ensure!(
+        fo.data[&Ch::Rgb] != fn_.data[&Ch::Rgb],
+        "FXAA had no effect"
+    );
 
     // HDRI .hdr IBL smoke test (when Bistro HDRI is present).
     if hdri_path.is_file() {
@@ -376,7 +390,11 @@ fn v04_m21_mask_five_path_emissive_pure_texture_fxaa_and_hdri() -> Result<()> {
         let hdr_px = read_f32x4(&hf.extra_data[&ExtraChannel::Hdr]);
         ensure!(hdr_px.iter().all(|p| p.iter().all(|c| c.is_finite())));
     }
-    ensure!(renderer.messages().is_empty(), "DX12 messages: {:?}", renderer.messages());
+    ensure!(
+        renderer.messages().is_empty(),
+        "DX12 messages: {:?}",
+        renderer.messages()
+    );
 
     // 2. Emissive sign with sun below horizon -> zero direct sun, strong HDR emissive.
     let (_, em_build) = stage_world(
@@ -393,7 +411,12 @@ fn v04_m21_mask_five_path_emissive_pure_texture_fxaa_and_hdri() -> Result<()> {
     );
     let mut em_view = View::new(512, 256, em_cam);
     em_view.channels = [Ch::Rgb, Ch::EntityId].into();
-    em_view.extra_channels = [ExtraChannel::Hdr, ExtraChannel::Direct, ExtraChannel::Emissive].into();
+    em_view.extra_channels = [
+        ExtraChannel::Hdr,
+        ExtraChannel::Direct,
+        ExtraChannel::Emissive,
+    ]
+    .into();
     em_view.environment = false;
     em_view.sun = Some([90.0, -45.0]);
     let ef = em_renderer.capture(&em_view)?;
@@ -408,8 +431,14 @@ fn v04_m21_mask_five_path_emissive_pure_texture_fxaa_and_hdri() -> Result<()> {
         .iter()
         .flat_map(|p| p[..3].iter().copied())
         .fold(0.0f32, f32::max);
-    ensure!(max_dir <= 1e-4, "sun below horizon leaked direct light: {max_dir}");
-    ensure!(max_emit > 2.5, "expected strong HDR emissive > 2.5, got {max_emit}");
+    ensure!(
+        max_dir <= 1e-4,
+        "sun below horizon leaked direct light: {max_dir}"
+    );
+    ensure!(
+        max_emit > 2.5,
+        "expected strong HDR emissive > 2.5, got {max_emit}"
+    );
     ensure!(em_renderer.messages().is_empty());
 
     Ok(())

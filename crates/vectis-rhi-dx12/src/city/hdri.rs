@@ -127,7 +127,10 @@ fn decode_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<f32>)> {
         ("+Y", "-X") => (true, parts[1].parse()?, true, parts[3].parse()?),
         _ => bail!("unsupported Radiance orientation '{res_line}'"),
     };
-    ensure!(w > 0 && h > 0 && w <= 16384 && h <= 16384, "invalid HDRI dims {w}x{h}");
+    ensure!(
+        w > 0 && h > 0 && w <= 16384 && h <= 16384,
+        "invalid HDRI dims {w}x{h}"
+    );
 
     let mut out = vec![0.0_f32; w * h * 4];
     let mut scanline = vec![0u8; w * 4];
@@ -141,7 +144,10 @@ fn decode_radiance_hdr(path: &Path) -> Result<(u32, u32, Vec<f32>)> {
             && (8..=32767).contains(&w)
         {
             let sw = ((data[pos + 2] as usize) << 8) | (data[pos + 3] as usize);
-            ensure!(sw == w, "Radiance RLE scanline width mismatch ({sw} != {w})");
+            ensure!(
+                sw == w,
+                "Radiance RLE scanline width mismatch ({sw} != {w})"
+            );
             pos += 4;
             for ch in 0..4 {
                 let mut x = 0usize;

@@ -38,10 +38,12 @@ pub fn renderer(cli: &Cli, world: &WorldManifest, dir: &Path, budget: u64) -> Re
         budget,
     )
 }
+pub type EntityRecordsWithRotations = (Vec<SnapshotEntityRecord>, BTreeMap<String, [f64; 4]>);
+
 pub fn records_with_rotations(
     dir: &Path,
     world: &WorldManifest,
-) -> Result<(Vec<SnapshotEntityRecord>, BTreeMap<String, [f64; 4]>)> {
+) -> Result<EntityRecordsWithRotations> {
     let mut entities = Vec::new();
     let mut rotations = BTreeMap::new();
     for &c in &world.chunks {
@@ -73,7 +75,12 @@ fn setup(cli: &Cli, world: &Path, out: &Path, budget: u64) -> Result<(Renderer, 
     if rotations.is_empty() {
         engine.update(&entities, &manifest.chunks, &Sources::default())?;
     } else {
-        engine.update_with_rotations(&entities, &rotations, &manifest.chunks, &Sources::default())?;
+        engine.update_with_rotations(
+            &entities,
+            &rotations,
+            &manifest.chunks,
+            &Sources::default(),
+        )?;
     }
     Ok((engine, manifest))
 }

@@ -90,7 +90,9 @@ impl CameraTrack {
             "camera track {} has no waypoints",
             path.display()
         );
-        track.waypoints.sort_by(|a, b| a.t_norm.total_cmp(&b.t_norm));
+        track
+            .waypoints
+            .sort_by(|a, b| a.t_norm.total_cmp(&b.t_norm));
         Ok(track)
     }
 
@@ -142,7 +144,10 @@ impl CameraTrack {
         (
             lerp3(a.eye, b.eye),
             lerp3(a.target, b.target),
-            lerp3(a.up.unwrap_or([0.0, 1.0, 0.0]), b.up.unwrap_or([0.0, 1.0, 0.0])),
+            lerp3(
+                a.up.unwrap_or([0.0, 1.0, 0.0]),
+                b.up.unwrap_or([0.0, 1.0, 0.0]),
+            ),
             lerp_f32(a.fov_y_deg.unwrap_or(50.0), b.fov_y_deg.unwrap_or(50.0)),
             lerp_f32(a.near.unwrap_or(0.25), b.near.unwrap_or(0.25)),
             lerp_f32(a.far.unwrap_or(2048.0), b.far.unwrap_or(2048.0)),

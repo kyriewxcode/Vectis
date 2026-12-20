@@ -457,9 +457,9 @@ impl ShadingMode {
         match s {
             "pbr" | "pbr_lit" => Ok(Self::Pbr),
             "pure_texture" | "pure_texture_unlit" => Ok(Self::PureTexture),
-            other => anyhow::bail!(
-                "invalid shading_mode '{other}' (expected 'pbr' or 'pure_texture')"
-            ),
+            other => {
+                anyhow::bail!("invalid shading_mode '{other}' (expected 'pbr' or 'pure_texture')")
+            }
         }
     }
 }
@@ -675,8 +675,7 @@ impl Export<'_> {
     pub fn save(&self, path: &Path) -> Result<BTreeMap<Channel, PathBuf>> {
         let empty_set = BTreeSet::new();
         let empty_raw = BTreeMap::new();
-        let (files, _) =
-            self.save_extended(path, &empty_set, &empty_raw, 1.0, ShadingMode::Pbr)?;
+        let (files, _) = self.save_extended(path, &empty_set, &empty_raw, 1.0, ShadingMode::Pbr)?;
         Ok(files)
     }
 
@@ -855,7 +854,10 @@ impl Export<'_> {
         if !extended_meta.is_empty() {
             meta["extended"] = serde_json::Value::Object(extended_meta);
         }
-        fs::write(path.join("channels.json"), serde_json::to_vec_pretty(&meta)?)?;
+        fs::write(
+            path.join("channels.json"),
+            serde_json::to_vec_pretty(&meta)?,
+        )?;
         Ok((files, extra_files))
     }
 }

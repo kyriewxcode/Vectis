@@ -65,7 +65,8 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
     )
     .unwrap();
     let fault_layer_path = stage_layers.join("m23_fault_override.vlayer");
-    let fault_layer_original = fs::read_to_string(rig_src.join("layers/m23_fault_override.vlayer")).unwrap();
+    let fault_layer_original =
+        fs::read_to_string(rig_src.join("layers/m23_fault_override.vlayer")).unwrap();
     fs::write(&fault_layer_path, &fault_layer_original).unwrap();
 
     let world_file = stage_rig.join("world_m23_fault.vworld");
@@ -118,7 +119,10 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
         let page_bytes = fs::read(build_dir.join(&page_dep.path)).unwrap();
         assert_eq!(page_bytes.len() % meshlet::CLUSTER_BYTES, 0);
         for cluster in page_bytes.as_chunks::<{ meshlet::CLUSTER_BYTES }>().0 {
-            assert_eq!(&cluster[meshlet::CLUSTER_BYTES - 4..], meshlet::CLUSTER_MAGIC);
+            assert_eq!(
+                &cluster[meshlet::CLUSTER_BYTES - 4..],
+                meshlet::CLUSTER_MAGIC
+            );
         }
     }
 
@@ -135,7 +139,10 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
         .find(|s| s.slot == "metallicRoughnessTexture")
         .expect("MR slot metadata");
     assert_eq!(mr_slot.source_uri, "prop_m23_panel_orm_faulty_linear.png");
-    assert_eq!(mr_slot.channel_roles, "R=occlusion, G=roughness, B=metallic");
+    assert_eq!(
+        mr_slot.channel_roles,
+        "R=occlusion, G=roughness, B=metallic"
+    );
 
     // Verify SharedAssetCache loads all PBR texture slots (albedo + normal + ORM)
     let mut cache = SharedAssetCache::new();
@@ -151,9 +158,13 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
     assert!(loaded_asset
         .textures
         .contains_key(&panel_mat.normal_texture.as_ref().unwrap().texture_hash));
-    assert!(loaded_asset
-        .textures
-        .contains_key(&panel_mat.metallic_roughness_texture.as_ref().unwrap().texture_hash));
+    assert!(loaded_asset.textures.contains_key(
+        &panel_mat
+            .metallic_roughness_texture
+            .as_ref()
+            .unwrap()
+            .texture_hash
+    ));
 
     // 2. Fix M23 fault by clearing override layer -> points back to clean `../prop_m23_matte_panel.gltf`
     fs::write(&fault_layer_path, "schema_version 1\n").unwrap();
@@ -178,7 +189,10 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
     assert_eq!(r_fixed.textures_written, 1);
 
     let cat_fixed = load_asset_catalog(&build_dir, &r_fixed.world_revision).unwrap();
-    let bind_fixed = cat_fixed.assets.get("../prop_m23_matte_panel.gltf").unwrap();
+    let bind_fixed = cat_fixed
+        .assets
+        .get("../prop_m23_matte_panel.gltf")
+        .unwrap();
     assert_eq!(bind_fixed.geometry_hash, geom_hash);
     assert_eq!(bind_fixed.shared_mesh_hash, mesh_hash);
     assert_ne!(
@@ -214,7 +228,10 @@ fn v04_m23_rig_world_bake_binary_vms2_incremental_fix_and_undo() {
     // Historical fixed revision catalog & material remain readable!
     let (mat_fixed_hist, _) =
         load_and_validate_material_asset(&build_dir, &bind_fixed.submesh_materials[1]).unwrap();
-    assert_eq!(mat_fixed_hist.material_hash, bind_fixed.submesh_materials[1]);
+    assert_eq!(
+        mat_fixed_hist.material_hash,
+        bind_fixed.submesh_materials[1]
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

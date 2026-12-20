@@ -307,7 +307,10 @@ fn v04_brick_wall_tangents_mirror_seam_and_edge_cases() {
     }
     for &idx in &split.geometry.indices[6..12] {
         let t = split.geometry.vertices[idx as usize].tangent;
-        assert_eq!(t[3], -1.0, "right half vertex {idx} must have w=-1.0: {t:?}");
+        assert_eq!(
+            t[3], -1.0,
+            "right half vertex {idx} must have w=-1.0: {t:?}"
+        );
         assert!((t[0] - (-1.0)).abs() < 1e-5);
     }
     let _ = fs::remove_dir_all(&tmp);
@@ -332,7 +335,10 @@ fn v04_brick_wall_tangents_mirror_seam_and_edge_cases() {
     assert!(edge.geometry.primitives[2].reflected_winding);
 
     for (vi, v) in edge.geometry.vertices.iter().enumerate() {
-        assert!(v.tangent.iter().all(|c| c.is_finite()), "vertex {vi} non-finite tangent");
+        assert!(
+            v.tangent.iter().all(|c| c.is_finite()),
+            "vertex {vi} non-finite tangent"
+        );
         let t3 = [v.tangent[0], v.tangent[1], v.tangent[2]];
         assert!(
             (len3(t3) - 1.0).abs() < 1e-4,
@@ -349,11 +355,15 @@ fn v04_brick_wall_tangents_mirror_seam_and_edge_cases() {
     }
     // Primitive 1 (positive scale) keeps w=+1.0; primitive 2 (negative scale [-1,1,1]) flips w=-1.0!
     let p1 = &edge.geometry.primitives[1];
-    for &idx in &edge.geometry.indices[p1.first_index as usize..(p1.first_index + p1.index_count) as usize] {
+    for &idx in
+        &edge.geometry.indices[p1.first_index as usize..(p1.first_index + p1.index_count) as usize]
+    {
         assert_eq!(edge.geometry.vertices[idx as usize].tangent[3], 1.0);
     }
     let p2 = &edge.geometry.primitives[2];
-    for &idx in &edge.geometry.indices[p2.first_index as usize..(p2.first_index + p2.index_count) as usize] {
+    for &idx in
+        &edge.geometry.indices[p2.first_index as usize..(p2.first_index + p2.index_count) as usize]
+    {
         assert_eq!(
             edge.geometry.vertices[idx as usize].tangent[3], -1.0,
             "negative determinant transform must flip explicit tangent w sign"
@@ -364,8 +374,14 @@ fn v04_brick_wall_tangents_mirror_seam_and_edge_cases() {
         let v0 = edge.geometry.vertices[tri[0] as usize];
         let v1 = edge.geometry.vertices[tri[1] as usize];
         let v2 = edge.geometry.vertices[tri[2] as usize];
-        let gn = cross3(sub3(v1.position, v0.position), sub3(v2.position, v0.position));
-        assert!(dot3(gn, v0.normal) > 0.0, "winding must match outward normal");
+        let gn = cross3(
+            sub3(v1.position, v0.position),
+            sub3(v2.position, v0.position),
+        );
+        assert!(
+            dot3(gn, v0.normal) > 0.0,
+            "winding must match outward normal"
+        );
     }
 }
 
@@ -401,7 +417,11 @@ fn v04_channel_spheres_uv_samplers_emissive_and_mask() {
     let uv_mat = import_gltf_static(&mat_dir.join("channel_spheres/uv_sampler_matrix.gltf"))
         .expect("import uv_sampler_matrix");
     assert_eq!(uv_mat.geometry.primitives.len(), 5);
-    assert!(uv_mat.geometry.primitives.iter().all(|p| p.had_texcoord0 && p.had_texcoord1));
+    assert!(uv_mat
+        .geometry
+        .primitives
+        .iter()
+        .all(|p| p.had_texcoord0 && p.had_texcoord1));
     assert!(
         uv_mat
             .materials
@@ -414,9 +434,18 @@ fn v04_channel_spheres_uv_samplers_emissive_and_mask() {
         .iter()
         .filter_map(|m| m.base_color_texture.as_ref().map(|t| t.sampler))
         .collect();
-    assert!(samplers.iter().any(|s| s.wrap_s == TextureWrap::ClampToEdge && s.mag_filter == TextureMagFilter::Nearest));
-    assert!(samplers.iter().any(|s| s.wrap_s == TextureWrap::MirroredRepeat && s.mag_filter == TextureMagFilter::Linear));
-    assert!(samplers.iter().any(|s| s.min_filter == TextureMinFilter::LinearMipmapLinear));
+    assert!(
+        samplers
+            .iter()
+            .any(|s| s.wrap_s == TextureWrap::ClampToEdge
+                && s.mag_filter == TextureMagFilter::Nearest)
+    );
+    assert!(samplers.iter().any(
+        |s| s.wrap_s == TextureWrap::MirroredRepeat && s.mag_filter == TextureMagFilter::Linear
+    ));
+    assert!(samplers
+        .iter()
+        .any(|s| s.min_filter == TextureMinFilter::LinearMipmapLinear));
 
     // Emissive sign HDR (KHR_materials_emissive_strength)
     let em_hdr = import_gltf_static(&mat_dir.join("emissive_and_mask/emissive_sign_hdr.gltf"))
@@ -462,13 +491,20 @@ fn v04_khronos_official_pbr_conformance_samples() {
             .unwrap_or_else(|e| panic!("Khronos sample '{rel}' failed to import: {e}"));
         assert!(imported.geometry.triangle_count() > 0, "{rel} empty");
         for v in &imported.geometry.vertices {
-            assert!(v.tangent.iter().all(|c| c.is_finite()), "{rel} non-finite tangent");
-            assert!(v.tangent[3] == 1.0 || v.tangent[3] == -1.0, "{rel} invalid tangent.w");
+            assert!(
+                v.tangent.iter().all(|c| c.is_finite()),
+                "{rel} non-finite tangent"
+            );
+            assert!(
+                v.tangent[3] == 1.0 || v.tangent[3] == -1.0,
+                "{rel} invalid tangent.w"
+            );
         }
     }
 
     // CompareAlphaCoverage contains BLEND materials -> strictly rejected with file + alphaMode!
-    let blend_sample = khronos_dir.join("CompareAlphaCoverage/CompareAlphaCoverage.vectis_png.gltf");
+    let blend_sample =
+        khronos_dir.join("CompareAlphaCoverage/CompareAlphaCoverage.vectis_png.gltf");
     let err = import_gltf_static(&blend_sample).unwrap_err();
     assert!(
         err.message.contains("alphaMode") && err.message.contains("BLEND"),
@@ -568,7 +604,11 @@ fn v04_incremental_geometry_hash_reuse_and_binary_vgeo_vmsh_roundtrip() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("shared/geometries")).unwrap();
     fs::create_dir_all(tmp.join("shared/meshes")).unwrap();
-    fs::write(shared_geometry_path(&tmp, &g_clean.geometry_hash), &vgeo_bin).unwrap();
+    fs::write(
+        shared_geometry_path(&tmp, &g_clean.geometry_hash),
+        &vgeo_bin,
+    )
+    .unwrap();
     fs::write(shared_mesh_path(&tmp, &shared_mesh.mesh_hash), &vmsh_bin).unwrap();
     let reloaded_g = load_and_validate_geometry_asset(&tmp, &g_clean.geometry_hash).unwrap();
     assert_eq!(reloaded_g.asset, g_clean);
@@ -597,11 +637,18 @@ fn v04_bistro_exterior_2_83m_tris_import_and_binary_vgeom() {
     );
     assert!(imported.geometry.primitives.len() >= 1_200);
     assert!(imported.textures.len() >= 400);
-    assert!(imported.materials.iter().any(|m| m.alpha_mode == AlphaMode::Opaque));
-    assert!(imported.materials.iter().any(|m| m.alpha_mode == AlphaMode::Mask));
+    assert!(imported
+        .materials
+        .iter()
+        .any(|m| m.alpha_mode == AlphaMode::Opaque));
+    assert!(imported
+        .materials
+        .iter()
+        .any(|m| m.alpha_mode == AlphaMode::Mask));
 
     let t1 = Instant::now();
-    let geom = GeometryAsset::from_imported_geometry(&imported.geometry, &GltfImportSettings::default());
+    let geom =
+        GeometryAsset::from_imported_geometry(&imported.geometry, &GltfImportSettings::default());
     let build_hash_ms = t1.elapsed().as_millis();
 
     let t2 = Instant::now();

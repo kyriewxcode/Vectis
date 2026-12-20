@@ -364,7 +364,7 @@ pub fn decode_shared_mesh_bytes(
         f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
     };
     let mut vertices = Vec::with_capacity(vcount);
-    for chunk in v_slice.chunks_exact(SHARED_MESH_VERTEX_STRIDE_BYTES) {
+    for chunk in v_slice.as_chunks::<SHARED_MESH_VERTEX_STRIDE_BYTES>().0 {
         vertices.push([
             read_f32(chunk, 0),
             read_f32(chunk, 4),
@@ -375,8 +375,8 @@ pub fn decode_shared_mesh_bytes(
         ]);
     }
     let mut indices = Vec::with_capacity(icount);
-    for chunk in i_slice.chunks_exact(4) {
-        indices.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in i_slice.as_chunks::<4>().0 {
+        indices.push(u32::from_le_bytes(chunk));
     }
     Ok(SharedMeshAsset {
         mesh_hash: header.mesh_hash,

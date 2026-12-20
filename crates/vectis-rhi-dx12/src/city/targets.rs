@@ -183,7 +183,11 @@ impl Targets {
             }
         }
         for (ech, name, fmt) in [
-            (ExtraChannel::Direct, "direct", DXGI_FORMAT_R32G32B32A32_FLOAT),
+            (
+                ExtraChannel::Direct,
+                "direct",
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ),
             (
                 ExtraChannel::Ambient,
                 "ambient",
@@ -278,7 +282,10 @@ impl Targets {
                 }
                 resources.insert("tonemap_rgb", tm_tex);
                 tonemap_rtv_slot = Some(tm_slot);
-                graph.pass("tonemap", [Read("hdr", Shader), Write("tonemap_rgb", Target)]);
+                graph.pass(
+                    "tonemap",
+                    [Read("hdr", Shader), Write("tonemap_rgb", Target)],
+                );
                 graph.pass(
                     "fxaa",
                     [
@@ -431,7 +438,9 @@ impl Targets {
             self.rgb_rtv_slot.context("missing rgb RTV")?
         };
         let pso = if self.fxaa {
-            p.tonemap_fxaa.as_ref().context("missing tonemap_fxaa PSO")?
+            p.tonemap_fxaa
+                .as_ref()
+                .context("missing tonemap_fxaa PSO")?
         } else {
             &p.tonemap_direct
         };

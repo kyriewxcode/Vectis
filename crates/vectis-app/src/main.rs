@@ -817,9 +817,9 @@ fn render_views(
                         || v.shading_mode.is_some()
                         || v.fxaa.is_some()
                         || v.hdri_path.is_some()
-                        || v.channels
-                            .iter()
-                            .any(|c| !matches!(c, DiagnosticChannel::Rgb | DiagnosticChannel::EntityId))
+                        || v.channels.iter().any(|c| {
+                            !matches!(c, DiagnosticChannel::Rgb | DiagnosticChannel::EntityId)
+                        })
                 });
             if use_scene {
                 use vectis_render::scene::{Library, Sources};
@@ -891,8 +891,9 @@ fn render_views(
                     frame.verify().map_err(|e| {
                         ProtocolError::new(ErrorCode::VerificationFailed, e.to_string())
                     })?;
-                    let (files, extra_files) =
-                        frame.export_extended(&view, &stage).map_err(protocol_error)?;
+                    let (files, extra_files) = frame
+                        .export_extended(&view, &stage)
+                        .map_err(protocol_error)?;
                     view_manifests.push(ViewManifest {
                         render_path: Some(serde_json::json!(renderer.render_path(&view))),
                         view_id: vid,

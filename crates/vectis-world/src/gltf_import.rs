@@ -813,7 +813,11 @@ fn transform_explicit_tangent(
 ) -> [f32; 4] {
     let t_tr = transform_vec3_cols(
         linear_matrix,
-        [f64::from(raw_t[0]), f64::from(raw_t[1]), f64::from(raw_t[2])],
+        [
+            f64::from(raw_t[0]),
+            f64::from(raw_t[1]),
+            f64::from(raw_t[2]),
+        ],
     );
     let dot_nt = dot3d(n_unit, t_tr);
     let t_ortho = [
@@ -1842,11 +1846,7 @@ impl<'a> GltfImportContext<'a> {
         Ok(out)
     }
 
-    fn read_uv(
-        &mut self,
-        acc_idx: usize,
-        attr_name: &str,
-    ) -> Result<Vec<[f32; 2]>, ProtocolError> {
+    fn read_uv(&mut self, acc_idx: usize, attr_name: &str) -> Result<Vec<[f32; 2]>, ProtocolError> {
         let source_gltf = self.source_gltf;
         let slice = self.resolve_accessor(&AccessorValidationSpec {
             acc_idx,
@@ -2422,7 +2422,9 @@ impl<'a> GltfImportContext<'a> {
                         if !scale.is_finite() {
                             return Err(gltf_err(
                                 source_gltf,
-                                format!("materials[{idx}].normalTexture.scale={scale} must be finite"),
+                                format!(
+                                    "materials[{idx}].normalTexture.scale={scale} must be finite"
+                                ),
                             ));
                         }
                         normal_scale = canon_f32(scale as f32);
@@ -3176,9 +3178,10 @@ pub fn import_gltf_static_with_settings(
             .iter()
             .enumerate()
             .filter_map(|(mi, mat)| {
-                mat.extensions
-                    .as_ref()
-                    .and_then(|m| m.contains_key(ext_name).then(|| format!("materials[{mi}].extensions.{ext_name}")))
+                mat.extensions.as_ref().and_then(|m| {
+                    m.contains_key(ext_name)
+                        .then(|| format!("materials[{mi}].extensions.{ext_name}"))
+                })
             })
             .collect()
     };

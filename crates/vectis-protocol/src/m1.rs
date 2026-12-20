@@ -114,14 +114,8 @@ pub enum DiagnosticChannel {
 }
 
 /// Extra V0.4 linear HDR / lighting decomposition diagnostic channel names.
-pub const EXTRA_DIAGNOSTIC_CHANNELS: &[&str] = &[
-    "hdr",
-    "direct",
-    "ambient",
-    "reflection",
-    "emissive",
-    "ao",
-];
+pub const EXTRA_DIAGNOSTIC_CHANNELS: &[&str] =
+    &["hdr", "direct", "ambient", "reflection", "emissive", "ao"];
 
 /// Valid V0.4 shading modes.
 pub const SHADING_MODES: &[&str] = &["pbr", "pure_texture"];
@@ -187,16 +181,12 @@ impl PerspectiveCamera {
             || self.near <= 0.0
             || self.far <= self.near
         {
-            return Err(bad(
-                "perspective_camera requires finite 0 < near < far",
-            ));
+            return Err(bad("perspective_camera requires finite 0 < near < far"));
         }
         let diff = DVec3::from_array(self.target) - DVec3::from_array(self.eye);
         let fwd_len = diff.length();
         if !fwd_len.is_finite() || fwd_len <= 1e-9 {
-            return Err(bad(
-                "perspective_camera target must differ from eye",
-            ));
+            return Err(bad("perspective_camera target must differ from eye"));
         }
         let fwd = Vec3::new(
             (diff.x / fwd_len) as f32,

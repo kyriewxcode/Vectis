@@ -123,8 +123,8 @@ impl Lighting {
             let ground_bias = (16. - p.y).clamp(-0.25 * r, 0.25 * r);
             let anchor = |axis: [f64; 3]| {
                 let eye = axis[0] * p.x + axis[1] * p.y + axis[2] * p.z;
-                let shift =
-                    ahead * (axis[0] * f64::from(f.x) + axis[2] * f64::from(f.z)) + axis[1] * ground_bias;
+                let shift = ahead * (axis[0] * f64::from(f.x) + axis[2] * f64::from(f.z))
+                    + axis[1] * ground_bias;
                 (((eye + shift) / step).round() * step - eye) as f32
             };
             *cascade = [anchor(east), anchor(north), (1. / r) as f32, step as f32];

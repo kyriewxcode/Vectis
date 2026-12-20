@@ -12,7 +12,9 @@ pub const CLUSTER_MAX_TRIS: usize = 64;
 pub const CLUSTER_VERTEX_STRIDE: usize = 60;
 pub const CLUSTER_MAGIC: &[u8; 4] = b"VMS2";
 
-const _: () = assert!(32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS + 4 * CLUSTER_MAX_TRIS <= CLUSTER_BYTES - 4);
+const _: () = assert!(
+    32 + CLUSTER_VERTEX_STRIDE * CLUSTER_MAX_VERTS + 4 * CLUSTER_MAX_TRIS <= CLUSTER_BYTES - 4
+);
 
 fn invalid(message: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::BakeFailed, message.to_owned())
@@ -221,13 +223,10 @@ mod tests {
                         let index = i + first;
                         // tangent.w at offset 36 (24 + 12), uv1.x at offset 48, primitive at offset 56
                         let tw = f32::from_bits(word(cluster, vertex + 36));
-                        assert_eq!(tw, if i % 2 == 0 { 1.0 } else { -1.0 });
+                        assert_eq!(tw, if i.is_multiple_of(2) { 1.0 } else { -1.0 });
                         let uv1_x = f32::from_bits(word(cluster, vertex + 48));
                         assert_eq!(uv1_x, 0.75);
-                        assert_eq!(
-                            word(cluster, vertex + 56),
-                            u32::from(decoded.len() >= 3000)
-                        );
+                        assert_eq!(word(cluster, vertex + 56), u32::from(decoded.len() >= 3000));
                         for axis in [0, 4, 8] {
                             let x = f32::from_bits(word(cluster, vertex + axis));
                             assert!(x >= f32::from_bits(word(cluster, axis)));
