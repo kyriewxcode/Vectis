@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vectis_math::{ChunkCoord, DVec3};
-use vectis_protocol::{RunMode, StreamConfig};
+use vectis_protocol::{LocalLightSpec, RunMode, StreamConfig};
 use vectis_render::scene::Sources;
-use vectis_rhi_dx12::city::Renderer;
+use vectis_rhi_dx12::city::{Renderer, View};
 use vectis_streaming::scheduler::Scheduler;
 use vectis_world::WorldManifest;
 
@@ -33,6 +33,8 @@ pub struct Flight {
     pub events: Vec<serde_json::Value>,
     pub cpu_budget: u64,
     pub gpu_budget: u64,
+    pub lights: Vec<LocalLightSpec>,
+    pub sun_angular_radius_deg: Option<f64>,
     pub current: Step,
     pub tick: u64,
 }
@@ -68,9 +70,20 @@ impl Flight {
             events: Vec::new(),
             cpu_budget: cpu,
             gpu_budget: gpu,
+            lights: w.lights.clone(),
+            sun_angular_radius_deg: w.sun_angular_radius_deg,
             current: Step::default(),
             tick: 0,
         })
+    }
+    /// Populate world-authored V0.5 local lights and default solar angular half-radius on `view`.
+    pub fn apply_world_lighting(&self, view: &mut View, use_world_sun_radius: bool) {
+        view.local_lights = self.lights.clone();
+        if use_world_sun_radius {
+            if let Some(deg) = self.sun_angular_radius_deg {
+                view.sun_angular_radius_deg = deg as f32;
+            }
+        }
     }
     pub fn prepare_bounds(&mut self) -> Result<()> {
         let rotations = self.scheduler.entity_rotations();

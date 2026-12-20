@@ -228,6 +228,14 @@ fn retain_render(
             "raytracing.hlsli",
             &include_bytes!("../../../shaders/raytracing.hlsli")[..],
         ),
+        (
+            "shadows.hlsli",
+            &include_bytes!("../../../shaders/shadows.hlsli")[..],
+        ),
+        (
+            "local_lights.hlsli",
+            &include_bytes!("../../../shaders/local_lights.hlsli")[..],
+        ),
     ] {
         index.insert(name.into(), save(&pack.join(name), data)?);
     }

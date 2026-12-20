@@ -22,6 +22,18 @@ RayDesc surfaceRay(float3 p, float3 n, float3 direction, float limit) {
     return ray;
 }
 
+RayDesc surfaceRayBiased(float3 p, float3 n, float3 direction, float limit, float extraBias) {
+    float3 local = p - sceneOrigin();
+    float baseBias = max(.001, max(max(abs(local.x), abs(local.y)), abs(local.z)) * 2.e-6);
+    float originBias = max(baseBias, extraBias);
+    RayDesc ray;
+    ray.Origin = local + n * originBias;
+    ray.Direction = direction;
+    ray.TMin = baseBias;
+    ray.TMax = limit;
+    return ray;
+}
+
 // Non-opaque candidate alpha-MASK test for inline DXR 1.1.
 // Only invoked on BLASes where GEOMETRY_FLAG_OPAQUE was cleared (zero cost for opaque BLASes).
 bool dxrCandidateOpaque(uint instSlot, uint primIdx, float2 bc) {
@@ -65,8 +77,128 @@ float raySun(float3 p, float3 n) {
     return q.CommittedStatus() == COMMITTED_NOTHING ? 1. : 0.;
 }
 
+// M26 inline DXR 1.1 cone-sampled soft solar shadows (4 interactive / 8 capture)
+// with full alpha-MASK candidate transparency support.
+float raySunSoft(float3 p, float3 n, float2 screenPos) {
+    uint sampleCount = clamp(uint(v05SunShadow.z + 0.5), 1u, 16u);
+    float tanRadius = max(v05SunShadow.y, 0.0);
+    if (sampleCount <= 1u || tanRadius <= 1e-6) {
+        return raySun(p, n);
+    }
+    float3 upRef = abs(sun.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tAxis = normalize(cross(upRef, sun.xyz));
+    float3 bAxis = cross(sun.xyz, tAxis);
+    float phi = ignHash(screenPos) * (2.0 * PI);
+    float lit = 0.0;
+    for (uint s = 0u; s < sampleCount; ++s) {
+        float2 disk = vogelDisk(s, sampleCount, phi) * tanRadius;
+        float3 dir = normalize(sun.xyz + disk.x * tAxis + disk.y * bAxis);
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(rayScene, RAY_FLAG_NONE, 0xff, surfaceRay(p, n, dir, 8192.0));
+        while (q.Proceed()) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                if (dxrCandidateOpaque(
+                        q.CandidateInstanceID(),
+                        q.CandidatePrimitiveIndex(),
+                        q.CandidateTriangleBarycentrics())) {
+                    q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (q.CommittedStatus() == COMMITTED_NOTHING) {
+            lit += 1.0;
+        }
+    }
+    return lit / float(sampleCount);
+}
+
+// M26 inline DXR 1.1 local light visibility (point + spot) with soft disk sampling
+// and full alpha-MASK transparency support.
+float rayLocalLight(
+    float3 p,
+    float3 n,
+    float3 lightPosRel,
+    float sourceRadius,
+    float shadowBias,
+    float2 screenPos,
+    uint lightSalt
+) {
+    float3 toLight = lightPosRel - p;
+    float dist = length(toLight);
+    if (dist <= max(shadowBias + sourceRadius, 0.001)) {
+        return 1.0;
+    }
+    float3 lDir = toLight / dist;
+    float tMax = max(dist - shadowBias - sourceRadius, 0.001);
+    uint sampleCount = (sourceRadius > 1e-4)
+        ? (((v05Diag.z & V05_FLAG_CAPTURE) != 0u) ? 4u : 2u)
+        : 1u;
+
+    if (sampleCount <= 1u) {
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(
+            rayScene,
+            RAY_FLAG_NONE,
+            0xff,
+            surfaceRayBiased(p, n, lDir, tMax, shadowBias)
+        );
+        while (q.Proceed()) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                if (dxrCandidateOpaque(
+                        q.CandidateInstanceID(),
+                        q.CandidatePrimitiveIndex(),
+                        q.CandidateTriangleBarycentrics())) {
+                    q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        return q.CommittedStatus() == COMMITTED_NOTHING ? 1.0 : 0.0;
+    }
+
+    float3 upRef = abs(lDir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tAxis = normalize(cross(upRef, lDir));
+    float3 bAxis = cross(lDir, tAxis);
+    float coneTan = min(sourceRadius / max(dist, 0.01), 0.35);
+    float phi = ignHash(screenPos + float2(float(lightSalt) * 13.7, float(lightSalt) * 7.3)) * (2.0 * PI);
+
+    float lit = 0.0;
+    for (uint s = 0u; s < sampleCount; ++s) {
+        float2 disk = vogelDisk(s, sampleCount, phi) * coneTan;
+        float3 dir = normalize(lDir + disk.x * tAxis + disk.y * bAxis);
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(
+            rayScene,
+            RAY_FLAG_NONE,
+            0xff,
+            surfaceRayBiased(p, n, dir, tMax, shadowBias)
+        );
+        while (q.Proceed()) {
+            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+                if (dxrCandidateOpaque(
+                        q.CandidateInstanceID(),
+                        q.CandidatePrimitiveIndex(),
+                        q.CandidateTriangleBarycentrics())) {
+                    q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (q.CommittedStatus() == COMMITTED_NOTHING) {
+            lit += 1.0;
+        }
+    }
+    return lit / float(sampleCount);
+}
+
 float3 rayEnvironment(float3 ray) {
-    if (v04Views.z != 0xffffffff) return sampleEnv(ray, 0.0);
+    if (v04Views.z != 0xffffffff) {
+        if ((v05IblParams.w & V05_IBL_FLAG_SPLIT_SUM) != 0u && v05Ibl.w != 0xffffffff) {
+            return sampleEnvCube(ray, 0.0);
+        }
+        return sampleEnv(ray, 0.0);
+    }
     if (ray.y < 0.) return float3(.105, .115, .125) * (.3 + saturate(sun.y));
     if (lighting.y != 0xffffffff) return skyLookup(ray);
     return lerp(float3(.86, 1.04, 1.23), float3(.105, .35, .84), saturate(2.3 * ray.y));

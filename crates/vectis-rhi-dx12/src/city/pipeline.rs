@@ -14,6 +14,8 @@ pub(super) const MASK_AO_IN_AMBIENT: u64 = 1 << 9;
 pub(super) const MASK_HDR_FP32: u64 = 1 << 10;
 pub(super) const MASK_DXR: u64 = 1 << 11;
 pub(super) const MASK_MESH: u64 = 1 << 12;
+pub(super) const MASK_LOCAL_DIRECT: u64 = 1 << 13;
+pub(super) const MASK_SHADOW_MASK: u64 = 1 << 14;
 
 fn signature(d: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12CommandSignature)> {
     let mut params = vec![D3D12_ROOT_PARAMETER1 {
@@ -154,6 +156,20 @@ pub(super) fn graphics(
     depth: bool,
     name: &str,
 ) -> Result<ID3D12PipelineState> {
+    graphics_with_depth_state(d, root, vs, ps, formats, depth, false, name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graphics_with_depth_state(
+    d: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &[u8],
+    ps: &[u8],
+    formats: &[DXGI_FORMAT],
+    depth: bool,
+    early_z_equal: bool,
+    name: &str,
+) -> Result<ID3D12PipelineState> {
     let mut rtv = [DXGI_FORMAT_UNKNOWN; 8];
     rtv[..formats.len()].copy_from_slice(formats);
     let mut blend = D3D12_BLEND_DESC::default();
@@ -195,12 +211,16 @@ pub(super) fn graphics(
         },
         DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
             DepthEnable: depth.into(),
-            DepthWriteMask: if depth {
+            DepthWriteMask: if depth && !early_z_equal {
                 D3D12_DEPTH_WRITE_MASK_ALL
             } else {
                 D3D12_DEPTH_WRITE_MASK_ZERO
             },
-            DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            DepthFunc: if early_z_equal {
+                D3D12_COMPARISON_FUNC_EQUAL
+            } else {
+                D3D12_COMPARISON_FUNC_GREATER_EQUAL
+            },
             ..Default::default()
         },
         PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -245,6 +265,11 @@ pub(super) struct Pipelines {
     pub fxaa: Option<ID3D12PipelineState>,
     pub sun_depth: Option<ID3D12PipelineState>,
     pub sun_cull: Option<ID3D12PipelineState>,
+    pub light_cull: Option<ID3D12PipelineState>,
+    pub spot_shadow_cull: Option<ID3D12PipelineState>,
+    pub spot_shadow_depth: Option<ID3D12PipelineState>,
+    pub clear_diag: Option<ID3D12PipelineState>,
+    pub diag_depth: Option<ID3D12PipelineState>,
     pub atmosphere: Option<ID3D12PipelineState>,
     pub cloud_integrate: Option<ID3D12PipelineState>,
     pub cloud_lattice: Option<ID3D12PipelineState>,
@@ -328,6 +353,11 @@ impl Pipelines {
             tonemap_fxaa: None,
             fxaa: None,
             sun_cull: None,
+            light_cull: None,
+            spot_shadow_cull: None,
+            spot_shadow_depth: None,
+            clear_diag: None,
+            diag_depth: None,
             hiz: None,
             sun_depth: None,
             atmosphere: None,
@@ -441,6 +471,58 @@ impl Pipelines {
                 &shader("CloudIntegrate", "cs_6_6")?,
                 "cloud_integrate",
             )?);
+        }
+        Ok(())
+    }
+    pub fn prepare_v05(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo, v: &View) -> Result<()> {
+        let shader = |entry, profile| compile(dxc, &self.shaders, entry, profile, &[]);
+        if local_lights::has_active_local_lights(v) && self.light_cull.is_none() {
+            self.light_cull = Some(compute(
+                d,
+                &self.root,
+                &shader("LightCullCS", "cs_6_6")?,
+                "light_cull",
+            )?);
+        }
+        if local_lights::has_shadow_casting_spots(v) && self.spot_shadow_depth.is_none() {
+            self.spot_shadow_cull = Some(compute(
+                d,
+                &self.root,
+                &shader("SpotShadowCullCS", "cs_6_6")?,
+                "spot_shadow_cull",
+            )?);
+            self.spot_shadow_depth = Some(graphics(
+                d,
+                &self.root,
+                &shader("SpotShadowVS", "vs_6_6")?,
+                &shader("SunPS", "ps_6_6")?,
+                &[],
+                true,
+                "spot_shadow_depth",
+            )?);
+        }
+        let wants_diag_uav = v.extra_channels.contains(&ExtraChannel::LocalDirect)
+            || v.extra_channels.contains(&ExtraChannel::ShadowMask);
+        if wants_diag_uav {
+            if self.clear_diag.is_none() {
+                self.clear_diag = Some(compute(
+                    d,
+                    &self.root,
+                    &shader("ClearDiagCS", "cs_6_6")?,
+                    "clear_diag",
+                )?);
+            }
+            if self.diag_depth.is_none() {
+                self.diag_depth = Some(graphics(
+                    d,
+                    &self.root,
+                    &self.vs,
+                    &self.mask_depth_ps,
+                    &[],
+                    true,
+                    "diag_depth",
+                )?);
+            }
         }
         Ok(())
     }
@@ -613,6 +695,20 @@ impl Pipelines {
                 DXGI_FORMAT_R32_FLOAT,
             );
         }
+        let want_local_direct = extra.contains(&ExtraChannel::LocalDirect);
+        let want_shadow_mask = extra.contains(&ExtraChannel::ShadowMask);
+        let wants_diag_uav = want_local_direct || want_shadow_mask;
+        if want_local_direct {
+            mask |= MASK_LOCAL_DIRECT;
+            defines.push("-DVECTIS_LOCAL_DIRECT_UAV=1".to_owned());
+        }
+        if want_shadow_mask {
+            mask |= MASK_SHADOW_MASK;
+            defines.push("-DVECTIS_SHADOW_MASK_UAV=1".to_owned());
+        }
+        if wants_diag_uav {
+            defines.push("-DVECTIS_DIAG_EARLY_Z=1".to_owned());
+        }
         ensure!(
             formats.len() <= 8,
             "requested diagnostic targets ({}) exceed DX12 8-RTV limit",
@@ -620,7 +716,7 @@ impl Pipelines {
         );
 
         if let std::collections::btree_map::Entry::Vacant(e) = self.opaque.entry(mask) {
-            let ps = if formats.is_empty() {
+            let ps = if formats.is_empty() && !wants_diag_uav {
                 self.mask_depth_ps.clone()
             } else {
                 compile(dxc, &self.shaders, "PS", "ps_6_6", &defines)?
@@ -642,9 +738,19 @@ impl Pipelines {
                     &ms("DrawClusters", "ms_6_6")?,
                     &ps,
                     &formats,
+                    wants_diag_uav,
                 )?
             } else {
-                graphics(d, &self.root, &self.vs, &ps, &formats, true, "opaque")?
+                graphics_with_depth_state(
+                    d,
+                    &self.root,
+                    &self.vs,
+                    &ps,
+                    &formats,
+                    true,
+                    wants_diag_uav,
+                    "opaque",
+                )?
             };
             e.insert(state);
         }
@@ -691,6 +797,7 @@ fn mesh_pipeline(
     mesh: &[u8],
     pixel: &[u8],
     formats: &[DXGI_FORMAT],
+    early_z_equal: bool,
 ) -> Result<ID3D12PipelineState> {
     let mut rt = D3D12_RT_FORMAT_ARRAY {
         NumRenderTargets: formats.len() as u32,
@@ -733,8 +840,16 @@ fn mesh_pipeline(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
             D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
-                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                DepthWriteMask: if early_z_equal {
+                    D3D12_DEPTH_WRITE_MASK_ZERO
+                } else {
+                    D3D12_DEPTH_WRITE_MASK_ALL
+                },
+                DepthFunc: if early_z_equal {
+                    D3D12_COMPARISON_FUNC_EQUAL
+                } else {
+                    D3D12_COMPARISON_FUNC_GREATER_EQUAL
+                },
                 ..Default::default()
             },
         ),

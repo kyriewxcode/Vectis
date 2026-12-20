@@ -267,10 +267,12 @@ impl Capture {
     }
 }
 
-const MAX_STAMPS: u32 = 48;
+const MAX_STAMPS: u32 = 64;
 const HIZ_OFFSET: usize = size_of::<ViewData>() + size_of::<lighting::LightFrame>();
 const WEATHER_OFFSET: usize = HIZ_OFFSET + size_of::<occlusion::HistoryFrame>();
 const V04_OFFSET: usize = WEATHER_OFFSET + 16;
+const V05_LIGHTING_OFFSET: usize = V04_OFFSET + size_of::<V04Frame>();
+const V05_SHADOW_IBL_OFFSET: usize = V05_LIGHTING_OFFSET + size_of::<V05LightingFrame>();
 
 #[repr(C, align(16))]
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -278,11 +280,32 @@ struct V04Frame {
     views: [u32; 4], // hdr_srv, fxaa_src_srv, env_srv, env_smp
     flags: [u32; 4], // shading_mode (0=pbr, 1=pure_texture), fxaa_smp, env_max_mip, dxr_has_mask
 }
+
+#[repr(C, align(16))]
+#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct V05LightingFrame {
+    lights: [u32; 4],    // [localLightsSrv, clusterSrv, clusterUav, activeLightCount]
+    cluster: [f32; 4],   // [tileSizePx(32), tilesX, tilesY, slicesZ(16)]
+    cluster_z: [f32; 4], // [near, far, logScale/invRange, logBias]
+    diag: [u32; 4],      // [localDirectUav, shadowMaskUav, v05Flags, frameSeed]
+}
+
+#[repr(C, align(16))]
+#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct V05ShadowIblFrame {
+    sun_shadow: [f32; 4], // [snappedSunZ, tanSunRadius, softSamples, pcssMaxTexels]
+    local_shadow: [u32; 4], // [spotAtlasSrv, spotMatsSrv, spotShadowCount, tileSize(512)]
+    ibl: [u32; 4],        // [irradianceSrv, prefilteredSrv, brdfLutSrv, envCubeSrv]
+    ibl_params: [u32; 4], // [iblMaxMip(5), brdfSmp(2), cubeSmp(3), iblFlags]
+}
+
 const _: () = assert!(
     HIZ_OFFSET == 384
         && WEATHER_OFFSET == 480
         && V04_OFFSET == 496
-        && V04_OFFSET + size_of::<V04Frame>() == 528
+        && V05_LIGHTING_OFFSET == 528
+        && V05_SHADOW_IBL_OFFSET == 592
+        && V05_SHADOW_IBL_OFFSET + size_of::<V05ShadowIblFrame>() == 656
 );
 
 #[repr(C)]
@@ -294,11 +317,14 @@ struct WireVertex {
 const _: () = assert!(size_of::<WireVertex>() == 16);
 
 pub(super) struct Slot {
+    pub slot_index: u32,
     mesh: Option<mesh::Flight>,
     allocator: ID3D12CommandAllocator,
     pub list: ID3D12GraphicsCommandList,
     view: ID3D12Resource,
     origins: ID3D12Resource,
+    local_lights_buf: Option<(ID3D12Resource, u32)>,
+    spot_mats_buf: Option<ID3D12Resource>,
     wire_buf: Option<(ID3D12Resource, usize)>,
     stats: ID3D12Resource,
     query: ID3D12QueryHeap,
@@ -312,7 +338,7 @@ pub(super) struct Slot {
     capture: Option<Capture>,
 }
 impl Slot {
-    pub fn new(d: &ID3D12Device, chunks: usize) -> Result<Self> {
+    pub fn new(d: &ID3D12Device, chunks: usize, slot_index: u32) -> Result<Self> {
         let allocator = unsafe { d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
         let list: ID3D12GraphicsCommandList =
             unsafe { d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }?;
@@ -330,10 +356,13 @@ impl Slot {
             )
         }?;
         Ok(Self {
+            slot_index,
             allocator,
             list,
-            view: create_upload_buffer(d, &[0; 768], "view constants")?,
+            view: create_upload_buffer(d, &[0; 1024], "view constants")?,
             origins: create_upload_buffer(d, &vec![0; 16 * chunks.max(1)], "chunk origins")?,
+            local_lights_buf: None,
+            spot_mats_buf: None,
             wire_buf: None,
             mesh: None,
             stats: readback(d, 64, "stats.readback")?,
@@ -395,7 +424,7 @@ impl Slot {
         mesh_source: Option<&mut (dyn MeshPageSource + 'static)>,
         completed_fence: u64,
         wire_overlay: bool,
-        env_hdri: Option<(u32, u32)>,
+        env_hdri: Option<store::HdriBinding>,
     ) -> Result<()> {
         let f = v.validate()?;
         self.total = u32::try_from(s.records.len())?;
@@ -439,7 +468,7 @@ impl Slot {
             None
         };
         write(&self.view, 0, bytemuck::bytes_of(&constants))?;
-        let lights = t.lighting.constants(v, s, [x, y, z]);
+        let (lights, snapped_sun_z) = t.lighting.constants(v, s, [x, y, z]);
         write(
             &self.view,
             size_of::<ViewData>(),
@@ -457,7 +486,9 @@ impl Slot {
             WEATHER_OFFSET,
             bytemuck::bytes_of(&v.weather.gpu_constants(pos)),
         )?;
-        let (env_srv, env_max_mip) = env_hdri.unwrap_or((u32::MAX, 0));
+        let (env_srv, env_max_mip) = env_hdri
+            .map(|h| (h.equirect_srv, h.equirect_max_mip))
+            .unwrap_or((u32::MAX, 0));
         let v04_frame = V04Frame {
             views: [
                 if t.has_hdr { t.hdr_srv } else { u32::MAX },
@@ -473,6 +504,157 @@ impl Slot {
             ],
         };
         write(&self.view, V04_OFFSET, bytemuck::bytes_of(&v04_frame))?;
+
+        // V0.5 M25/M26/M27 frame upload: clustered local lights, soft/spot shadows, Split-Sum IBL.
+        let packed = local_lights::pack_lights(v)?;
+        let active_light_count = u32::try_from(packed.gpu_lights.len())?;
+        let base2 = s.view_base + lighting::LIGHT_VIEWS;
+        let local_lights_srv = if active_light_count > 0 {
+            let srv_slot = base2 + 4 + self.slot_index;
+            let needs_alloc = self
+                .local_lights_buf
+                .as_ref()
+                .is_none_or(|(_, cap)| *cap < active_light_count);
+            if needs_alloc {
+                let cap = active_light_count.next_power_of_two().max(64);
+                let bytes = u64::from(cap) * size_of::<GpuLocalLight>() as u64;
+                let buf = allocate(
+                    d,
+                    &buffer_desc(bytes),
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    "local lights upload",
+                )?;
+                let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: cap,
+                            StructureByteStride: size_of::<GpuLocalLight>() as u32,
+                            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                        },
+                    },
+                };
+                unsafe {
+                    d.CreateShaderResourceView(&buf, Some(&srv_desc), s.texture_heap.at(srv_slot));
+                }
+                self.local_lights_buf = Some((buf, cap));
+            }
+            let (buf, _) = self.local_lights_buf.as_ref().unwrap();
+            write(buf, 0, bytemuck::cast_slice(&packed.gpu_lights))?;
+            srv_slot
+        } else {
+            u32::MAX
+        };
+
+        let spot_shadow_count = u32::try_from(packed.spot_mats.len())?;
+        if t.local_lights.spot_shadows {
+            let mats_bytes =
+                local_lights::MAX_SPOT_SHADOWS * size_of::<local_lights::SpotShadowMat>();
+            if self.spot_mats_buf.is_none() {
+                self.spot_mats_buf = Some(create_upload_buffer(
+                    d,
+                    &vec![0u8; mats_bytes],
+                    "spot shadow mats upload",
+                )?);
+            }
+            let mut padded =
+                [local_lights::SpotShadowMat::default(); local_lights::MAX_SPOT_SHADOWS];
+            for (dst, src) in padded.iter_mut().zip(&packed.spot_mats) {
+                *dst = *src;
+            }
+            let buf = self.spot_mats_buf.as_ref().unwrap();
+            write(buf, 0, bytemuck::cast_slice(&padded))?;
+        }
+
+        let (cluster_z, is_ortho) = local_lights::cluster_z_params(&v.camera);
+        let mut v05_flags = 0u32;
+        if v.soft_shadows {
+            v05_flags |= local_lights::V05_FLAG_SOFT_SHADOWS;
+        }
+        if v.local_shadows {
+            v05_flags |= local_lights::V05_FLAG_LOCAL_SHADOWS;
+        }
+        if v.capture {
+            v05_flags |= local_lights::V05_FLAG_CAPTURE;
+        }
+        if is_ortho {
+            v05_flags |= local_lights::V05_FLAG_CLUSTER_ORTHO;
+        }
+        if t.local_lights.active_lights && active_light_count > 0 {
+            v05_flags |= local_lights::V05_FLAG_LOCAL_LIGHTS_ACTIVE;
+        }
+        let v05_lighting = V05LightingFrame {
+            lights: [
+                local_lights_srv,
+                t.local_lights.cluster_srv,
+                t.local_lights.cluster_uav,
+                active_light_count,
+            ],
+            cluster: [
+                local_lights::CLUSTER_TILE_SIZE as f32,
+                t.local_lights.tiles_x as f32,
+                t.local_lights.tiles_y as f32,
+                local_lights::CLUSTER_SLICES_Z as f32,
+            ],
+            cluster_z,
+            diag: [
+                t.local_direct_uav,
+                t.shadow_mask_uav,
+                v05_flags,
+                (self.frame & 0xFFFF_FFFF) as u32,
+            ],
+        };
+        write(
+            &self.view,
+            V05_LIGHTING_OFFSET,
+            bytemuck::bytes_of(&v05_lighting),
+        )?;
+
+        let tan_sun = f64::from(v.sun_angular_radius_deg).to_radians().tan() as f32;
+        let dxr_soft_samples = if v.capture { 8.0_f32 } else { 4.0_f32 };
+        let (ibl_srvs, ibl_max_mip, ibl_flags) = if let Some(hb) = env_hdri {
+            (
+                [
+                    hb.irradiance_srv,
+                    hb.prefiltered_srv,
+                    hb.brdf_lut_srv,
+                    hb.env_cube_srv,
+                ],
+                hb.prefiltered_max_mip,
+                if v.ibl_mode == IblMode::SplitSum {
+                    local_lights::V05_IBL_FLAG_SPLIT_SUM
+                } else {
+                    0
+                },
+            )
+        } else {
+            ([u32::MAX; 4], 0, 0)
+        };
+        let v05_shadow_ibl = V05ShadowIblFrame {
+            sun_shadow: [snapped_sun_z, tan_sun, dxr_soft_samples, 10.0],
+            local_shadow: [
+                t.local_lights.spot_atlas_srv,
+                t.local_lights.spot_mats_srv,
+                spot_shadow_count,
+                local_lights::SPOT_TILE_SIZE,
+            ],
+            ibl: ibl_srvs,
+            ibl_params: [
+                ibl_max_mip,
+                s.ibl_brdf_sampler,
+                s.ibl_cube_sampler,
+                ibl_flags,
+            ],
+        };
+        write(
+            &self.view,
+            V05_SHADOW_IBL_OFFSET,
+            bytemuck::bytes_of(&v05_shadow_ibl),
+        )?;
         write(&self.origins, 0, bytemuck::cast_slice(&origins))?;
         let wire_verts = if !wire_overlay {
             // Release per-slot upload buffer when overlay is disabled (0 bytes overhead).
@@ -575,9 +757,15 @@ impl Slot {
                     }
                     "sun_reset" | "sun_cull" | "sun_depth" | "atmosphere" | "cloud_lattice"
                     | "cloud_integrate" => t.lighting_pass(name, list, p)?,
+                    "local_shadow_reset" | "local_shadow_cull" | "local_shadow_depth"
+                    | "light_cull" => {
+                        t.local_light_pass(name, list, p, self.spot_mats_buf.as_ref())?
+                    }
                     "hiz_reset" | "hiz_first" | "hiz_depth" | "hiz_reduce" | "hiz_retest" => {
                         t.occlusion_pass(name, list, p)?
                     }
+                    "clear_diag" => t.clear_diag(list, p)?,
+                    "diag_depth" => t.diag_depth(list, p, reference.as_deref())?,
                     "opaque" => {
                         t.opaque(list, p, reference.as_deref(), v.environment)?;
                     }

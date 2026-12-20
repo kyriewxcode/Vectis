@@ -109,15 +109,46 @@ struct Appearance {
     /// Enable FXAA 3.11 post-tonemap antialiasing (disabled by default).
     #[arg(long)]
     fxaa: bool,
-    /// Optional equirectangular HDRI environment map (`.hdr` RGBE or `.png`) for IBL reflections.
+    /// Optional equirectangular HDRI environment map (`.exr` OpenEXR, `.hdr` RGBE, or `.png`) for IBL.
     #[arg(long)]
     hdri: Option<PathBuf>,
-    /// Opt-in V0.4 extended diagnostic channels (`hdr,direct,ambient,reflection,emissive,ao`).
+    /// Opt-in V0.4/V0.5 extended diagnostic channels (`hdr,direct,ambient,reflection,emissive,ao,local_direct,shadow_mask` or `all`).
     #[arg(long, value_delimiter = ',')]
     extra_channels: Vec<String>,
+    /// Disable V0.5 clustered local lights (enabled by default when the world defines lights).
+    #[arg(long)]
+    no_local_lights: bool,
+    /// Enable V0.5 soft solar shadows (PCSS on raster path or cone-sampled inline DXR 1.1).
+    #[arg(long)]
+    soft_shadows: bool,
+    /// Override solar angular half-radius in degrees (0.0, 45.0] for soft solar shadows.
+    #[arg(long)]
+    sun_angular_radius: Option<f32>,
+    /// Enable V0.5 local-light shadows (inline DXR 1.1 or non-DXR 4x4 spot shadow atlas fallback).
+    #[arg(long)]
+    local_shadows: bool,
+    /// V0.5 IBL shading mode when `--hdri` is active (`split_sum` default or `legacy`).
+    #[arg(long, value_parser = ["split_sum", "legacy"])]
+    ibl_mode: Option<String>,
 }
 
 impl Appearance {
+    fn expanded_extra_channels(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ch in &self.extra_channels {
+            if ch == "all" {
+                for &name in vectis_protocol::EXTRA_DIAGNOSTIC_CHANNELS {
+                    if !out.iter().any(|existing| existing == name) {
+                        out.push(name.to_string());
+                    }
+                }
+            } else if !out.iter().any(|existing| existing == ch) {
+                out.push(ch.clone());
+            }
+        }
+        out
+    }
+
     fn options(&self) -> vectis_protocol::RenderOptions {
         vectis_protocol::RenderOptions {
             mesh_shaders: self.mesh_shaders || self.virtual_geometry,
@@ -131,8 +162,12 @@ impl Appearance {
             shading_mode: self.shading_mode.clone(),
             fxaa: self.fxaa.then_some(true),
             hdri_path: self.hdri.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            extra_channels: self.extra_channels.clone(),
-            ..Default::default()
+            extra_channels: self.expanded_extra_channels(),
+            local_lights: self.no_local_lights.then_some(false),
+            soft_shadows: self.soft_shadows.then_some(true),
+            sun_angular_radius_deg: self.sun_angular_radius.map(f64::from),
+            local_shadows: self.local_shadows.then_some(true),
+            ibl_mode: self.ibl_mode.clone(),
         }
     }
 }
@@ -370,7 +405,7 @@ enum Commands {
         #[arg(long)]
         queries_file: Option<PathBuf>,
     },
-    /// Inspect entities and field provenance on a published snapshot.
+    /// Inspect entities, local lights, and field provenance on a published snapshot.
     Inspect {
         #[arg(long)]
         snapshot_root: PathBuf,
@@ -378,6 +413,8 @@ enum Commands {
         snapshot: String,
         #[arg(long)]
         entity: Option<String>,
+        #[arg(long)]
+        light: Option<String>,
         #[arg(long)]
         globals: bool,
         #[arg(long)]
@@ -727,6 +764,7 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             snapshot_root,
             snapshot,
             entity,
+            light,
             globals,
             fields,
             chunk,
@@ -735,6 +773,9 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             let mut args = json!({"snapshot_root":snapshot_root,"snapshot_id":snapshot,"include_world_globals":globals});
             if let Some(id) = entity {
                 args["entity_id"] = json!(id);
+            }
+            if let Some(id) = light {
+                args["light_id"] = json!(id);
             }
             if let Some(id) = compare_snapshot_id {
                 args["compare_snapshot_id"] = json!(id);
@@ -898,7 +939,7 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                 Vec::new()
             } else {
                 let mut core_channels = Vec::new();
-                let mut extra_channels = appearance.extra_channels.clone();
+                let mut extra_channels = appearance.expanded_extra_channels();
                 if channels == ["all"] {
                     use DiagnosticChannel::*;
                     core_channels = vec![
@@ -912,10 +953,7 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                     ];
                 } else {
                     for name in &channels {
-                        if matches!(
-                            name.as_str(),
-                            "hdr" | "direct" | "ambient" | "reflection" | "emissive" | "ao"
-                        ) {
+                        if vectis_protocol::EXTRA_DIAGNOSTIC_CHANNELS.contains(&name.as_str()) {
                             if !extra_channels.contains(name) {
                                 extra_channels.push(name.clone());
                             }
@@ -1392,5 +1430,66 @@ mod tests {
             exited.position[1]
         );
         assert_eq!(sim.world.jolt_live_body_count(), init_bodies);
+    }
+
+    #[test]
+    fn cli_v05_appearance_flags_and_extra_channels_all_parse() {
+        let parsed = Cli::try_parse_from([
+            "vectis",
+            "run",
+            "--build-dir",
+            "build",
+            "--snapshot-root",
+            "snaps",
+            "--no-local-lights",
+            "--soft-shadows",
+            "--sun-angular-radius",
+            "0.5",
+            "--local-shadows",
+            "--ibl-mode",
+            "legacy",
+            "--extra-channels",
+            "all",
+        ])
+        .expect("v05 run flags parse");
+        match parsed.command {
+            Some(Commands::Run { appearance, .. }) => {
+                let opts = appearance.options();
+                opts.validate().expect("valid v05 RenderOptions");
+                assert_eq!(opts.local_lights, Some(false));
+                assert!(!opts.effective_local_lights());
+                assert_eq!(opts.soft_shadows, Some(true));
+                assert_eq!(opts.sun_angular_radius_deg, Some(0.5));
+                assert_eq!(opts.local_shadows, Some(true));
+                assert_eq!(opts.ibl_mode.as_deref(), Some("legacy"));
+                assert!(opts.extra_channels.contains(&"local_direct".to_string()));
+                assert!(opts.extra_channels.contains(&"shadow_mask".to_string()));
+                assert_eq!(
+                    opts.extra_channels.len(),
+                    vectis_protocol::EXTRA_DIAGNOSTIC_CHANNELS.len()
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Default flags preserve RenderOptions::is_default() for V0.1–V0.4 backwards compat.
+        let defaults = Cli::try_parse_from([
+            "vectis",
+            "run",
+            "--build-dir",
+            "build",
+            "--snapshot-root",
+            "snaps",
+        ])
+        .expect("default run flags parse");
+        match defaults.command {
+            Some(Commands::Run { appearance, .. }) => {
+                let opts = appearance.options();
+                assert!(opts.is_default());
+                assert!(opts.effective_local_lights());
+                assert_eq!(opts.effective_ibl_mode(), "split_sum");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

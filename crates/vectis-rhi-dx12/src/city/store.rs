@@ -188,18 +188,43 @@ struct Upload {
     copies: Vec<TextureCopy>,
 }
 
-pub(super) const VIEW_EXTRA_SRVS: u32 = 4; // +0 occluder_depth, +1 hdr, +2 fxaa_src, +3 env_map
+// V0.5 Appendix A.3 reserved slots after view_base + LIGHT_VIEWS:
+//   +0 occluder_depth, +1 hdr, +2 fxaa_src, +3 hdri_env_map,
+//   +4..+6 local_lights[0..3] SRVs, +7..+8 cluster_grid SRV/UAV,
+//   +9..+10 local_shadow_atlas / local_shadow_mats SRVs,
+//   +11..+14 ibl_env_cube / ibl_irradiance / ibl_prefiltered / ibl_brdf_lut SRVs,
+//   +15..+16 local_direct / shadow_mask diagnostic UAVs,
+//   +17..+24 reserved IBL prefilter scratch UAV slots.
+pub(super) const VIEW_EXTRA_SRVS: u32 = 25;
 const SAMPLER_HEAP_CAPACITY: u32 = 128;
 const INCREMENTAL_STAGING_FLUSH_BYTES: u64 = 32 << 20;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HdriBinding {
+    pub equirect_srv: u32,
+    pub equirect_max_mip: u32,
+    pub env_cube_srv: u32,
+    pub irradiance_srv: u32,
+    pub prefiltered_srv: u32,
+    pub brdf_lut_srv: u32,
+    pub prefiltered_max_mip: u32,
+}
+
 pub(super) struct Storage {
     pub library: Library,
+    dxc: DxcToolInfo,
     arenas: [Arena; 5],
     textures: BTreeMap<String, Image>,
     samplers: BTreeMap<TextureSamplerDesc, u32>,
+    next_sampler: u32,
     pub fxaa_sampler: u32,
     pub env_sampler: u32,
+    pub ibl_brdf_sampler: u32,
+    pub ibl_cube_sampler: u32,
     env_map: Option<(PathBuf, ID3D12Resource, u32)>,
+    ibl_gen: Option<ibl::IblGenerator>,
+    ibl_brdf_lut: Option<ID3D12Resource>,
+    ibl_resources: Option<(PathBuf, ibl::IblResources)>,
     pub texture_heap: Heap,
     pub view_base: u32,
     pub sampler_heap: Heap,
@@ -224,7 +249,7 @@ pub(super) struct Storage {
     last: Fences,
 }
 impl Storage {
-    pub fn new(d: &ID3D12Device, library: Library, budget: u64) -> Result<Self> {
+    pub fn new(d: &ID3D12Device, dxc: DxcToolInfo, library: Library, budget: u64) -> Result<Self> {
         let count = library.ids.len().max(1) as u64;
         let cat = &library.catalog;
         // Size vertex & index arenas accurately from ArtifactRefEntry counts (V0.4 Bistro scale).
@@ -292,12 +317,19 @@ impl Storage {
         );
         let mut storage = Self {
             library,
+            dxc,
             arenas,
             textures: BTreeMap::new(),
             samplers: BTreeMap::new(),
+            next_sampler: 0,
             fxaa_sampler: 0,
             env_sampler: 1,
+            ibl_brdf_sampler: 2,
+            ibl_cube_sampler: 3,
             env_map: None,
+            ibl_gen: None,
+            ibl_brdf_lut: None,
+            ibl_resources: None,
             view_base: num_tex,
             texture_heap: Heap::new(
                 d,
@@ -336,7 +368,8 @@ impl Storage {
             budget,
             last: Fences::default(),
         };
-        // Pre-register engine samplers for FXAA post-pass and equirectangular HDRI IBL.
+        // Pre-register engine samplers in Appendix A.3 slots 0..3:
+        // 0: FXAA linear clamp, 1: equirectangular HDRI, 2: IBL BRDF LUT, 3: IBL cubemap trilinear.
         storage.fxaa_sampler = storage.sampler(
             d,
             TextureSamplerDesc {
@@ -355,6 +388,31 @@ impl Storage {
                 wrap_t: TextureWrap::ClampToEdge,
             },
         )?;
+        storage.ibl_brdf_sampler = storage.next_sampler;
+        unsafe {
+            d.CreateSampler(
+                &ibl::brdf_lut_sampler_desc(),
+                storage.sampler_heap.at(storage.ibl_brdf_sampler),
+            );
+        }
+        storage.next_sampler += 1;
+        storage.ibl_cube_sampler = storage.next_sampler;
+        unsafe {
+            d.CreateSampler(
+                &ibl::cube_sampler_desc(),
+                storage.sampler_heap.at(storage.ibl_cube_sampler),
+            );
+        }
+        storage.next_sampler += 1;
+        debug_assert_eq!(
+            (
+                storage.fxaa_sampler,
+                storage.env_sampler,
+                storage.ibl_brdf_sampler,
+                storage.ibl_cube_sampler,
+            ),
+            (0, 1, 2, 3)
+        );
         Ok(storage)
     }
     pub fn srvs(&self, origins: &ID3D12Resource) -> [u64; 6] {
@@ -397,8 +455,9 @@ impl Storage {
         if let Some(&id) = self.samplers.get(&key) {
             return Ok(id);
         }
-        let id = self.samplers.len() as u32;
+        let id = self.next_sampler;
         ensure!(id < SAMPLER_HEAP_CAPACITY, "sampler heap exhausted");
+        self.next_sampler += 1;
         let address = |mode| match mode {
             TextureWrap::ClampToEdge => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             TextureWrap::Repeat => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
@@ -455,15 +514,47 @@ impl Storage {
         self.binding_offset_has_mask.values().any(|&v| v)
     }
 
-    /// Load and cache an equirectangular HDRI environment map (`.hdr` RGBE or `.png`)
-    /// into the reserved `view_base + LIGHT_VIEWS + 3` SRV slot.
-    pub(super) fn ensure_hdri(&mut self, ctx: &mut Dx12Context, path: &Path) -> Result<(u32, u32)> {
-        let srv_idx = self.view_base + lighting::LIGHT_VIEWS + 3;
-        if let Some((ref cached_path, _, max_mip)) = self.env_map {
-            if cached_path == path {
-                return Ok((srv_idx, max_mip));
+    pub(super) fn has_cached_hdri(&self, path: &Path) -> bool {
+        self.env_map
+            .as_ref()
+            .is_some_and(|(cached, _, _)| cached == path)
+            && self
+                .ibl_resources
+                .as_ref()
+                .is_some_and(|(cached, _)| cached == path)
+    }
+
+    /// Load and cache an equirectangular HDRI environment map (`.exr`, `.hdr`, or `.png`)
+    /// into Appendix A.3 slot `+3` (legacy equirectangular) and synchronously precompute
+    /// Split-Sum IBL textures into slots `+11..+14` (0.00 ms steady-state per-frame cost).
+    pub(super) fn ensure_hdri(
+        &mut self,
+        ctx: &mut Dx12Context,
+        path: &Path,
+    ) -> Result<HdriBinding> {
+        let base2 = self.view_base + lighting::LIGHT_VIEWS;
+        let equirect_srv = base2 + 3;
+        let env_cube_srv = base2 + 11;
+        let irradiance_srv = base2 + 12;
+        let prefiltered_srv = base2 + 13;
+        let brdf_lut_srv = base2 + 14;
+
+        if let (Some((ref cached_eq, _, eq_max_mip)), Some((ref cached_ibl, ref ibl_res))) =
+            (&self.env_map, &self.ibl_resources)
+        {
+            if cached_eq == path && cached_ibl == path {
+                return Ok(HdriBinding {
+                    equirect_srv,
+                    equirect_max_mip: *eq_max_mip,
+                    env_cube_srv,
+                    irradiance_srv,
+                    prefiltered_srv,
+                    brdf_lut_srv,
+                    prefiltered_max_mip: ibl_res.prefiltered_max_mip,
+                });
             }
         }
+
         let loaded = hdri::load_hdri(path)?;
         let mip_count = loaded.mips.len() as u16;
         let max_mip = u32::from(mip_count.saturating_sub(1));
@@ -537,10 +628,41 @@ impl Storage {
         }
         unsafe {
             ctx.device
-                .CreateShaderResourceView(&tex, None, self.texture_heap.at(srv_idx));
+                .CreateShaderResourceView(&tex, None, self.texture_heap.at(equirect_srv));
         }
+
+        // Precompute M27 Split-Sum IBL cubemaps once per HDRI change (BRDF LUT generated once).
+        if self.ibl_gen.is_none() {
+            self.ibl_gen = Some(ibl::IblGenerator::new(&ctx.device, &self.dxc)?);
+        }
+        let ibl_gen = self.ibl_gen.as_ref().unwrap();
+        if self.ibl_brdf_lut.is_none() {
+            self.ibl_brdf_lut = Some(ibl_gen.generate_brdf_lut(ctx)?);
+        }
+        let brdf_lut = self.ibl_brdf_lut.as_ref().unwrap().clone();
+        let ibl_res = ibl_gen.precompute_from_hdri(ctx, &loaded, brdf_lut)?;
+        ibl_res.write_srvs(
+            &ctx.device,
+            ibl::IblSrvHandles {
+                env_cube: self.texture_heap.at(env_cube_srv),
+                irradiance: self.texture_heap.at(irradiance_srv),
+                prefiltered: self.texture_heap.at(prefiltered_srv),
+                brdf_lut: self.texture_heap.at(brdf_lut_srv),
+            },
+        );
+        let prefiltered_max_mip = ibl_res.prefiltered_max_mip;
+
         self.env_map = Some((path.to_path_buf(), tex, max_mip));
-        Ok((srv_idx, max_mip))
+        self.ibl_resources = Some((path.to_path_buf(), ibl_res));
+        Ok(HdriBinding {
+            equirect_srv,
+            equirect_max_mip: max_mip,
+            env_cube_srv,
+            irradiance_srv,
+            prefiltered_srv,
+            brdf_lut_srv,
+            prefiltered_max_mip,
+        })
     }
 
     /// Execute staged texture copies immediately and reclaim staging buffers so

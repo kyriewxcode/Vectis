@@ -26,6 +26,9 @@ pub(super) struct Targets {
     pub shading_mode: ShadingMode,
     pub hdr_srv: u32,
     pub fxaa_src_srv: u32,
+    pub wants_diag_uav: bool,
+    pub local_direct_uav: u32,
+    pub shadow_mask_uav: u32,
     pub core_targets: Vec<(Channel, Name)>,
     pub extra_targets: Vec<(ExtraChannel, Name)>,
     rgb_rtv_slot: Option<u32>,
@@ -33,6 +36,7 @@ pub(super) struct Targets {
     rtv: Heap,
     pub(super) dsv: Heap,
     pub lighting: Lighting,
+    pub local_lights: local_lights::LocalLightTargets,
     pub hiz: Option<Occlusion>,
     pub rays: raytracing::Cache,
 }
@@ -51,6 +55,7 @@ impl Targets {
             && self.shading_mode == v.shading_mode
             && self.capture == v.capture
             && self.lighting == Lighting::from_view(v)
+            && self.local_lights.matches(v)
             && self.hiz.is_some() == Occlusion::enabled(v)
             && self.max_commands >= required_commands
     }
@@ -65,13 +70,15 @@ impl Targets {
         let (w, h) = (view.width, view.height);
         // Up to 8 opaque RTVs + final rgb + optional pre-FXAA tonemap_rgb = 10 RTV slots.
         let rtv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 10, false, "view RTV")?;
-        let dsv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4, false, "view DSV")?;
+        // 5 DSV slots: 0=depth, 1=sun_atlas, 2=occluder_depth, 3=depth_ro, 4=local_shadow_atlas.
+        let dsv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 5, false, "view DSV")?;
         let mut graph = Graph::default();
         let mut resources = BTreeMap::new();
         let mut core_targets = Vec::new();
         let mut extra_targets = Vec::new();
-        let hdr_srv = scene.view_base + lighting::LIGHT_VIEWS + 1;
-        let fxaa_src_srv = scene.view_base + lighting::LIGHT_VIEWS + 2;
+        let base2 = scene.view_base + lighting::LIGHT_VIEWS;
+        let hdr_srv = base2 + 1;
+        let fxaa_src_srv = base2 + 2;
 
         resources.insert(
             "commands",
@@ -99,6 +106,15 @@ impl Targets {
         let lighting = Lighting::from_view(view);
         lighting.allocate(d, scene, &dsv, [w, h], max_commands, &mut resources)?;
         lighting.declare(&mut graph, &mut outputs);
+        let local_lights = local_lights::LocalLightTargets::allocate(
+            d,
+            scene,
+            &dsv,
+            view,
+            max_commands,
+            &mut resources,
+        )?;
+        local_lights.declare(&mut graph, &mut outputs);
         let mut copy = vec![Read("stats", Source)];
         let hiz = if Occlusion::enabled(view) {
             let h = Occlusion::allocate(d, scene, &dsv, view, max_commands, &mut resources)?;
@@ -230,7 +246,64 @@ impl Targets {
             "opaque pass exceeded 8 RTVs ({opaque_rtv_count})"
         );
 
-        let has_depth = opaque_rtv_count > 0 || view.channels.contains(&Channel::Depth);
+        // V0.5 M25/M28 Bindless UAV diagnostic channels (0 RTV slots consumed).
+        let want_local_direct = view.extra_channels.contains(&ExtraChannel::LocalDirect);
+        let want_shadow_mask = view.extra_channels.contains(&ExtraChannel::ShadowMask);
+        let wants_diag_uav = want_local_direct || want_shadow_mask;
+        let mut local_direct_uav = u32::MAX;
+        let mut shadow_mask_uav = u32::MAX;
+        if wants_diag_uav {
+            let mut clear_access = Vec::new();
+            for (want, ech, name, slot_off, out_slot) in [
+                (
+                    want_local_direct,
+                    ExtraChannel::LocalDirect,
+                    "local_direct",
+                    15u32,
+                    &mut local_direct_uav,
+                ),
+                (
+                    want_shadow_mask,
+                    ExtraChannel::ShadowMask,
+                    "shadow_mask",
+                    16u32,
+                    &mut shadow_mask_uav,
+                ),
+            ] {
+                if !want {
+                    continue;
+                }
+                let desc = texture_desc(
+                    w,
+                    h,
+                    DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                );
+                let tex = allocate(
+                    d,
+                    &desc,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    name,
+                )?;
+                let uav_idx = base2 + slot_off;
+                unsafe {
+                    d.CreateUnorderedAccessView(&tex, None, None, scene.texture_heap.at(uav_idx));
+                }
+                *out_slot = uav_idx;
+                resources.insert(name, tex);
+                clear_access.push(Write(name, Uav));
+                outputs.push(Update(name));
+                extra_targets.push((ech, name));
+                if view.capture {
+                    copy.push(Read(name, Source));
+                }
+            }
+            graph.pass("clear_diag", clear_access);
+        }
+
+        let has_depth =
+            opaque_rtv_count > 0 || view.channels.contains(&Channel::Depth) || wants_diag_uav;
         if has_depth {
             let desc = texture_desc(
                 w,
@@ -256,7 +329,24 @@ impl Targets {
                 d.CreateDepthStencilView(&depth, Some(&ro_dsv), dsv.at(3));
             }
             resources.insert("depth", depth);
-            outputs.push(Write("depth", Depth));
+            if wants_diag_uav {
+                let mut depth_access = Vec::new();
+                if hiz.is_some() {
+                    depth_access.extend([
+                        Read("early_count", Indirect),
+                        Read("early_draws", Indirect),
+                        Read("late_count", Indirect),
+                        Read("late_draws", Indirect),
+                    ]);
+                } else {
+                    depth_access.extend(dependencies);
+                }
+                depth_access.push(Write("depth", Depth));
+                graph.pass("diag_depth", depth_access);
+                outputs.push(Read("depth", DepthRead));
+            } else {
+                outputs.push(Write("depth", Depth));
+            }
             if view.capture && view.channels.contains(&Channel::Depth) {
                 copy.push(Read("depth", Source));
             }
@@ -329,6 +419,7 @@ impl Targets {
             plan,
             rays: raytracing::Cache::default(),
             lighting,
+            local_lights,
             hiz,
             resources,
             opaque_rtv_count,
@@ -339,6 +430,9 @@ impl Targets {
             shading_mode: view.shading_mode,
             hdr_srv,
             fxaa_src_srv,
+            wants_diag_uav,
+            local_direct_uav,
+            shadow_mask_uav,
             core_targets,
             extra_targets,
             rgb_rtv_slot,
@@ -385,6 +479,40 @@ impl Targets {
         }
     }
 
+    pub fn clear_diag(&self, list: &ID3D12GraphicsCommandList, p: &Pipelines) -> Result<()> {
+        let pso = p.clear_diag.as_ref().context("clear_diag pipeline")?;
+        unsafe {
+            list.SetPipelineState(pso);
+            list.Dispatch(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        }
+        Ok(())
+    }
+
+    pub fn diag_depth(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        reference: Option<&[Command]>,
+    ) -> Result<()> {
+        let pso = p.diag_depth.as_ref().context("diag_depth pipeline")?;
+        unsafe {
+            let ds = self.dsv.at(0);
+            list.ClearDepthStencilView(ds, D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
+            list.OMSetRenderTargets(0, None, false, Some(&ds));
+            list.SetPipelineState(pso);
+        }
+        if self.hiz.is_some() {
+            self.draw_stream(list, p, "early_draws", "early_count");
+            self.draw_stream(list, p, "late_draws", "late_count");
+        } else {
+            self.draw(list, p, reference);
+        }
+        unsafe {
+            list.OMSetRenderTargets(0, None, false, None);
+        }
+        Ok(())
+    }
+
     pub fn opaque(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -407,16 +535,22 @@ impl Targets {
                 });
                 list.DrawInstanced(3, 1, 0, 0);
             }
-            list.ClearDepthStencilView(self.dsv.at(0), D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
+            let dsv_handle = if self.wants_diag_uav {
+                self.dsv.at(3)
+            } else {
+                let ds = self.dsv.at(0);
+                list.ClearDepthStencilView(ds, D3D12_CLEAR_FLAG_DEPTH, 0., 0, &[]);
+                ds
+            };
             if self.opaque_rtv_count > 0 {
                 list.OMSetRenderTargets(
                     self.opaque_rtv_count,
                     Some(&start),
                     true,
-                    Some(&self.dsv.at(0)),
+                    Some(&dsv_handle),
                 );
             } else {
-                list.OMSetRenderTargets(0, None, false, Some(&self.dsv.at(0)));
+                list.OMSetRenderTargets(0, None, false, Some(&dsv_handle));
             }
             list.SetPipelineState(&p.opaque[&self.mask]);
         }

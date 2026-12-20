@@ -48,6 +48,14 @@ cbuffer View : register(b0) {
     uint4 weather;
     uint4 v04Views; // hdr SRV, fxaaSrc SRV, env SRV, env sampler
     uint4 v04Flags; // shadingMode (0=pbr, 1=pure_texture), fxaa sampler, envMaxMip, dxrHasMask
+    uint4 v05Lights;      // [localLightsSrv, clusterSrv, clusterUav, activeLightCount]
+    float4 v05Cluster;    // [tileSizePx(32), tilesX, tilesY, slicesZ(16)]
+    float4 v05ClusterZ;   // [near, far, logScale/invRange, logBias]
+    uint4 v05Diag;        // [localDirectUav, shadowMaskUav, v05Flags, frameSeed]
+    float4 v05SunShadow;  // [snappedSunZ, tanSunRadius, softSamples, pcssMaxTexels]
+    uint4 v05LocalShadow; // [spotAtlasSrv, spotMatsSrv, spotShadowCount, tileSize(512)]
+    uint4 v05Ibl;         // [irradianceSrv, prefilteredSrv, brdfLutSrv, envCubeSrv]
+    uint4 v05IblParams;   // [iblMaxMip(5), brdfSmp, cubeSmp, iblFlags]
 };
 cbuffer Root : register(b1) {uint drawSlot, drawLod;};
 StructuredBuffer<Instance> instances : register(t0);
@@ -237,37 +245,7 @@ void HizRetest(uint3 p:SV_DispatchThreadID) {
     if(cmd.lod==0)lateStats.InterlockedAdd(12,1);
 }
 
-// Sunlight in camera-relative light space. Cascade origins are snapped on the CPU
-// before conversion to float. Depth grows toward the sun, as for the view camera.
-float2 lightPoint(float3 p) {return float2(dot(p,lightEast.xyz),dot(p,lightNorth.xyz));}
-float lightDepth(float3 p) {return .5+dot(p,sun.xyz)/32768.;}
-float2 lightClip(float3 p,uint level) {
-    float4 c=cascades[level];
-    return (lightPoint(p)-c.xy)*c.z;
-}
-float2 tileOrigin(uint level) {return float2(level&1,level>>1);}
-
-[numthreads(64,1,1)]
-void SunCull(uint3 id:SV_DispatchThreadID) {
-    if(id.x>=counts.x)return;
-    uint slot=activeSlots[id.x];
-    Instance inst=instances[slot];
-    float3 p=inst.center+origins[inst.chunk].xyz;
-    float2 center=lightPoint(p);
-    float2 size=float2(dot(inst.extent,abs(lightEast.xyz)),dot(inst.extent,abs(lightNorth.xyz)));
-    [unroll] for(uint level=0;level<4;++level) {
-        float4 c=cascades[level];
-        if(any((abs(center-c.xy)-size)*c.z>1.00001))continue;
-        uint i;
-        stats.InterlockedAdd(0,1,i);
-        // At most four commands per resident slot, one per atlas tile.
-        bool useFar=inst.hasFar!=0 && max(size.x,size.y)<3*c.w;
-        DrawRange draw=inst.nearMesh;
-        if(useFar)draw=inst.farMesh;
-        Command outCmd={slot,(level<<1)|(uint)useFar,draw.count,1,draw.first,draw.base,0};
-        commands[i]=outCmd;
-    }
-}
+static const float PI = 3.14159265;
 
 float3 quatRotate(float4 q, float3 v) {
     float3 t = 2. * cross(q.xyz, v);
@@ -313,85 +291,7 @@ void alphaMaskDiscard(Material m, float2 uv0, float2 uv1) {
     }
 }
 
-struct SunVertex {
-    float4 clip : SV_Position;
-    float4 edges : SV_ClipDistance0;
-    float2 uv0 : TEXCOORD0;
-    float2 uv1 : TEXCOORD1;
-    nointerpolation uint mid : MATERIAL;
-};
-SunVertex SunVS(uint id : SV_VertexID) {
-    Instance inst = instances[drawSlot];
-    uint level = drawLod >> 1;
-    uint first = (drawLod & 1) ? inst.farMesh.base : inst.nearMesh.base;
-    Vertex v = vertices[first + id];
-    float3 p = origins[inst.chunk].xyz + (inst.position + quatRotate(inst.rotation, v.position * inst.scale));
-    float2 xy = lightClip(p, level);
-    SunVertex o;
-    o.edges = float4(1 + xy, 1 - xy);
-    o.clip = float4(0.5 * xy + (tileOrigin(level) - 0.5) * float2(1, -1), lightDepth(p), 1);
-    o.uv0 = v.uv0;
-    o.uv1 = v.uv1;
-    o.mid = bindings[inst.materialOffset + v.primitive];
-    return o;
-}
-void SunPS(SunVertex i) {
-    alphaMaskDiscard(materials[i.mid], i.uv0, i.uv1);
-}
-
-static const float PI = 3.14159265;
-
-// 5x5 rotated Gaussian-weighted PCF clamped strictly within the cascade's atlas tile.
-float visibilityPCF(float3 p, float3 n, uint level, float2 screenPos) {
-    float stepSize = cascades[level].w;
-    float facing = saturate(dot(n, sun.xyz));
-    float3 receiver = p + n * ((1.25 - facing) * stepSize);
-    float2 xy = lightClip(receiver, level);
-    int2 tileMin = int2(tileOrigin(level)) * int(lighting.w);
-    int2 tileMax = tileMin + int2(int(lighting.w) - 1, int(lighting.w) - 1);
-    float2 px = (tileOrigin(level) + xy * float2(0.5, -0.5) + 0.5) * float(lighting.w) - 0.5;
-    float compare = lightDepth(receiver) + stepSize * (0.45 + 1.5 * (1.0 - facing)) / 32768.0;
-    Texture2D<float> atlas = ResourceDescriptorHeap[lighting.x];
-    // Deterministic screen-space Interleaved Gradient Noise rotation (parity across all GPU paths).
-    float ign = frac(52.9829189 * frac(dot(floor(screenPos), float2(0.06711056, 0.00583715))));
-    float angle = ign * (2.0 * PI);
-    float sA, cA;
-    sincos(angle, sA, cA);
-    float2x2 rot = float2x2(cA, -sA, sA, cA);
-    float value = 0.0;
-    float wSum = 0.0;
-    [unroll] for (int y = -2; y <= 2; ++y) {
-        [unroll] for (int x = -2; x <= 2; ++x) {
-            float2 grid = float2(x, y);
-            float w = exp(-0.28 * dot(grid, grid));
-            float2 off = mul(rot, grid * 0.62);
-            int2 coord = clamp(int2(floor(px + off + 0.5)), tileMin, tileMax);
-            float closest = atlas.Load(int3(coord, 0));
-            value += w * (compare >= closest ? 1.0 : 0.0);
-            wSum += w;
-        }
-    }
-    return value / max(wSum, 1e-6);
-}
-
-float sunlight(float3 p, float3 n, float2 screenPos) {
-    if (lighting.x == 0xffffffff) return 1.0;
-    float2 uv = lightPoint(p);
-    [unroll] for (uint level = 0; level < 4; level++) {
-        float2 a = abs(uv - cascades[level].xy) * cascades[level].z;
-        float m = max(a.x, a.y);
-        if (m < 0.985) {
-            float visibility = visibilityPCF(p, n, level, screenPos);
-            if (m > 0.87) {
-                float next = 1.0;
-                if (level < 3) next = visibilityPCF(p, n, level + 1, screenPos);
-                visibility = lerp(visibility, next, smoothstep(0.87, 0.985, m));
-            }
-            return visibility;
-        }
-    }
-    return 1.0;
-}
+#include "shadows.hlsli"
 
 struct Interpolants {
     float4 clip : SV_Position;
@@ -540,6 +440,12 @@ float3 sampleEnv(float3 d, float mip) {
     return envTex.SampleLevel(envSmp, dirToEquirectUv(d), mip).rgb;
 }
 
+float3 sampleEnvCube(float3 d, float mip) {
+    TextureCube<float4> envCube = ResourceDescriptorHeap[v05Ibl.w];
+    SamplerState cubeSmp = SamplerDescriptorHeap[v05IblParams.z];
+    return envCube.SampleLevel(cubeSmp, d, mip).rgb;
+}
+
 #include "weather.hlsli"
 
 float3 aerial(float3 surface, float3 ray, float distance) {
@@ -567,15 +473,49 @@ float3 tone(float3 c) {
     return toSrgb((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
 }
 
+float3 evalDirectGGX(
+    float3 base,
+    float metallic,
+    float roughness,
+    float specAaVar,
+    float3 n,
+    float3 v,
+    float3 l,
+    float3 radiance
+) {
+    float nl = saturate(dot(n, l));
+    if (nl <= 0.0) return float3(0.0, 0.0, 0.0);
+    float3 lv = l + v;
+    float lvLenSq = dot(lv, lv);
+    if (lvLenSq < 1e-16) return float3(0.0, 0.0, 0.0);
+    float3 h = lv * rsqrt(max(lvLenSq, 1e-8));
+    float nv = max(saturate(dot(n, v)), 0.001);
+    float nh = saturate(dot(n, h));
+    float vh = saturate(dot(v, h));
+    float a = max(roughness * roughness, 0.0025);
+    float a2 = clamp(a * a + specAaVar, 6.25e-6, 1.0);
+    float denom = nh * nh * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * max(denom * denom, 1e-11));
+    float G = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.0001);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
+    float3 F = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    float3 diffuse = base * (1.0 - metallic) * (1.0 - F) / PI;
+    return (diffuse + F * D * G) * nl * radiance;
+}
+
 #ifdef VECTIS_DXR
 #include "raytracing.hlsli"
 #endif
+
+#include "local_lights.hlsli"
 
 struct ShadeTerms {
     float3 direct;
     float3 ambient;
     float3 reflection;
     float3 emissive;
+    float3 localDirect;
+    float4 shadowMask;
 };
 
 ShadeTerms shade(
@@ -591,23 +531,17 @@ ShadeTerms shade(
     float2 screenPos
 ) {
     float3 l = sun.xyz;
-    float3 h = (l + v) * rsqrt(max(dot(l + v, l + v), 1e-8));
-    float nl = saturate(dot(n, l)), nv = max(saturate(dot(n, v)), 0.001);
-    float nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
-    float a = max(roughness * roughness, 0.0025);
-    float a2 = clamp(a * a + specAaVar, 6.25e-6, 1.0);
-    float denom = nh * nh * (a2 - 1.0) + 1.0;
-    float D = a2 / (PI * max(denom * denom, 1e-11));
-    float G = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.0001);
+    float nl = saturate(dot(n, l));
+    float nv = max(saturate(dot(n, v)), 0.001);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
-    float3 F = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-    float3 diffuse = base * (1.0 - metallic) * (1.0 - F) / PI;
 
     float3 hemiAmbient = lerp(float3(.15, .135, .12), float3(.38, .48, .64), saturate(.5 + .5 * n.y));
 #ifdef VECTIS_DXR
-    float visibility = nl > 0. ? raySun(p, n) : 1.;
+    float visibility = nl > 0.0
+        ? (((v05Diag.z & V05_FLAG_SOFT_SHADOWS) != 0u) ? raySunSoft(p, n, screenPos) : raySun(p, n))
+        : 1.0;
 #else
-    float visibility = nl > 0. ? sunlight(p, n, screenPos) : 1.;
+    float visibility = nl > 0.0 ? sunlight(p, n, screenPos) : 1.0;
 #endif
     visibility *= cloudShadow(p);
 
@@ -622,19 +556,55 @@ ShadeTerms shade(
         daylight *= smoothstep(-0.08, -0.001, l.y);
     }
 
+    float3 sunDirect = evalDirectGGX(base, metallic, roughness, specAaVar, n, v, l, daylight * visibility);
+    LocalLightingResult localRes = evalClusteredLocalLights(
+        base,
+        metallic,
+        roughness,
+        specAaVar,
+        n,
+        v,
+        p,
+        screenPos
+    );
+
     float3 diffuseEnv = hemiAmbient;
     float3 reflected;
     if (v04Views.z != 0xffffffff) {
-        float maxMip = float(v04Flags.z);
-        float3 rawDiff = sampleEnv(n, max(maxMip - 2.0, 0.0));
-        diffuseEnv = (rawDiff / (1.0 + rawDiff / 2.5)) * (0.65 / PI);
-        float3 rDir = reflect(-v, n);
-        float3 rawSpec = sampleEnv(rDir, roughness * maxMip);
-        float specCap = lerp(24.0, 1.8, roughness * roughness);
-        float3 envSpec = rawSpec / (1.0 + rawSpec / specCap);
-        float3 fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow(1.0 - nv, 5.0);
-        float envAtten = lerp(1.0, 0.45, roughness * roughness);
-        reflected = envSpec * fresnel * envAtten;
+        if ((v05IblParams.w & V05_IBL_FLAG_SPLIT_SUM) != 0u && v05Ibl.x != 0xffffffff) {
+            // M27 Energy-conserving Fdez-Aguera multiscatter Split-Sum IBL.
+            TextureCube<float4> irradCube = ResourceDescriptorHeap[v05Ibl.x];
+            TextureCube<float4> prefiltCube = ResourceDescriptorHeap[v05Ibl.y];
+            Texture2D<float2> brdfLut = ResourceDescriptorHeap[v05Ibl.z];
+            SamplerState brdfSmp = SamplerDescriptorHeap[v05IblParams.y];
+            SamplerState cubeSmp = SamplerDescriptorHeap[v05IblParams.z];
+
+            float3 irradiance = irradCube.SampleLevel(cubeSmp, n, 0.0).rgb;
+            float3 rDir = reflect(-v, n);
+            float3 prefiltered = prefiltCube.SampleLevel(cubeSmp, rDir, roughness * float(v05IblParams.x)).rgb;
+            float2 brdf = brdfLut.SampleLevel(brdfSmp, float2(nv, roughness), 0.0).rg;
+
+            float3 FssEss = f0 * brdf.x + brdf.y;
+            float Ess = brdf.x + brdf.y;
+            float Ems = max(1.0 - Ess, 0.0);
+            float3 Favg = f0 + (1.0 - f0) / 21.0;
+            float3 FmsEms = (FssEss * Favg / max(1.0 - Ems * Favg, 1e-5)) * Ems;
+            float3 kS = FssEss + FmsEms;
+            reflected = prefiltered * kS;
+            diffuseEnv = irradiance * max(1.0 - kS, 0.0);
+        } else {
+            // Legacy V0.4 equirectangular approximation (--ibl-mode legacy).
+            float maxMip = float(v04Flags.z);
+            float3 rawDiff = sampleEnv(n, max(maxMip - 2.0, 0.0));
+            diffuseEnv = (rawDiff / (1.0 + rawDiff / 2.5)) * (0.65 / PI);
+            float3 rDir = reflect(-v, n);
+            float3 rawSpec = sampleEnv(rDir, roughness * maxMip);
+            float specCap = lerp(24.0, 1.8, roughness * roughness);
+            float3 envSpec = rawSpec / (1.0 + rawSpec / specCap);
+            float3 fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow(1.0 - nv, 5.0);
+            float envAtten = lerp(1.0, 0.45, roughness * roughness);
+            reflected = envSpec * fresnel * envAtten;
+        }
     } else {
         reflected = hemiAmbient * f0 * 0.45;
     }
@@ -648,15 +618,23 @@ ShadeTerms shade(
 #endif
 
     ShadeTerms outTerms;
-    outTerms.direct = (diffuse + F * D * G) * nl * visibility * daylight;
-    // Per glTF 2.0 / M21 contract: effective AO modulates indirect diffuse ambient ONLY.
+    outTerms.direct = sunDirect + localRes.radiance;
+    // Per glTF 2.0 / M21 / M27 contract: effective AO modulates indirect diffuse ambient ONLY.
     outTerms.ambient = diffuseEnv * base * (1.0 - metallic) * ao;
     outTerms.reflection = reflected;
     outTerms.emissive = emissive;
+    outTerms.localDirect = localRes.radiance;
+    outTerms.shadowMask = float4(
+        nl > 0.0 ? visibility : 0.0,
+        localRes.localShadowVis,
+        float(localRes.shadowCastingTouched),
+        1.0
+    );
     return outTerms;
 }
 
 #if defined(HDR) || defined(ID) || defined(ALBEDO) || defined(NORMALS) || defined(DIRECT) || defined(AMBIENT) || defined(REFLECTION) || defined(EMISSIVE) || defined(AO)
+#define VECTIS_HAS_RTV 1
 struct Output {
 #ifdef HDR
     float4 hdr : HDR;
@@ -686,9 +664,18 @@ struct Output {
     float ao : AO;
 #endif
 };
+#endif
 
+#if defined(VECTIS_HAS_RTV) || defined(VECTIS_LOCAL_DIRECT_UAV) || defined(VECTIS_SHADOW_MASK_UAV)
+#ifdef VECTIS_DIAG_EARLY_Z
+[earlydepthstencil]
+#endif
+#ifdef VECTIS_HAS_RTV
 Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
     Output o = (Output)0;
+#else
+void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
+#endif
     Material m = materials[i.mid];
     float3 base = m.baseColorFactor.rgb * i.tint;
     float alpha = m.baseColorFactor.a;
@@ -700,9 +687,11 @@ Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
         base *= s.rgb;
         alpha *= s.a;
     }
+    #ifndef VECTIS_DIAG_EARLY_Z
     if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u && alpha < m.emissiveAndCutoff.w) {
         discard;
     }
+    #endif
 
     // Reconstruct world-space shading normal (OpenGL +Y tangent space, T.w handedness, double-sided flip).
     float3 geomN = i.normal * rsqrt(max(dot(i.normal, i.normal), 1e-16));
@@ -741,7 +730,7 @@ Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
         ao = lerp(1.0, occSample, saturate(m.pbrParams.w));
     }
 
-#if defined(HDR) || defined(DIRECT) || defined(AMBIENT) || defined(REFLECTION) || defined(EMISSIVE)
+#if defined(HDR) || defined(DIRECT) || defined(AMBIENT) || defined(REFLECTION) || defined(EMISSIVE) || defined(VECTIS_LOCAL_DIRECT_UAV) || defined(VECTIS_SHADOW_MASK_UAV)
     ShadeTerms terms;
     float3 hdrColor;
     if (v04Flags.x == 1u) {
@@ -750,6 +739,8 @@ Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
         terms.ambient = 0.0;
         terms.reflection = 0.0;
         terms.emissive = base;
+        terms.localDirect = 0.0;
+        terms.shadowMask = float4(1.0, 1.0, 0.0, 1.0);
         hdrColor = base;
     } else {
         float metallic = m.pbrParams.x;
@@ -789,6 +780,19 @@ Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
     }
 #endif
 
+#ifdef VECTIS_LOCAL_DIRECT_UAV
+    if (v05Diag.x != 0xffffffff) {
+        RWTexture2D<float4> localDirUav = ResourceDescriptorHeap[v05Diag.x];
+        localDirUav[uint2(i.clip.xy)] = float4(terms.localDirect, 1.0);
+    }
+#endif
+#ifdef VECTIS_SHADOW_MASK_UAV
+    if (v05Diag.y != 0xffffffff) {
+        RWTexture2D<float4> shadowMaskUav = ResourceDescriptorHeap[v05Diag.y];
+        shadowMaskUav[uint2(i.clip.xy)] = terms.shadowMask;
+    }
+#endif
+
 #ifdef HDR
     o.hdr = float4(hdrColor, 1.0);
 #endif
@@ -820,7 +824,9 @@ Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 #ifdef AO
     o.ao = ao;
 #endif
+#ifdef VECTIS_HAS_RTV
     return o;
+#endif
 }
 #endif
 
@@ -865,6 +871,9 @@ float4 SkyPS(float4 p : SV_Position) : SV_Target0 {
     float3 offset = ndc.x * rightRay.xyz + ndc.y * upRay.xyz;
     float3 ray = normalize(planes[4].xyz + offset * lodConfig.w);
     if (v04Views.z != 0xffffffff && lighting.y == 0xffffffff) {
+        if ((v05IblParams.w & V05_IBL_FLAG_SPLIT_SUM) != 0u && v05Ibl.w != 0xffffffff) {
+            return float4(sampleEnvCube(ray, 0.0), 0.0);
+        }
         return float4(sampleEnv(ray, 0.0), 0.0);
     }
     float3 pos = eye.xyz + offset * (1 - lodConfig.w);

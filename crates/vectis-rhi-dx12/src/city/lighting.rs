@@ -84,7 +84,8 @@ impl Lighting {
         }
     }
 
-    pub fn constants(self, v: &View, scene: &Storage, sun: [f32; 3]) -> LightFrame {
+    /// Compute LightFrame plus the 3rd-axis (sun depth Z) f64 snapped anchor (V0.5 M26).
+    pub fn constants(self, v: &View, scene: &Storage, sun: [f32; 3]) -> (LightFrame, f32) {
         let base = scene.view_base;
         let mut data = LightFrame {
             descriptors: [MISSING, MISSING, MISSING, TILE],
@@ -98,7 +99,7 @@ impl Lighting {
             data.clouds = [base + 3, base + 4, base + 5, base + 6];
         }
         if !self.shadow {
-            return data;
+            return (data, 0.0);
         }
         data.descriptors[0] = base;
         let [x, y, z] = sun.map(f64::from);
@@ -129,7 +130,11 @@ impl Lighting {
             };
             *cascade = [anchor(east), anchor(north), (1. / r) as f32, step as f32];
         }
-        data
+        // M26 3rd-axis sun depth anchor snapped in f64 (0.25 m step = exact 2^-17 in 32768 m range).
+        const SUN_Z_STEP: f64 = 0.25;
+        let sun_proj = x * p.x + y * p.y + z * p.z;
+        let snapped_sun_z = ((sun_proj / SUN_Z_STEP).round() * SUN_Z_STEP - sun_proj) as f32;
+        (data, snapped_sun_z)
     }
 
     pub fn allocate(
@@ -259,8 +264,12 @@ impl super::targets::Targets {
                     list.Dispatch(1, 1, 1);
                 }
                 "sun_cull" => {
+                    list.SetComputeRootUnorderedAccessView(8, addr(&self.resources["sun_count"]));
+                    list.SetComputeRootUnorderedAccessView(9, addr(&self.resources["sun_draws"]));
                     list.SetPipelineState(p.sun_cull.as_ref().context("sun cull pipeline")?);
                     list.Dispatch(self.max_commands.div_ceil(64), 1, 1);
+                    list.SetComputeRootUnorderedAccessView(8, addr(&self.resources["stats"]));
+                    list.SetComputeRootUnorderedAccessView(9, addr(&self.resources["commands"]));
                 }
                 "sun_depth" => {
                     let side = TILE * 2;

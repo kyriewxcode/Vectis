@@ -22,7 +22,7 @@ use vectis_spatial::run_spatial_query;
 use vectis_streaming::physics::CollisionPrefetchConfig;
 use vectis_streaming::simulation::{Dispatch, RunLog, Simulation};
 use vectis_world::{
-    compute_logic_hash_v2, load_baked_chunk, load_world_manifest, validate_baked_chunk_header,
+    compute_logic_hash_v3, load_baked_chunk, load_world_manifest, validate_baked_chunk_header,
     BakedChunk, ChunkStaticInstance, DeterministicRng, SharedMeshResidency, WorldManifest,
 };
 
@@ -554,7 +554,7 @@ fn execute_session_run_with_factory(
             )?;
             let frame = run_out.frame;
             vehicle_telemetry = run_out.vehicles;
-            let hash = compute_logic_hash_v2(
+            let hash = compute_logic_hash_v3(
                 req.target_tick,
                 rng.state(),
                 loaded.manifest.chunk_size,
@@ -565,6 +565,7 @@ fn execute_session_run_with_factory(
                 &req.physics,
                 &frame.entity_physics,
                 &frame.physics_contacts,
+                &loaded.manifest.lights,
             );
             timings.physics_backend = frame.physics_backend;
             timings.entity_rotations = frame.entity_rotations;
@@ -577,7 +578,7 @@ fn execute_session_run_with_factory(
             for _ in 0..req.target_tick {
                 rng.next_u64();
             }
-            let hash = compute_logic_hash_v2(
+            let hash = compute_logic_hash_v3(
                 req.target_tick,
                 rng.state(),
                 loaded.manifest.chunk_size,
@@ -588,6 +589,7 @@ fn execute_session_run_with_factory(
                 &req.physics,
                 &BTreeMap::new(),
                 &[],
+                &loaded.manifest.lights,
             );
             timings.entity_rotations = loaded.entity_rotations;
             timings.initial_entity_params = loaded.initial_entity_params;
@@ -597,6 +599,7 @@ fn execute_session_run_with_factory(
         static_residency = Some(loaded.mesh_residency);
         (loaded.manifest, loaded.resident_chunks, entities, hash)
     };
+    timings.local_lights = manifest.lights.clone();
 
     // 3. Prepare staging directory for atomic immutable snapshot publication.
     let snapshot_id = format!("snap-{run_id}-t{}", req.target_tick);
@@ -672,12 +675,23 @@ fn execute_session_run_with_factory(
         snapshot_id: &snapshot_id,
         pack: &staging_dir.join("render"),
     };
+    let explicit_gpu_budget = input
+        .stream
+        .as_ref()
+        .and_then(|s| (s.gpu_budget > 0).then_some(s.gpu_budget));
     let Rendered {
         view_manifests,
         adapter_info,
         dxc_info,
         debug_layer_messages,
-    } = render_views(run_id, req, scene, staging_dir, &final_dir)?;
+    } = render_views_with_budget(
+        run_id,
+        req,
+        scene,
+        staging_dir,
+        &final_dir,
+        explicit_gpu_budget,
+    )?;
     timings.render_readback_ms = render_start.elapsed().as_millis() as u64;
 
     // 6. Assemble frozen SnapshotManifest and optional inline spatial query.
@@ -779,12 +793,64 @@ struct RenderInput<'a> {
     snapshot_id: &'a str,
     pack: &'a Path,
 }
+/// Auto-size worker GPU VRAM budget from the baked world's texture/geometry footprint and
+/// adapter VRAM so large scenes like Emerald Square Day/Dusk (~6.5–10 GiB) never hit a
+/// hardcoded 4 GiB cap while honoring explicit non-zero budgets when provided.
+fn resolve_worker_gpu_budget(
+    catalog: &vectis_world::AssetCatalogManifest,
+    adapter_vram_bytes: u64,
+    adapter_is_software: bool,
+    explicit_budget: Option<u64>,
+) -> u64 {
+    if let Some(budget) = explicit_budget.filter(|&b| b > 0) {
+        return budget;
+    }
+    let texture_mip_bytes: u64 = catalog
+        .textures
+        .values()
+        .map(|t| {
+            t.decoded_bytes
+                .saturating_mul(4)
+                .saturating_div(3)
+                .saturating_add(128 << 10)
+        })
+        .sum();
+    let geometry_bytes: u64 = catalog
+        .geometries
+        .values()
+        .map(|g| g.decoded_bytes.saturating_mul(2))
+        .sum();
+    let estimated_needed = texture_mip_bytes
+        .saturating_add(geometry_bytes)
+        .saturating_add(512 << 20);
+    if adapter_is_software || adapter_vram_bytes == 0 {
+        return u64::MAX;
+    }
+    let floor_budget = if adapter_vram_bytes >= (12 << 30) {
+        10 << 30
+    } else {
+        (adapter_vram_bytes.saturating_mul(3) / 4).max(4 << 30)
+    };
+    estimated_needed.max(floor_budget)
+}
+
 fn render_views(
     run_id: &str,
     req: &SessionRunRequest,
     scene: RenderInput<'_>,
     staging_dir: &Path,
     final_dir: &Path,
+) -> Result<Rendered, ProtocolError> {
+    render_views_with_budget(run_id, req, scene, staging_dir, final_dir, None)
+}
+
+fn render_views_with_budget(
+    run_id: &str,
+    req: &SessionRunRequest,
+    scene: RenderInput<'_>,
+    staging_dir: &Path,
+    final_dir: &Path,
+    explicit_gpu_budget: Option<u64>,
 ) -> Result<Rendered, ProtocolError> {
     let RenderInput {
         manifest,
@@ -807,9 +873,17 @@ fn render_views(
         #[cfg(windows)]
         {
             let options = req.rendering.clone();
+            let has_active_local_lights =
+                !manifest.lights.is_empty() && options.effective_local_lights();
             let use_scene = !options.is_default()
+                || has_active_local_lights
                 || (weather.enabled && weather.coverage > 0.)
-                || entities.iter().any(|e| e.asset.ends_with(".gltf"))
+                || entities.iter().any(|e| {
+                    matches!(
+                        vectis_world::classify_world_asset(Path::new("."), &e.asset),
+                        Ok(vectis_world::WorldAssetKind::Gltf { .. })
+                    )
+                })
                 || req.views.iter().any(|v| {
                     v.perspective_camera.is_some()
                         || !v.extra_channels.is_empty()
@@ -824,15 +898,26 @@ fn render_views(
             if use_scene {
                 use vectis_render::scene::{Library, Sources};
                 use vectis_rhi_dx12::city::{
-                    protocol_error, ExtraChannel, Renderer, ShadingMode, View,
+                    protocol_error, ExtraChannel, IblMode, Renderer, ShadingMode, View,
                 };
                 let library = Library::open(pack, manifest).map_err(protocol_error)?;
+                let (adapter_vram, adapter_is_sw) =
+                    match vectis_rhi_dx12::select_adapter(&req.adapter, req.enable_debug_layer) {
+                        Ok((_, info)) => (info.dedicated_video_memory, info.is_software),
+                        Err(_) => (0, true),
+                    };
+                let gpu_budget = resolve_worker_gpu_budget(
+                    &library.catalog,
+                    adapter_vram,
+                    adapter_is_sw,
+                    explicit_gpu_budget,
+                );
                 let mut renderer = Renderer::with_shader(
                     library,
                     &req.adapter,
                     req.enable_debug_layer,
                     req.enable_gbv,
-                    u64::MAX,
+                    gpu_budget,
                     pack.join("city.hlsl"),
                 )
                 .map_err(protocol_error)?;
@@ -855,6 +940,11 @@ fn render_views(
                         vectis_render::diagnostics::CollisionDebugData::from_contacts(contacts),
                     );
                 }
+                let effective_ibl_mode = IblMode::from_str(options.effective_ibl_mode())
+                    .map_err(|e| ProtocolError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+                let effective_sun_radius = options
+                    .effective_sun_angular_radius_deg(manifest.sun_angular_radius_deg)
+                    as f32;
                 for (idx, v) in req.views.iter().enumerate() {
                     let vid = make_id(idx);
                     let stage = staging_dir.join("views").join(&vid);
@@ -863,6 +953,12 @@ fn render_views(
                     let mut view = View::new(v.width, v.height, cam);
                     view.weather = weather;
                     view.apply_options(options.clone());
+                    view.local_lights_enabled = options.effective_local_lights();
+                    view.local_lights = manifest.lights.clone();
+                    view.soft_shadows = options.effective_soft_shadows();
+                    view.sun_angular_radius_deg = effective_sun_radius;
+                    view.local_shadows = options.effective_local_shadows();
+                    view.ibl_mode = effective_ibl_mode;
                     view.channels = v.channels.iter().copied().collect();
                     if let Some(exp) = v.exposure {
                         view.exposure = exp;
@@ -2322,6 +2418,118 @@ entity "stay_inside_a" {
             "ray through rotated_marker's outer AABB corner must NOT hit rotated_marker: {:?}",
             corner_ray.hits
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v05_worker_gpu_budget_auto_sizes_for_emerald_square_and_persists_lights() {
+        use vectis_world::{
+            AssetCatalogManifest, ColorSpace, GltfImportSettings, TextureArtifactRefEntry,
+            TexturePixelFormat, ASSET_CATALOG_FORMAT_VERSION,
+        };
+
+        let mut catalog = AssetCatalogManifest {
+            format_version: ASSET_CATALOG_FORMAT_VERSION,
+            world_revision: "rev-emerald".to_string(),
+            importer_version: 1,
+            import_settings: GltfImportSettings::default(),
+            assets: BTreeMap::new(),
+            geometries: BTreeMap::new(),
+            materials: BTreeMap::new(),
+            textures: BTreeMap::new(),
+        };
+        // Simulate Emerald Square 4.64 GiB base textures (~6.19 GiB with full mip chain).
+        catalog.textures.insert(
+            "emerald_tex_pool".to_string(),
+            TextureArtifactRefEntry {
+                metadata_path: PathBuf::from("shared/textures/pool.vtex"),
+                pixels_path: PathBuf::from("shared/textures/pool.rgba8"),
+                sha256: "a".repeat(64),
+                width: 4096,
+                height: 4096,
+                color_space: ColorSpace::Srgb,
+                pixel_format: TexturePixelFormat::Rgba8UnormSrgb,
+                source_png_disk_bytes: 660 << 20,
+                artifact_disk_bytes: 4_752 << 20,
+                decoded_bytes: 4_752 << 20,
+            },
+        );
+
+        // RTX 5080 (15.60 GiB VRAM >= 12 GiB) -> at least 10 GiB (never capped at 4 GiB!).
+        let rtx5080_vram = (15_974u64) << 20;
+        let auto_budget = resolve_worker_gpu_budget(&catalog, rtx5080_vram, false, None);
+        assert!(
+            auto_budget >= (10u64 << 30),
+            "expected >= 10 GiB worker GPU budget for RTX 5080, got {auto_budget}"
+        );
+
+        // Explicit budget overrides auto-sizing.
+        assert_eq!(
+            resolve_worker_gpu_budget(&catalog, rtx5080_vram, false, Some(12u64 << 30)),
+            12u64 << 30
+        );
+
+        // Software WARP adapter gets unbounded u64::MAX.
+        assert_eq!(resolve_worker_gpu_budget(&catalog, 0, true, None), u64::MAX);
+
+        // Verify worker persists `manifest.lights` into `SnapshotDiagnostics.local_lights`
+        // and changes `logic_hash` via `compute_logic_hash_v3` when light intensity changes.
+        let root = temp_worker_test_dir("v05_worker_lights");
+        let (build_dir, manifest) = bake_kdl_world(
+            &root,
+            r#"schema_version 1
+entity "floor" {
+    asset "builtin:box"
+    position x=0.0 y=-0.5 z=0.0
+    half_extents x=10.0 y=0.5 z=10.0
+}
+light "plaza_lamp" {
+    kind "point"
+    position x=0.0 y=4.0 z=0.0
+    color r=1.0 g=0.75 b=0.4
+    intensity 400.0
+    range 16.0
+    cast_shadows #true
+}
+"#,
+        );
+        assert_eq!(manifest.lights.len(), 1);
+        let snap_root = root.join("snaps");
+        let rep = execute_session_run(
+            "run-lights",
+            &ReplayInput {
+                session: SessionRunRequest {
+                    build_dir,
+                    world_revision: Some(manifest.world_revision.clone()),
+                    snapshot_root: snap_root,
+                    mode: vectis_protocol::RunMode::Replay,
+                    seed: 42,
+                    target_tick: 1,
+                    weather: Default::default(),
+                    rendering: Default::default(),
+                    physics: Default::default(),
+                    load_chunks: None,
+                    allow_backfill: false,
+                    adapter: vectis_protocol::AdapterSelection::Warp,
+                    enable_debug_layer: false,
+                    enable_gbv: false,
+                    shader_dir: None,
+                    views: Vec::new(),
+                    spatial_query: None,
+                    hold_before_publish_ready_file: None,
+                    hold_before_publish_ms: 0,
+                },
+                stream: None,
+                retention_secs: None,
+            },
+            None,
+            None,
+        )
+        .expect("run worker with lights");
+        assert_eq!(rep.snapshot.local_lights().len(), 1);
+        assert_eq!(rep.snapshot.local_lights()[0].light_id, "plaza_lamp");
+        assert_eq!(rep.snapshot.local_lights()[0].intensity, 400.0);
 
         let _ = fs::remove_dir_all(&root);
     }

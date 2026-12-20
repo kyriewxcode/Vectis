@@ -37,6 +37,7 @@ if /I "%MODE%"=="dusk" (
     set "TARGET=-35.0,4.5,48.0"
     set "FOV=48.0"
     set "SUN=138.48,-6.0"
+    set "V05_FLAGS=--soft-shadows --local-shadows"
 ) else (
     set "WORLD=examples\emerald_square\world_day.vworld"
     set "BUILD=out\v05-emerald-day-view-cache"
@@ -45,6 +46,7 @@ if /I "%MODE%"=="dusk" (
     set "TARGET=18.0,10.0,-14.0"
     set "FOV=48.0"
     set "SUN=138.48,48.31"
+    set "V05_FLAGS=--soft-shadows"
 )
 
 if not exist "%VECTIS%" (
@@ -52,12 +54,11 @@ if not exist "%VECTIS%" (
     if errorlevel 1 goto failed
 )
 
-REM Add V0.5 lighting flags (--soft-shadows --local-shadows --dxr) via extra args once wired.
 "%VECTIS%" --no-debug-layer city view --world "%WORLD%" --build-dir "%BUILD%" ^
     --width 1600 --height 900 ^
     --eye %EYE% --target %TARGET% --fov %FOV% --sun %SUN% ^
     --move-scale 0.30 --gpu-budget 10737418240 --cpu-budget 4294967296 ^
-    --physical-sky --shadows --fxaa --hdri "%HDRI%" %CHECK% %EXTRA%
+    --physical-sky --shadows --fxaa --hdri "%HDRI%" %V05_FLAGS% %CHECK% %EXTRA%
 if errorlevel 1 goto failed
 popd
 exit /b 0

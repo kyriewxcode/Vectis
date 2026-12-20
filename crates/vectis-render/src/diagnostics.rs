@@ -464,7 +464,7 @@ impl ShadingMode {
     }
 }
 
-/// Opt-in V0.4 linear HDR and lighting decomposition diagnostic channels.
+/// Opt-in V0.4/V0.5 linear HDR, lighting decomposition, and shadow diagnostic channels.
 /// Kept separate from the 7 core [`Channel`] variants to preserve V0.2 compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -475,15 +475,19 @@ pub enum ExtraChannel {
     Reflection,
     Emissive,
     Ao,
+    LocalDirect,
+    ShadowMask,
 }
 
-pub const ALL_EXTRA_CHANNELS: [ExtraChannel; 6] = [
+pub const ALL_EXTRA_CHANNELS: [ExtraChannel; 8] = [
     ExtraChannel::Hdr,
     ExtraChannel::Direct,
     ExtraChannel::Ambient,
     ExtraChannel::Reflection,
     ExtraChannel::Emissive,
     ExtraChannel::Ao,
+    ExtraChannel::LocalDirect,
+    ExtraChannel::ShadowMask,
 ];
 
 impl ExtraChannel {
@@ -495,6 +499,8 @@ impl ExtraChannel {
             Self::Reflection => "reflection",
             Self::Emissive => "emissive",
             Self::Ao => "ao",
+            Self::LocalDirect => "local_direct",
+            Self::ShadowMask => "shadow_mask",
         }
     }
 
@@ -506,6 +512,8 @@ impl ExtraChannel {
             "reflection" => Some(Self::Reflection),
             "emissive" => Some(Self::Emissive),
             "ao" => Some(Self::Ao),
+            "local_direct" => Some(Self::LocalDirect),
+            "shadow_mask" => Some(Self::ShadowMask),
             _ => None,
         }
     }
@@ -542,6 +550,30 @@ pub fn visualize_extra(channel: ExtraChannel, raw: &[u8], exposure: f32) -> Resu
             ensure!(v.is_finite(), "invalid {channel:?} value");
             let g = unorm(v);
             out.extend_from_slice(&[g, g, g, 255]);
+        }
+    } else if channel == ExtraChannel::ShadowMask {
+        out.reserve(raw.len() / 4);
+        for pixel in raw.as_chunks::<16>().0 {
+            let rgba = [
+                float(pixel),
+                float(&pixel[4..]),
+                float(&pixel[8..]),
+                float(&pixel[12..]),
+            ];
+            ensure!(
+                rgba.into_iter().all(f32::is_finite),
+                "invalid {channel:?} value"
+            );
+            if rgba[3] == 0.0 {
+                out.extend_from_slice(&[0, 0, 0, 255]);
+            } else {
+                out.extend_from_slice(&[
+                    unorm(rgba[0]),
+                    unorm(rgba[1]),
+                    unorm((rgba[2] / 8.0).clamp(0.0, 1.0)),
+                    255,
+                ]);
+            }
         }
     } else {
         out.reserve(raw.len() / 4);
@@ -804,6 +836,16 @@ impl Export<'_> {
                     "surface_material_ao",
                     "scalar f32 effective ambient occlusion lerp(1.0, occlusionTexture.r, occlusionStrength)",
                     "dimensionless_factor_[0,1]",
+                ),
+                ExtraChannel::LocalDirect => (
+                    "pre_exposure_linear_hdr",
+                    "RGB=direct clustered local punctual light (point + spot) Cook-Torrance GGX radiance (component of direct), A=surface coverage",
+                    "linear_radiance",
+                ),
+                ExtraChannel::ShadowMask => (
+                    "shadow_visibility_mask",
+                    "R=sun_visibility [0,1], G=dominant_or_avg_local_shadow_visibility [0,1], B=shadow_casting_local_count_touched, A=1.0 on covered surface (0.0 background)",
+                    "visibility_[0,1]_and_count",
                 ),
             };
             extended_meta.insert(

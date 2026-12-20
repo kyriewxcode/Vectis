@@ -266,6 +266,7 @@ fn run_frames(
             b.scenario.view(i, b.frames, b.width, b.height)
         };
         b.appearance.apply(&mut v);
+        f.apply_world_lighting(&mut v, b.appearance.sun_angular_radius.is_none());
         // Repeat the same weather clock on warmup and measured flights.
         v.weather = v.weather.at_tick(i);
         let p = v.camera.position;
@@ -351,6 +352,7 @@ fn diagnostic(f: &mut Flight, b: &Bench, track: Option<&CameraTrack>) -> Result<
         v
     };
     b.appearance.apply(&mut v);
+    f.apply_world_lighting(&mut v, b.appearance.sun_angular_radius.is_none());
     v.capture = true;
     v.channels = [Ch::Rgb, Ch::EntityId].into();
     if v.hi_z {
@@ -396,6 +398,11 @@ fn quality(a: &super::gpu::Appearance) -> Value {
         "physical_sky": a.physical_sky,
         "fxaa": a.fxaa,
         "shading_mode": a.shading_mode.as_deref().unwrap_or("pbr"),
+        "local_lights": !a.no_local_lights,
+        "soft_shadows": a.soft_shadows,
+        "sun_angular_radius_deg": a.sun_angular_radius,
+        "local_shadows": a.local_shadows,
+        "ibl_mode": a.ibl_mode.as_deref().unwrap_or("split_sum"),
         "requested": a,
         "hud": false,
         "samples": 1
@@ -446,6 +453,10 @@ impl Cache {
     }
 }
 pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
+    b.appearance
+        .options()
+        .validate()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(
         cli.no_debug_layer && !cli.gbv,
         "benchmark requires --no-debug-layer and no GBV"
@@ -511,7 +522,7 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
     });
     let gpu_budget = b.gpu_budget.unwrap_or_else(|| {
         if track.is_some() {
-            4 << 30
+            gpu::auto_gpu_budget(&dir, &w, 4 << 30)
         } else {
             match (high, detailed) {
                 (_, true) => 96 << 20,
@@ -530,7 +541,7 @@ pub fn execute(cli: &Cli, b: &Bench) -> Result<()> {
     } else {
         b.scenario.view(0, b.frames, b.width, b.height)
     };
-    b.appearance.apply(&mut requested);
+    b.appearance.apply_world(&mut requested, &w);
     let path = engine.render_path(&requested);
     let mut flight = Flight::new(engine, &dir, &w, high, cpu_budget, gpu_budget)?;
     let preparation_ms = ms(launch.elapsed());

@@ -17,6 +17,29 @@ pub const MAT_FLAG_ALPHA_MASK: u32 = 1 << 0;
 /// GPU material flag bit 1: glTF `doubleSided == true` (flip TBN on back faces).
 pub const MAT_FLAG_DOUBLE_SIDED: u32 = 1 << 1;
 
+/// GPU local light flag bit 0: spot light (otherwise point light).
+pub const LIGHT_FLAG_SPOT: u32 = 1 << 0;
+/// GPU local light flag bit 1: local light casts shadows.
+pub const LIGHT_FLAG_CAST_SHADOWS: u32 = 1 << 1;
+/// Sentinel slot index (`0xFF`) indicating no raster spot shadow atlas tile assigned.
+pub const LIGHT_SHADOW_SLOT_NONE: u32 = 0xFF;
+
+/// 64-byte camera-relative GPU punctual light record (V0.5 M25.3).
+/// Matches `struct GpuLocalLight` in `shaders/local_lights.hlsli`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuLocalLight {
+    /// `xyz = light_position - camera_position` (f64->f32, meters), `w = 1.0 / (range * range)`.
+    pub pos_inv_range_sq: [f32; 4],
+    /// `rgb = color * intensity` (linear candela), `w = range` (meters).
+    pub color_range: [f32; 4],
+    /// `xyz = unit spot emission direction` (`[0, -1, 0]` for point), `w = cos(outer_cone_rad)`.
+    pub dir_cos_outer: [f32; 4],
+    /// `x = 1.0 / max(cos_inner - cos_outer, 1e-4)`, `y = source_radius`, `z = shadow_bias`,
+    /// `w = f32::from_bits(flags | (shadow_slot << 8) | (light_idx << 16))`.
+    pub spot_shadow_flags: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Vertex {
@@ -473,6 +496,11 @@ fn m3_scene_layout() {
     assert_eq!(offset_of!(Command, base), 20);
     assert_eq!(size_of::<ViewData>(), 256);
     assert_eq!(offset_of!(ViewData, counts), 192);
+    assert_eq!(size_of::<GpuLocalLight>(), 64);
+    assert_eq!(offset_of!(GpuLocalLight, pos_inv_range_sq), 0);
+    assert_eq!(offset_of!(GpuLocalLight, color_range), 16);
+    assert_eq!(offset_of!(GpuLocalLight, dir_cos_outer), 32);
+    assert_eq!(offset_of!(GpuLocalLight, spot_shadow_flags), 48);
 }
 
 #[test]

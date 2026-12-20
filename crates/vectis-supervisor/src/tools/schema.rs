@@ -173,7 +173,12 @@ fn rendering() -> Value {
             "shading_mode": one(vectis_protocol::SHADING_MODES),
             "fxaa": flag(false),
             "hdri_path": string(),
-            "extra_channels": extra_channels
+            "extra_channels": extra_channels,
+            "local_lights": flag(true),
+            "soft_shadows": flag(false),
+            "sun_angular_radius_deg": {"type":"number","exclusiveMinimum":0,"maximum":45},
+            "local_shadows": flag(false),
+            "ibl_mode": def(one(vectis_protocol::IBL_MODES), json!("split_sum"))
         }),
         &[],
     )
@@ -289,7 +294,7 @@ fn contract() -> Vec<Value> {
         {"if":{"required":["replay_build_dir"]},"then":{"required":["action"],"properties":{"action":{"const":"replay"}}}}
     ]);
     register("camera_capture","Append an atomic batch to a retained snapshot. Release drops only render assets. Replay creates a new snapshot from the original build and log. Expire ends access.",capture);
-    register("pick","Resolve a top-left integer pixel using the specified snapshot and view. Returns field value, source span, source_stale, and M23 pixel-to-material/texture/UV/channel provenance.",
+    register("pick","Resolve a top-left integer pixel using the specified snapshot and view. Returns field value, source span, source_stale, M23 pixel-to-material/texture/UV/channel provenance, and M28 pixel-to-local-light radiance/shadow/provenance attribution.",
         object(json!({"snapshot_root":string(),"snapshot_id":id,"view_id":string(),"x":int(0,u32::MAX as u64),
             "y":int(0,u32::MAX as u64),"field_path":string()}),&["snapshot_root","snapshot_id","view_id","x","y"]));
     let mut spatial = object(
@@ -299,8 +304,8 @@ fn contract() -> Vec<Value> {
     );
     spatial["oneOf"] = json!([{"required":["query"]},{"required":["queries"]}]);
     register("spatial_query","One query or an ordered batch against one snapshot BVH. Missing chunks mean incomplete. Mesh bounds are candidates. Floating support uses positive horizontal overlap.",spatial);
-    register("ecs_inspect","Filter by ID, chunk and fields. compare_snapshot_id supplies the baseline for before/after changes, including provenance.",
-        object(json!({"snapshot_root":string(),"snapshot_id":id,"entity_id":string(),"chunk":chunk(),
+    register("ecs_inspect","Filter entities and local lights by entity_id, light_id, chunk and fields. compare_snapshot_id supplies the baseline for before/after changes across entities, lights and world globals, including provenance.",
+        object(json!({"snapshot_root":string(),"snapshot_id":id,"entity_id":string(),"light_id":string(),"chunk":chunk(),
             "fields":list(string(),1),"include_world_globals":flag(false),"compare_snapshot_id":id}),
             &["snapshot_root","snapshot_id"]));
     tools

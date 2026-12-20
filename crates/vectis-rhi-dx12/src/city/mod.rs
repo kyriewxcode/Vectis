@@ -22,6 +22,7 @@ use crate::device::{set_d3d_name, Dx12Context};
 pub mod hdri;
 pub mod ibl;
 mod lighting;
+mod local_lights;
 mod mesh;
 mod raytracing;
 pub use mesh::{MeshPageBatch, MeshPageLoaded, MeshPageRequest, MeshPageSource, MeshStats};
@@ -62,6 +63,42 @@ use frame::Slot;
 pub use frame::{FrameResult, Telemetry};
 use targets::Targets;
 
+/// V0.5 Image-Based Lighting shading mode when an environment map (`hdri_path`) is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IblMode {
+    #[default]
+    SplitSum,
+    Legacy,
+}
+
+impl IblMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SplitSum => "split_sum",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "split_sum" => Ok(Self::SplitSum),
+            "legacy" => Ok(Self::Legacy),
+            other => {
+                anyhow::bail!("invalid ibl_mode '{other}' (expected 'split_sum' or 'legacy')")
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for IblMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::from_str(s)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct View {
     pub width: u32,
@@ -85,6 +122,12 @@ pub struct View {
     pub mesh_budget: u64,
     pub dxr: bool,
     pub weather: vectis_protocol::Weather,
+    pub local_lights_enabled: bool,
+    pub local_lights: Vec<vectis_protocol::LocalLightSpec>,
+    pub soft_shadows: bool,
+    pub sun_angular_radius_deg: f32,
+    pub local_shadows: bool,
+    pub ibl_mode: IblMode,
     pub capacity: Option<u32>,
     pub reference: bool,
     pub capture: bool,
@@ -114,6 +157,12 @@ impl View {
             mesh_budget: 16 << 20,
             dxr: false,
             weather: Default::default(),
+            local_lights_enabled: true,
+            local_lights: Vec::new(),
+            soft_shadows: false,
+            sun_angular_radius_deg: vectis_protocol::DEFAULT_SUN_ANGULAR_RADIUS_DEG as f32,
+            local_shadows: false,
+            ibl_mode: IblMode::SplitSum,
             capacity: None,
             reference: false,
             capture: true,
@@ -137,6 +186,8 @@ impl View {
                         | ExtraChannel::Ambient
                         | ExtraChannel::Reflection
                         | ExtraChannel::Emissive
+                        | ExtraChannel::LocalDirect
+                        | ExtraChannel::ShadowMask
                 )
             })
     }
@@ -174,6 +225,23 @@ impl View {
         if let Some(ref hdri) = options.hdri_path {
             self.hdri_path = Some(PathBuf::from(hdri));
         }
+        if let Some(local_lights) = options.local_lights {
+            self.local_lights_enabled = local_lights;
+        }
+        if let Some(soft_shadows) = options.soft_shadows {
+            self.soft_shadows = soft_shadows;
+        }
+        if let Some(deg) = options.sun_angular_radius_deg {
+            self.sun_angular_radius_deg = deg as f32;
+        }
+        if let Some(local_shadows) = options.local_shadows {
+            self.local_shadows = local_shadows;
+        }
+        if let Some(ref mode) = options.ibl_mode {
+            if let Ok(parsed) = IblMode::from_str(mode) {
+                self.ibl_mode = parsed;
+            }
+        }
         for name in &options.extra_channels {
             if let Some(ech) = ExtraChannel::parse(name) {
                 self.extra_channels.insert(ech);
@@ -199,6 +267,12 @@ impl View {
                 && self.exposure > 0.
                 && self.sun.is_none_or(|s| s.into_iter().all(f64::is_finite)),
             "invalid exposure or sun direction"
+        );
+        ensure!(
+            self.sun_angular_radius_deg.is_finite()
+                && self.sun_angular_radius_deg > 0.0
+                && self.sun_angular_radius_deg <= 45.0,
+            "invalid sun_angular_radius_deg"
         );
         ensure!(
             !self.channels.is_empty() || !self.extra_channels.is_empty(),
@@ -248,6 +322,11 @@ impl RenderPath {
             } else {
                 path.dxr = true;
             }
+        }
+        if v.local_shadows && lit && !path.dxr && local_lights::has_shadow_casting_points(v) {
+            path.fallback.push(
+                "DXR 1.1 unavailable: point-light shadows skipped (spot lights use 4x4 2048x2048 shadow atlas)",
+            );
         }
         path.clouds = v.weather.enabled && v.weather.coverage > 0. && v.environment && lit;
         path
@@ -335,10 +414,10 @@ impl Renderer {
         let frequency = unsafe { ctx.queue.GetTimestampFrequency() }?;
         ensure!(frequency > 0, "invalid queue timestamp frequency");
         let mut free = Vec::new();
-        for _ in 0..3 {
-            free.push(Slot::new(&ctx.device, library.chunks.len())?);
+        for slot_index in 0..3u32 {
+            free.push(Slot::new(&ctx.device, library.chunks.len(), slot_index)?);
         }
-        let storage = Storage::new(&ctx.device, library, budget)?;
+        let storage = Storage::new(&ctx.device, dxc.clone(), library, budget)?;
         Ok(Self {
             ctx,
             dxc,
@@ -643,6 +722,7 @@ impl Renderer {
             let mask = self.pipelines.prepare(&self.ctx.device, &self.dxc, v)?;
             self.pipelines
                 .prepare_lighting(&self.ctx.device, &self.dxc, Lighting::from_view(v))?;
+            self.pipelines.prepare_v05(&self.ctx.device, &self.dxc, v)?;
             if Occlusion::enabled(v) {
                 self.pipelines.prepare_hiz(&self.ctx.device, &self.dxc)?;
             }
@@ -694,6 +774,9 @@ impl Renderer {
         let v = &self.effective_view(v);
         self.prepare_effective(v)?;
         let env_hdri = if let Some(ref hdri_path) = v.hdri_path {
+            if !self.storage.has_cached_hdri(hdri_path) {
+                self.flush()?;
+            }
             Some(self.storage.ensure_hdri(&mut self.ctx, hdri_path)?)
         } else {
             None
@@ -734,10 +817,12 @@ impl Renderer {
                 // A missing page or a small budget can fail in the middle of
                 // recording. No queue owns this slot, but the command list can
                 // be open or poisoned. Replace it so retries keep a full ring.
+                let slot_index = slot.slot_index;
                 drop(slot);
                 self.free.push(Slot::new(
                     &self.ctx.device,
                     self.storage.library.chunks.len(),
+                    slot_index,
                 )?);
                 return Err(error);
             }

@@ -222,6 +222,10 @@ impl App<'_> {
         }
         let mut view = View::new(w, h, camera);
         self.options.appearance.apply(&mut view);
+        self.flight.apply_world_lighting(
+            &mut view,
+            self.options.appearance.sun_angular_radius.is_none(),
+        );
         if let Some(s) = &self.options.sun {
             if s.len() == 2 {
                 view.sun = Some([s[0], s[1]]);
@@ -401,6 +405,10 @@ impl ApplicationHandler for App<'_> {
 }
 
 pub fn execute(cli: &Cli, o: &Viewport) -> Result<()> {
+    o.appearance
+        .options()
+        .validate()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(
         o.width > 0 && o.height > 0 && o.width <= 8192 && o.height <= 8192,
         "invalid window size"
@@ -476,7 +484,7 @@ pub fn execute(cli: &Cli, o: &Viewport) -> Result<()> {
         None => controls.pose.camera(aspect),
     };
     let mut initial = View::new(o.width, o.height, initial_camera);
-    o.appearance.apply(&mut initial);
+    o.appearance.apply_world(&mut initial, &world);
     if let Some(s) = &o.sun {
         initial.sun = Some([s[0], s[1]]);
     }

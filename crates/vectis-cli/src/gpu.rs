@@ -186,6 +186,41 @@ impl Appearance {
         view.apply_options(self.options());
         view.weather = self.weather.settings();
     }
+
+    pub fn apply_world(&self, view: &mut View, world: &WorldManifest) {
+        self.apply(view);
+        view.local_lights = world.lights.clone();
+        if self.sun_angular_radius.is_none() {
+            if let Some(deg) = world.sun_angular_radius_deg {
+                view.sun_angular_radius_deg = deg as f32;
+            }
+        }
+    }
+}
+
+pub fn auto_gpu_budget(dir: &Path, world: &WorldManifest, floor_bytes: u64) -> u64 {
+    let Ok(catalog) = vectis_world::load_asset_catalog(dir, &world.world_revision) else {
+        return floor_bytes;
+    };
+    let tex_mip_bytes: u64 = catalog
+        .textures
+        .values()
+        .map(|t| {
+            t.decoded_bytes
+                .saturating_mul(4)
+                .saturating_div(3)
+                .saturating_add(128 << 10)
+        })
+        .sum();
+    let geom_bytes: u64 = catalog
+        .geometries
+        .values()
+        .map(|g| g.decoded_bytes.saturating_mul(2))
+        .sum();
+    tex_mip_bytes
+        .saturating_add(geom_bytes)
+        .saturating_add(512 << 20)
+        .max(floor_bytes)
 }
 
 #[derive(Debug, clap::Args)]
@@ -237,6 +272,10 @@ pub struct Capture {
     gpu_budget: Option<u64>,
 }
 pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
+    c.appearance
+        .options()
+        .validate()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let xyz = |v: &[f64]| -> Result<_> {
         ensure!(v.len() == 3, "expected three coordinates");
         Ok(DVec3::new(v[0], v[1], v[2]))
@@ -275,8 +314,25 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
     view.lod_colors = c.lod_colors;
     view.reference = c.reference;
     view.environment = !c.no_environment;
-    let budget = c.gpu_budget.unwrap_or(4 << 30);
-    let (mut r, manifest) = setup(cli, &c.world, &c.out, budget)?;
+    fresh(&c.out)?;
+    let dir = c.out.join("build");
+    let manifest = bake(&c.world, &dir)?;
+    let budget = c
+        .gpu_budget
+        .unwrap_or_else(|| auto_gpu_budget(&dir, &manifest, 4 << 30));
+    let mut r = renderer(cli, &manifest, &dir, budget)?;
+    let (entities, rotations) = records_with_rotations(&dir, &manifest)?;
+    if rotations.is_empty() {
+        r.update(&entities, &manifest.chunks, &Sources::default())?;
+    } else {
+        r.update_with_rotations(&entities, &rotations, &manifest.chunks, &Sources::default())?;
+    }
+    view.local_lights = manifest.lights.clone();
+    if c.appearance.sun_angular_radius.is_none() {
+        if let Some(deg) = manifest.sun_angular_radius_deg {
+            view.sun_angular_radius_deg = deg as f32;
+        }
+    }
     if view.hi_z && !view.reference {
         r.capture(&view)?.verify()?;
     }
@@ -298,6 +354,12 @@ pub fn capture(cli: &Cli, c: &Capture) -> Result<()> {
             "appearance": c.appearance,
             "shading_mode": view.shading_mode.as_str(),
             "fxaa": view.fxaa,
+            "local_lights_enabled": view.local_lights_enabled,
+            "local_lights_count": view.local_lights.len(),
+            "soft_shadows": view.soft_shadows,
+            "sun_angular_radius_deg": view.sun_angular_radius_deg,
+            "local_shadows": view.local_shadows,
+            "ibl_mode": view.ibl_mode.as_str(),
             "path": r.render_path(&view),
             "weather": view.weather,
             "weather_tick": c.weather_tick,

@@ -8,7 +8,8 @@ use std::{
 };
 use vectis_math::Aabb64;
 use vectis_protocol::{
-    ErrorCode, InspectRequest, InspectResult, ProtocolError, SnapshotManifest, SpatialQueryKind,
+    ErrorCode, InspectRequest, InspectResult, LocalLightSpec, ProtocolError, SnapshotManifest,
+    SpatialQueryKind,
 };
 use vectis_spatial::{ExactBoxSpatialIndex, SpatialBackend};
 use vectis_world::{MergedEntity, MergedWorldGlobals};
@@ -214,6 +215,18 @@ fn field_map(
     }
     fields
 }
+fn light_field_map(
+    data: &InspectResult,
+) -> BTreeMap<(&str, &str), &vectis_protocol::InspectedField> {
+    let mut fields = BTreeMap::new();
+    for light in &data.lights {
+        for field in &light.fields {
+            fields.insert((light.light_id.as_str(), field.field_path.as_str()), field);
+        }
+    }
+    fields
+}
+
 pub fn inspect(mut args: Value) -> Result<Value> {
     let compare = args["compare_snapshot_id"].as_str().map(str::to_owned);
     let fields: Option<BTreeSet<String>> = decode(args["fields"].take())?;
@@ -221,6 +234,7 @@ pub fn inspect(mut args: Value) -> Result<Value> {
         for field in names {
             if !MergedEntity::all_field_paths().contains(&field.as_str())
                 && !MergedWorldGlobals::all_field_paths().contains(&field.as_str())
+                && !LocalLightSpec::all_field_paths().contains(&field.as_str())
             {
                 return Err(invalid(format!("fields: unknown field {field}")));
             }
@@ -235,55 +249,60 @@ pub fn inspect(mut args: Value) -> Result<Value> {
     }
     let data = inspect_selected(&req, fields.as_ref())?;
     let mut value = encode(&data)?;
-    if let Ok(snapshot) = load_snapshot(&req.snapshot_root, &req.snapshot_id) {
-        if let Ok(catalog) =
-            vectis_world::load_asset_catalog(&snapshot.build_dir, &snapshot.world_revision)
-        {
-            let entity_assets: BTreeMap<&str, &str> = snapshot
-                .entities
-                .iter()
-                .map(|e| (e.entity_id.as_str(), e.asset.as_str()))
-                .collect();
-            if let Some(entities) = value["entities"].as_array_mut() {
-                for ent in entities {
-                    let Some(eid) = ent["entity_id"].as_str() else {
-                        continue;
-                    };
-                    let Some(&asset_id) = entity_assets.get(eid) else {
-                        continue;
-                    };
-                    let Some(binding) = catalog.assets.get(asset_id) else {
-                        continue;
-                    };
-                    let mut submeshes = Vec::with_capacity(binding.submesh_materials.len());
-                    for (idx, mat_hash) in binding.submesh_materials.iter().enumerate() {
-                        let mat_info = vectis_world::load_and_validate_material_asset(
-                            &snapshot.build_dir,
-                            mat_hash,
-                        )
-                        .ok()
-                        .map(|(m, _)| m);
-                        let src_info = binding.submesh_material_sources.get(idx);
-                        submeshes.push(json!({
-                            "submesh_index": idx,
-                            "material_hash": mat_hash,
-                            "material_name": src_info.and_then(|s| s.material_name.clone()),
-                            "alpha_mode": mat_info.as_ref().map(|m| m.alpha_mode),
-                            "alpha_cutoff": mat_info.as_ref().map(|m| m.alpha_cutoff),
-                            "double_sided": mat_info.as_ref().map(|m| m.double_sided),
-                            "base_color_factor": mat_info.as_ref().map(|m| m.base_color_factor),
-                            "metallic_factor": mat_info.as_ref().map(|m| m.metallic_factor),
-                            "roughness_factor": mat_info.as_ref().map(|m| m.roughness_factor),
-                            "emissive_factor": mat_info.as_ref().map(|m| m.emissive_factor),
-                            "emissive_strength": mat_info.as_ref().map(|m| m.emissive_strength),
-                            "texture_slots": src_info.map(|s| &s.texture_slots),
-                        }));
+    let has_entities = value["entities"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    if has_entities {
+        if let Ok(snapshot) = load_snapshot(&req.snapshot_root, &req.snapshot_id) {
+            if let Ok(catalog) =
+                vectis_world::load_asset_catalog(&snapshot.build_dir, &snapshot.world_revision)
+            {
+                let entity_assets: BTreeMap<&str, &str> = snapshot
+                    .entities
+                    .iter()
+                    .map(|e| (e.entity_id.as_str(), e.asset.as_str()))
+                    .collect();
+                if let Some(entities) = value["entities"].as_array_mut() {
+                    for ent in entities {
+                        let Some(eid) = ent["entity_id"].as_str() else {
+                            continue;
+                        };
+                        let Some(&asset_id) = entity_assets.get(eid) else {
+                            continue;
+                        };
+                        let Some(binding) = catalog.assets.get(asset_id) else {
+                            continue;
+                        };
+                        let mut submeshes = Vec::with_capacity(binding.submesh_materials.len());
+                        for (idx, mat_hash) in binding.submesh_materials.iter().enumerate() {
+                            let mat_info = vectis_world::load_and_validate_material_asset(
+                                &snapshot.build_dir,
+                                mat_hash,
+                            )
+                            .ok()
+                            .map(|(m, _)| m);
+                            let src_info = binding.submesh_material_sources.get(idx);
+                            submeshes.push(json!({
+                                "submesh_index": idx,
+                                "material_hash": mat_hash,
+                                "material_name": src_info.and_then(|s| s.material_name.clone()),
+                                "alpha_mode": mat_info.as_ref().map(|m| m.alpha_mode),
+                                "alpha_cutoff": mat_info.as_ref().map(|m| m.alpha_cutoff),
+                                "double_sided": mat_info.as_ref().map(|m| m.double_sided),
+                                "base_color_factor": mat_info.as_ref().map(|m| m.base_color_factor),
+                                "metallic_factor": mat_info.as_ref().map(|m| m.metallic_factor),
+                                "roughness_factor": mat_info.as_ref().map(|m| m.roughness_factor),
+                                "emissive_factor": mat_info.as_ref().map(|m| m.emissive_factor),
+                                "emissive_strength": mat_info.as_ref().map(|m| m.emissive_strength),
+                                "texture_slots": src_info.map(|s| &s.texture_slots),
+                            }));
+                        }
+                        ent["material_summary"] = json!({
+                            "asset": asset_id,
+                            "geometry_hash": binding.geometry_hash,
+                            "submeshes": submeshes,
+                        });
                     }
-                    ent["material_summary"] = json!({
-                        "asset": asset_id,
-                        "geometry_hash": binding.geometry_hash,
-                        "submeshes": submeshes,
-                    });
                 }
             }
         }
@@ -292,7 +311,7 @@ pub fn inspect(mut args: Value) -> Result<Value> {
         .snapshot_root
         .join(&req.snapshot_id)
         .join(crate::VEHICLE_TELEMETRY_FILE);
-    if telem_path.is_file() {
+    if has_entities && telem_path.is_file() {
         if let Ok(bytes) = std::fs::read(&telem_path) {
             if let Ok(Value::Object(telem_map)) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(entities) = value["entities"].as_array_mut() {
@@ -318,6 +337,18 @@ pub fn inspect(mut args: Value) -> Result<Value> {
             let (a, b) = (before.get(key), after.get(key));
             if a != b {
                 changes.push(json!({"entity_id":key.0,"field_path":key.1,"before":a,"after":b}));
+            }
+        }
+        let light_before = light_field_map(&old);
+        let light_after = light_field_map(&data);
+        let light_keys = light_before
+            .keys()
+            .chain(light_after.keys())
+            .collect::<BTreeSet<_>>();
+        for key in light_keys {
+            let (a, b) = (light_before.get(key), light_after.get(key));
+            if a != b {
+                changes.push(json!({"light_id":key.0,"field_path":key.1,"before":a,"after":b}));
             }
         }
         value["compare_snapshot_id"] = json!(id);
