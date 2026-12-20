@@ -249,6 +249,7 @@ pub(super) struct Pipelines {
     pub shaders: PathBuf,
     pub clear_heat: Option<ID3D12PipelineState>,
     pub count: Option<ID3D12PipelineState>,
+    pub wire: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
     pub opaque: BTreeMap<u32, ID3D12PipelineState>,
     vs: Vec<u8>,
 }
@@ -306,8 +307,34 @@ impl Pipelines {
             shaders: path,
             clear_heat: None,
             count: None,
+            wire: None,
             opaque: BTreeMap::new(),
         })
+    }
+    pub fn prepare_wire(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo) -> Result<()> {
+        if self.wire.is_none() {
+            let defines = ["-DVECTIS_WIRE=1".to_owned()];
+            let vs = compile(dxc, &self.shaders, "WireVS", "vs_6_6", &defines)?;
+            let ps = compile(dxc, &self.shaders, "WirePS", "ps_6_6", &defines)?;
+            let occluded = wire_pipeline(
+                d,
+                &self.root,
+                &vs,
+                &ps,
+                D3D12_COMPARISON_FUNC_LESS,
+                "wireframe_overlay_occluded",
+            )?;
+            let visible = wire_pipeline(
+                d,
+                &self.root,
+                &vs,
+                &ps,
+                D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                "wireframe_overlay_visible",
+            )?;
+            self.wire = Some((occluded, visible));
+        }
+        Ok(())
     }
     pub fn prepare_hiz(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo) -> Result<()> {
         if self.hiz.is_none() {
@@ -545,5 +572,70 @@ fn mesh_pipeline(
     }
     .context("create AS/MS pipeline")?;
     set_d3d_name(&pso, "city.meshlets");
+    Ok(pso)
+}
+
+fn wire_pipeline(
+    d: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &[u8],
+    ps: &[u8],
+    depth_func: D3D12_COMPARISON_FUNC,
+    name: &str,
+) -> Result<ID3D12PipelineState> {
+    let mut rtv = [DXGI_FORMAT_UNKNOWN; 8];
+    rtv[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut blend = D3D12_BLEND_DESC::default();
+    for rt in &mut blend.RenderTarget {
+        *rt = D3D12_RENDER_TARGET_BLEND_DESC {
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: 15,
+            ..Default::default()
+        };
+    }
+    let rt0 = &mut blend.RenderTarget[0];
+    rt0.BlendEnable = true.into();
+    rt0.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+    rt0.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: bytecode(vs),
+        PS: bytecode(ps),
+        BlendState: blend,
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: depth_func,
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+        NumRenderTargets: 1,
+        RTVFormats: rtv,
+        DSVFormat: DXGI_FORMAT_D32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let result = unsafe { d.CreateGraphicsPipelineState(&desc) };
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    let pso = result.with_context(|| format!("create {name}"))?;
+    set_d3d_name(&pso, name);
     Ok(pso)
 }

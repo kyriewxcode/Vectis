@@ -658,6 +658,12 @@ fn compute_world_revision(
     hasher.update(merged.globals.chunk_size.to_bits().to_le_bytes());
     hasher.update(merged.globals.sun_angle_deg[0].to_bits().to_le_bytes());
     hasher.update(merged.globals.sun_angle_deg[1].to_bits().to_le_bytes());
+    if let Some(ref phys) = merged.globals.physics {
+        hasher.update(b"VECTIS_WORLD_PHYSICS_V1");
+        if let Ok(bytes) = serde_json::to_vec(phys) {
+            hasher.update(bytes);
+        }
+    }
     for dep in dependencies {
         hasher.update(dep.kind.as_bytes());
         hasher.update(dep.name.as_bytes());
@@ -842,6 +848,8 @@ pub fn build_with_publish_guard(
             half_extents: entity.half_extents,
             color: entity.color,
             aabb: entity.aabb,
+            rotation: entity.rotation,
+            physics: entity.physics.clone(),
         };
 
         entity_chunk_index.insert(entity.entity_id.clone(), entity.home_chunk);
@@ -1057,6 +1065,7 @@ pub fn build_with_publish_guard(
         shared_meshes,
         dependencies,
         provenance_file: prov_rel,
+        physics: merged.globals.physics.clone(),
     };
 
     // 7. Write provenance, asset catalog, and manifest atomically into `revisions/<rev>/`.
@@ -1281,5 +1290,195 @@ override "building_a" {
         assert_eq!(m_after_err.world_revision, r1.world_revision);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn physics_box_and_ramp_examples_bake_rotations_physics_and_provenance() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "vectis_baker_physics_examples_{}_{stamp}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. M12 physics_box sample
+        let box_build = tmp.join("build_box");
+        let box_rep = build_world(&WorldBuildRequest {
+            world_file: manifest_dir.join("../../examples/physics_box/world.vworld"),
+            build_dir: box_build.clone(),
+            full_rebake: false,
+            compile_shaders: false,
+        })
+        .expect("bake physics_box");
+        assert_eq!(box_rep.total_entities, 2);
+        assert_eq!(box_rep.total_chunks, 1);
+
+        let box_manifest = load_world_manifest(&box_build, Some(&box_rep.world_revision)).unwrap();
+        let world_phys = box_manifest.physics.as_ref().expect("world physics");
+        assert!(!world_phys.enabled, "physics_box defaults physics OFF");
+        let chunk = load_baked_chunk(&box_build, &box_manifest, ChunkCoord::new(0, 0))
+            .unwrap()
+            .expect("chunk (0,0)");
+        let falling = chunk
+            .instances
+            .iter()
+            .find(|i| i.entity_id == "falling_box")
+            .expect("falling_box");
+        assert_eq!(falling.rotation, vectis_protocol::IDENTITY_ROTATION_XYZW);
+        let falling_phys = falling.physics.as_ref().expect("falling_box physics");
+        assert_eq!(
+            falling_phys.body_kind,
+            vectis_protocol::PhysicsBodyKind::Dynamic
+        );
+        assert_eq!(falling_phys.mass, Some(10.0));
+        assert_eq!(falling_phys.restitution, 0.0);
+        assert!(falling_phys.lock_rotation);
+        let prov = load_provenance_index(&box_build, &box_rep.world_revision).unwrap();
+        assert_eq!(
+            prov.lookup("falling_box", "physics.mass").unwrap().layer,
+            "base_physics"
+        );
+
+        // 2. M13 physics_ramp sample
+        let ramp_build = tmp.join("build_ramp");
+        let ramp_rep = build_world(&WorldBuildRequest {
+            world_file: manifest_dir.join("../../examples/physics_ramp/world.vworld"),
+            build_dir: ramp_build.clone(),
+            full_rebake: false,
+            compile_shaders: false,
+        })
+        .expect("bake physics_ramp");
+        assert_eq!(ramp_rep.total_entities, 4);
+        assert_eq!(ramp_rep.total_chunks, 1);
+
+        let ramp_manifest =
+            load_world_manifest(&ramp_build, Some(&ramp_rep.world_revision)).unwrap();
+        let rchunk = load_baked_chunk(&ramp_build, &ramp_manifest, ChunkCoord::new(0, 0))
+            .unwrap()
+            .expect("chunk (0,0)");
+        let ramp = rchunk
+            .instances
+            .iter()
+            .find(|i| i.entity_id == "tilted_ramp")
+            .expect("tilted_ramp");
+        assert!(!vectis_protocol::is_identity_rotation(&ramp.rotation));
+        let tumbler = rchunk
+            .instances
+            .iter()
+            .find(|i| i.entity_id == "tumbling_box")
+            .expect("tumbling_box");
+        assert!(!vectis_protocol::is_identity_rotation(&tumbler.rotation));
+        assert!(!tumbler.physics.as_ref().unwrap().lock_rotation);
+        let marker = rchunk
+            .instances
+            .iter()
+            .find(|i| i.entity_id == "rotated_marker")
+            .expect("rotated_marker");
+        assert!(!vectis_protocol::is_identity_rotation(&marker.rotation));
+
+        // 3. Incremental override of physics/suspension parameter reuses shared meshes/geometries.
+        let src = tmp.join("src_susp");
+        let susp_build = tmp.join("build_susp");
+        fs::create_dir_all(src.join("layers")).unwrap();
+        let wfile = src.join("world.vworld");
+        let base_l = src.join("layers/base.vlayer");
+        let ov_l = src.join("layers/override.vlayer");
+        fs::write(
+            &wfile,
+            r#"
+schema_version 1
+chunk_size 256.0
+layers {
+    layer "base" path="layers/base.vlayer"
+    layer "override" path="layers/override.vlayer"
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &base_l,
+            r#"
+schema_version 1
+entity "car" {
+    asset "builtin:box"
+    position x=32.0 y=1.0 z=32.0
+    half_extents x=1.0 y=0.5 z=2.0
+    physics {
+        body "dynamic"
+        mass 1200.0
+        suspension {
+            stiffness 28000.0
+            damping 3500.0
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(&ov_l, "schema_version 1\n").unwrap();
+        let r1 = build_world(&WorldBuildRequest {
+            world_file: wfile.clone(),
+            build_dir: susp_build.clone(),
+            full_rebake: false,
+            compile_shaders: false,
+        })
+        .unwrap();
+        fs::write(
+            &ov_l,
+            r#"
+schema_version 1
+override "car" {
+    physics {
+        suspension {
+            stiffness 18000.0
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let r2 = build_world(&WorldBuildRequest {
+            world_file: wfile,
+            build_dir: susp_build.clone(),
+            full_rebake: false,
+            compile_shaders: false,
+        })
+        .unwrap();
+        assert_ne!(r1.world_revision, r2.world_revision);
+        assert_eq!(r2.shared_meshes_written, 0);
+        assert_eq!(r2.geometries_written, 0);
+        assert_eq!(r2.updated_chunks, vec![ChunkCoord::new(0, 0)]);
+        let m2 = load_world_manifest(&susp_build, Some(&r2.world_revision)).unwrap();
+        let c2 = load_baked_chunk(&susp_build, &m2, ChunkCoord::new(0, 0))
+            .unwrap()
+            .unwrap();
+        let car_susp = c2.instances[0]
+            .physics
+            .as_ref()
+            .unwrap()
+            .suspension
+            .as_ref()
+            .unwrap();
+        assert_eq!(car_susp.stiffness, 18_000.0);
+        assert_eq!(car_susp.damping, 3_500.0);
+        let p2 = load_provenance_index(&susp_build, &r2.world_revision).unwrap();
+        assert_eq!(
+            p2.lookup("car", "physics.suspension.stiffness")
+                .unwrap()
+                .layer,
+            "override"
+        );
+        assert_eq!(
+            p2.lookup("car", "physics.suspension.damping")
+                .unwrap()
+                .layer,
+            "base"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

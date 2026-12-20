@@ -15,6 +15,11 @@ pub mod snapshot;
 pub mod tools;
 pub use snapshot::{inspect_snapshot, load_snapshot, pick_snapshot, query_snapshot_spatial};
 
+/// Optional per-run sidecar file carrying recorded 60 Hz vehicle driving input segments.
+pub const PHYSICS_INPUT_TRACK_FILE: &str = "physics_input_track.json";
+/// Optional frozen snapshot artifact carrying per-vehicle 4-wheel runtime telemetry.
+pub const VEHICLE_TELEMETRY_FILE: &str = "vehicle-telemetry.json";
+
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -309,6 +314,16 @@ impl Supervisor {
 
     /// Spawn an isolated worker process for `request` without blocking on completion.
     pub fn spawn(&self, request: &WorkerRequest) -> Result<ActiveWorker, ProtocolError> {
+        self.spawn_with_sidecar(request, &[])
+    }
+
+    /// Spawn an isolated worker process for `request`, writing optional sidecar files inside the
+    /// per-run job directory alongside `request.json` before starting the child.
+    pub fn spawn_with_sidecar(
+        &self,
+        request: &WorkerRequest,
+        sidecars: &[(&str, &[u8])],
+    ) -> Result<ActiveWorker, ProtocolError> {
         let run_id = request.run_id().to_string();
         vectis_protocol::validate_id(&run_id)?;
         let base = match request {
@@ -366,6 +381,14 @@ impl Supervisor {
                 format!("write worker request file failed: {e}"),
             )
         })?;
+        for (file_name, bytes) in sidecars {
+            fs::write(run_dir.join(file_name), bytes).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::IoError,
+                    format!("write worker sidecar '{file_name}' failed: {e}"),
+                )
+            })?;
+        }
 
         let stdout_file = File::create(&stdout_log_path).map_err(|e| {
             ProtocolError::new(ErrorCode::IoError, format!("create stdout log failed: {e}"))

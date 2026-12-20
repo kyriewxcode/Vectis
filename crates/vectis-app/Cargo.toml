@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["jolt"]
+jolt = ["dep:vectis-physics-jolt"]
+
 [[bin]]
 name = "vectis-worker"
 path = "src/main.rs"
@@ -15,6 +19,7 @@ path = "src/main.rs"
 clap.workspace = true
 serde_json.workspace = true
 vectis-math.workspace = true
+vectis-physics-jolt = { workspace = true, optional = true }
 vectis-protocol.workspace = true
 vectis-rhi-dx12.workspace = true
 vectis-render.workspace = true

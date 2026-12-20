@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sha2::{Digest, Sha256};
 use vectis_math::ChunkCoord;
+use vectis_protocol::is_identity_rotation;
 use vectis_world::assets::{
     load_geometry_with_reader, load_material_with_reader, load_texture_with_reader,
 };
@@ -203,12 +204,24 @@ impl Source {
         // Backfill only the referenced primary records. An external reference
         // never recursively pulls in the primary chunk's other dependencies.
         let mut entities = BTreeMap::new();
+        let mut rotations = BTreeMap::new();
+        let mut physics_specs = BTreeMap::new();
+        let mut initial_params = BTreeMap::new();
         for instance in &file.instances {
             if entities
                 .insert(instance.entity_id.clone(), instance.to_snapshot_record())
                 .is_some()
             {
                 return Err(format!("duplicate instance {}", instance.entity_id));
+            }
+            if !is_identity_rotation(&instance.rotation) {
+                rotations.insert(instance.entity_id.clone(), instance.rotation);
+            }
+            if let Some(ref spec) = instance.physics {
+                physics_specs.insert(instance.entity_id.clone(), spec.clone());
+                initial_params.insert(instance.entity_id.clone(), instance.to_initial_params());
+            } else if !is_identity_rotation(&instance.rotation) {
+                initial_params.insert(instance.entity_id.clone(), instance.to_initial_params());
             }
         }
         let mut owners = BTreeMap::new();
@@ -237,6 +250,15 @@ impl Source {
                     "invalid external reference {} in {}",
                     instance.entity_id, id.chunk
                 ));
+            }
+            if !is_identity_rotation(&instance.rotation) {
+                rotations.insert(instance.entity_id.clone(), instance.rotation);
+            }
+            if let Some(ref spec) = instance.physics {
+                physics_specs.insert(instance.entity_id.clone(), spec.clone());
+                initial_params.insert(instance.entity_id.clone(), instance.to_initial_params());
+            } else if !is_identity_rotation(&instance.rotation) {
+                initial_params.insert(instance.entity_id.clone(), instance.to_initial_params());
             }
         }
         let mut resources = BTreeMap::new();
@@ -309,6 +331,9 @@ impl Source {
             binding_digest: bindings.finalize().into(),
             instance_bytes: entities.values().map(instance_bytes).sum(),
             entities: entities.into_values().collect(),
+            rotations,
+            physics_specs,
+            initial_params,
             resources,
         })
     }

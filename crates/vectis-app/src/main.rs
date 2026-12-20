@@ -14,14 +14,15 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use vectis_math::ChunkCoord;
 use vectis_protocol::{
-    DiagnosticChannel, ErrorCode, ProtocolError, SessionRunReport, SessionRunRequest,
-    SessionTimingsMs, SnapshotEntityRecord, SnapshotManifest, ViewManifest, WorkerPayload,
-    WorkerRequest, WorkerResponse,
+    is_identity_rotation, DiagnosticChannel, EntityInitialParams, EntityPhysicsSpec, ErrorCode,
+    ProtocolError, SessionRunReport, SessionRunRequest, SessionTimingsMs, SnapshotEntityRecord,
+    SnapshotManifest, ViewManifest, WorkerPayload, WorkerRequest, WorkerResponse,
 };
 use vectis_spatial::run_spatial_query;
+use vectis_streaming::physics::CollisionPrefetchConfig;
 use vectis_streaming::simulation::{Dispatch, RunLog, Simulation};
 use vectis_world::{
-    compute_logic_hash, load_baked_chunk, load_world_manifest, validate_baked_chunk_header,
+    compute_logic_hash_v2, load_baked_chunk, load_world_manifest, validate_baked_chunk_header,
     BakedChunk, ChunkStaticInstance, DeterministicRng, SharedMeshResidency, WorldManifest,
 };
 
@@ -64,6 +65,9 @@ struct LoadedSessionWorld {
     manifest: WorldManifest,
     resident_chunks: Vec<ChunkCoord>,
     entities: Vec<SnapshotEntityRecord>,
+    entity_rotations: BTreeMap<String, [f64; 4]>,
+    entity_physics_specs: BTreeMap<String, EntityPhysicsSpec>,
+    initial_entity_params: BTreeMap<String, EntityInitialParams>,
     mesh_residency: SharedMeshResidency,
 }
 
@@ -126,6 +130,9 @@ where
     // Pass 1: Load each requested resident `.vchunk` at most once and merge external
     // backfill requests by non-resident `primary_chunk`.
     let mut entity_map: BTreeMap<String, SnapshotEntityRecord> = BTreeMap::new();
+    let mut entity_rotations: BTreeMap<String, [f64; 4]> = BTreeMap::new();
+    let mut entity_physics_specs: BTreeMap<String, EntityPhysicsSpec> = BTreeMap::new();
+    let mut initial_entity_params: BTreeMap<String, EntityInitialParams> = BTreeMap::new();
     let mut loaded_resident_chunks: Vec<BakedChunk> = Vec::with_capacity(resident_chunks.len());
     let mut pending_backfill: BTreeMap<ChunkCoord, BTreeSet<String>> = BTreeMap::new();
 
@@ -144,6 +151,23 @@ where
                 entity_map
                     .entry(inst.entity_id.clone())
                     .or_insert_with(|| inst.to_snapshot_record());
+                if !is_identity_rotation(&inst.rotation) {
+                    entity_rotations
+                        .entry(inst.entity_id.clone())
+                        .or_insert(inst.rotation);
+                }
+                if let Some(ref spec) = inst.physics {
+                    entity_physics_specs
+                        .entry(inst.entity_id.clone())
+                        .or_insert_with(|| spec.clone());
+                    initial_entity_params
+                        .entry(inst.entity_id.clone())
+                        .or_insert_with(|| inst.to_initial_params());
+                } else if !is_identity_rotation(&inst.rotation) {
+                    initial_entity_params
+                        .entry(inst.entity_id.clone())
+                        .or_insert_with(|| inst.to_initial_params());
+                }
             }
             if allow_backfill {
                 for xref in &baked.external_refs {
@@ -196,6 +220,17 @@ where
                         ));
                     }
                     entity_map.insert(inst.entity_id.clone(), inst.to_snapshot_record());
+                    if !is_identity_rotation(&inst.rotation) {
+                        entity_rotations.insert(inst.entity_id.clone(), inst.rotation);
+                    }
+                    if let Some(ref spec) = inst.physics {
+                        entity_physics_specs.insert(inst.entity_id.clone(), spec.clone());
+                        initial_entity_params
+                            .insert(inst.entity_id.clone(), inst.to_initial_params());
+                    } else if !is_identity_rotation(&inst.rotation) {
+                        initial_entity_params
+                            .insert(inst.entity_id.clone(), inst.to_initial_params());
+                    }
                     backfilled_instances
                         .entry(primary_chunk)
                         .or_default()
@@ -260,6 +295,9 @@ where
         manifest,
         resident_chunks,
         entities,
+        entity_rotations,
+        entity_physics_specs,
+        initial_entity_params,
         mesh_residency,
     };
     loaded.verify_all_entities_resident()?;
@@ -267,19 +305,77 @@ where
 }
 
 mod history;
+mod physics_runtime;
+#[cfg(test)]
+mod v03_jolt_tests;
 use vectis_protocol::ReplayInput;
 
+fn load_driving_track_from_dir(
+    dir: &Path,
+) -> Result<Option<physics_runtime::DrivingInputTrack>, ProtocolError> {
+    let path = dir.join(vectis_supervisor::PHYSICS_INPUT_TRACK_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::IoError,
+            format!("failed to read {}: {e}", path.display()),
+        )
+    })?;
+    let track: physics_runtime::DrivingInputTrack =
+        serde_json::from_slice(&bytes).map_err(|e| {
+            ProtocolError::invalid_physics_params(
+                None,
+                "physics_input_track",
+                format!("invalid driving track JSON {}: {e}", path.display()),
+            )
+        })?;
+    track.validate()?;
+    Ok(Some(track))
+}
+
+#[allow(dead_code)]
 fn execute_session_run(
     run_id: &str,
     input: &ReplayInput,
     replay_path: Option<&Path>,
     expected: Option<&SnapshotManifest>,
 ) -> Result<SessionRunReport, ProtocolError> {
+    execute_session_run_with_track(run_id, input, replay_path, expected, None)
+}
+
+fn execute_session_run_with_track(
+    run_id: &str,
+    input: &ReplayInput,
+    replay_path: Option<&Path>,
+    expected: Option<&SnapshotManifest>,
+    driving_track: Option<&physics_runtime::DrivingInputTrack>,
+) -> Result<SessionRunReport, ProtocolError> {
+    execute_session_run_with_factory(
+        run_id,
+        input,
+        replay_path,
+        expected,
+        driving_track,
+        physics_runtime::default_physics_world_factory,
+    )
+}
+
+fn execute_session_run_with_factory(
+    run_id: &str,
+    input: &ReplayInput,
+    replay_path: Option<&Path>,
+    expected: Option<&SnapshotManifest>,
+    driving_track: Option<&physics_runtime::DrivingInputTrack>,
+    physics_factory: physics_runtime::PhysicsWorldFactory,
+) -> Result<SessionRunReport, ProtocolError> {
     let req = &input.session;
     let stream = input.stream.as_ref().map(|config| (config, replay_path));
     vectis_protocol::validate_views(&req.views)?;
     req.weather.validate()?;
     req.rendering.validate()?;
+    req.physics.validate()?;
     if let Some(revision) = &req.world_revision {
         vectis_protocol::validate_id(revision)?;
     }
@@ -290,6 +386,7 @@ fn execute_session_run(
     let mut timings = SessionTimingsMs {
         weather: req.weather.at_tick(req.target_tick),
         rendering: req.rendering,
+        physics: req.physics.clone(),
         ..Default::default()
     };
 
@@ -298,96 +395,207 @@ fn execute_session_run(
     let load_start = Instant::now();
     let mut streaming = None;
     let mut static_residency = None;
-    let (manifest, resident_chunks, entities, logic_hash) =
-        if let Some((config, replay_path)) = stream {
-            if req.target_tick == 0
-                || (config.track.len() as u64) < req.target_tick
-                || req.mode != config.mode
-                || req.seed != config.seed
-                || req.load_chunks.is_some()
-            {
-                return Err(ProtocolError::new(
-                    ErrorCode::InvalidArgument,
-                    "inconsistent streaming request",
-                ));
-            }
-            let world = load_world_manifest(&req.build_dir, req.world_revision.as_deref())?;
-            let mut log: Option<RunLog> = replay_path
-                .map(|path| {
-                    let raw = fs::read(path)
-                        .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
-                    serde_json::from_slice(&raw)
-                        .map_err(|e| ProtocolError::new(ErrorCode::InvalidArgument, e.to_string()))
-                })
-                .transpose()?;
-            // Preserve the submitted input in replay.json. Simulate only the requested
-            // prefix, accepting either a matching full log or its exact captured prefix.
-            let mut prefix;
-            let config = if config.track.len() as u64 > req.target_tick {
-                let end = req.target_tick as usize;
-                if let Some(source) = log.as_mut().filter(|l| l.ticks.len() == config.track.len()) {
-                    if source
-                        .ticks
-                        .iter()
-                        .zip(&config.track)
-                        .enumerate()
-                        .any(|(i, (t, p))| t.tick != i as u64 + 1 || t.camera != *p)
-                    {
-                        return Err(ProtocolError::new(
-                            ErrorCode::VerificationFailed,
-                            "replay track differs from supplied input",
-                        ));
-                    }
-                    source.ticks.truncate(end);
+    let mut vehicle_telemetry: BTreeMap<String, physics_runtime::VehicleTelemetryRecord> =
+        BTreeMap::new();
+    let (manifest, resident_chunks, entities, logic_hash) = if let Some((config, replay_path)) =
+        stream
+    {
+        if req.target_tick == 0
+            || (config.track.len() as u64) < req.target_tick
+            || req.mode != config.mode
+            || req.seed != config.seed
+            || req.load_chunks.is_some()
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "inconsistent streaming request",
+            ));
+        }
+        let world = load_world_manifest(&req.build_dir, req.world_revision.as_deref())?;
+        let mut log: Option<RunLog> = replay_path
+            .map(|path| {
+                let raw = fs::read(path)
+                    .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
+                serde_json::from_slice(&raw)
+                    .map_err(|e| ProtocolError::new(ErrorCode::InvalidArgument, e.to_string()))
+            })
+            .transpose()?;
+        // Preserve the submitted input in replay.json. Simulate only the requested
+        // prefix, accepting either a matching full log or its exact captured prefix.
+        let mut prefix;
+        let config = if config.track.len() as u64 > req.target_tick {
+            let end = req.target_tick as usize;
+            if let Some(source) = log.as_mut().filter(|l| l.ticks.len() == config.track.len()) {
+                if source
+                    .ticks
+                    .iter()
+                    .zip(&config.track)
+                    .enumerate()
+                    .any(|(i, (t, p))| t.tick != i as u64 + 1 || t.camera != *p)
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::VerificationFailed,
+                        "replay track differs from supplied input",
+                    ));
                 }
-                prefix = config.clone();
-                prefix.track.truncate(end);
-                &prefix
+                source.ticks.truncate(end);
+            }
+            prefix = config.clone();
+            prefix.track.truncate(end);
+            &prefix
+        } else {
+            config
+        };
+        let mut sim = Simulation::new(&req.build_dir, &world, config, 3)
+            .map_err(|e| ProtocolError::new(ErrorCode::InvalidArgument, e))?;
+        timings.load_world_ms = load_start.elapsed().as_millis() as u64;
+        let sim_start = Instant::now();
+        let (chunks, entities, hash) = if req.physics.enabled {
+            #[cfg(feature = "jolt")]
+            let use_concrete_jolt = std::ptr::fn_addr_eq(
+                physics_factory
+                    as fn(
+                        &vectis_protocol::PhysicsConfig,
+                    )
+                        -> Result<Box<dyn vectis_spatial::PhysicsWorld>, ProtocolError>,
+                physics_runtime::default_physics_world_factory
+                    as fn(
+                        &vectis_protocol::PhysicsConfig,
+                    )
+                        -> Result<Box<dyn vectis_spatial::PhysicsWorld>, ProtocolError>,
+            ) && req.physics.backend
+                == vectis_protocol::PhysicsBackendKind::Jolt;
+            #[cfg(not(feature = "jolt"))]
+            let use_concrete_jolt = false;
+
+            if use_concrete_jolt {
+                #[cfg(feature = "jolt")]
+                {
+                    let mut jolt = physics_runtime::JoltSpatialPhysicsWorld::with_driving_track(
+                        &req.physics,
+                        driving_track,
+                    )?;
+                    sim.execute_with_physics(
+                        &world,
+                        config,
+                        &req.physics,
+                        CollisionPrefetchConfig::default(),
+                        &mut jolt,
+                        &[],
+                        Dispatch::ByDistance,
+                        log.as_ref(),
+                    )
+                    .map_err(|e| ProtocolError::new(ErrorCode::VerificationFailed, e))?;
+                    vehicle_telemetry = jolt.export_vehicle_telemetry();
+                    vectis_streaming::physics::PhysicsStepper::release(&mut jolt);
+                }
             } else {
-                config
-            };
-            let mut sim = Simulation::new(&req.build_dir, &world, config, 3)
-                .map_err(|e| ProtocolError::new(ErrorCode::InvalidArgument, e))?;
-            timings.load_world_ms = load_start.elapsed().as_millis() as u64;
-            let sim_start = Instant::now();
+                let backend = physics_factory(&req.physics)?;
+                let mut adapter = physics_runtime::PhysicsWorldStepperAdapter::new(backend);
+                sim.execute_with_physics(
+                    &world,
+                    config,
+                    &req.physics,
+                    CollisionPrefetchConfig::default(),
+                    &mut adapter,
+                    &[],
+                    Dispatch::ByDistance,
+                    log.as_ref(),
+                )
+                .map_err(|e| ProtocolError::new(ErrorCode::VerificationFailed, e))?;
+                vectis_streaming::physics::PhysicsStepper::release(&mut adapter);
+            }
+            let chunks = sim.scheduler.visible().keys().copied().collect();
+            let frame = sim.physics_frame.clone().unwrap_or_default();
+            timings.physics_backend = frame.physics_backend;
+            timings.entity_rotations = frame.entity_rotations;
+            timings.entity_physics = frame.entity_physics;
+            timings.initial_entity_params = frame.initial_entity_params;
+            timings.physics_contacts = frame.physics_contacts;
+            timings.physics_stalled_chunks = frame.physics_stalled_chunks;
+            let hash = sim.log.ticks.last().expect("nonempty track").hash.clone();
+            (chunks, frame.entities, hash)
+        } else {
             sim.execute(&world, config, Dispatch::ByDistance, log.as_ref())
                 .map_err(|e| ProtocolError::new(ErrorCode::VerificationFailed, e))?;
             let chunks = sim.scheduler.visible().keys().copied().collect();
             let entities = sim.scheduler.entities();
+            timings.entity_rotations = sim.scheduler.entity_rotations();
+            timings.initial_entity_params = sim.scheduler.initial_entity_params();
             let hash = sim.log.ticks.last().expect("nonempty track").hash.clone();
-            streaming = Some(sim);
-            timings.simulate_ms = sim_start.elapsed().as_millis() as u64;
-            (world, chunks, entities, hash)
-        } else {
-            let loaded = load_session_world(
-                &req.build_dir,
-                req.world_revision.as_deref(),
-                req.load_chunks.as_deref(),
-                req.allow_backfill,
+            (chunks, entities, hash)
+        };
+        streaming = Some(sim);
+        timings.simulate_ms = sim_start.elapsed().as_millis() as u64;
+        (world, chunks, entities, hash)
+    } else {
+        let loaded = load_session_world(
+            &req.build_dir,
+            req.world_revision.as_deref(),
+            req.load_chunks.as_deref(),
+            req.allow_backfill,
+        )?;
+        timings.load_world_ms = load_start.elapsed().as_millis() as u64;
+        let sim_start = Instant::now();
+        let mut rng = DeterministicRng::from_seed(req.seed);
+        let (entities, hash) = if req.physics.enabled {
+            let run_out = physics_runtime::step_fixed_residency_physics_with_track(
+                loaded.manifest.chunk_size,
+                req.target_tick,
+                &req.physics,
+                &loaded.entities,
+                &loaded.entity_rotations,
+                &loaded.entity_physics_specs,
+                &loaded.initial_entity_params,
+                driving_track,
+                &mut rng,
+                physics_factory,
             )?;
-            timings.load_world_ms = load_start.elapsed().as_millis() as u64;
-            let sim_start = Instant::now();
-            let mut rng = DeterministicRng::from_seed(req.seed);
+            let frame = run_out.frame;
+            vehicle_telemetry = run_out.vehicles;
+            let hash = compute_logic_hash_v2(
+                req.target_tick,
+                rng.state(),
+                loaded.manifest.chunk_size,
+                loaded.manifest.sun_angle_deg,
+                &loaded.resident_chunks,
+                &frame.entities,
+                &frame.entity_rotations,
+                &req.physics,
+                &frame.entity_physics,
+                &frame.physics_contacts,
+            );
+            timings.physics_backend = frame.physics_backend;
+            timings.entity_rotations = frame.entity_rotations;
+            timings.entity_physics = frame.entity_physics;
+            timings.initial_entity_params = frame.initial_entity_params;
+            timings.physics_contacts = frame.physics_contacts;
+            timings.physics_stalled_chunks = frame.physics_stalled_chunks;
+            (frame.entities, hash)
+        } else {
             for _ in 0..req.target_tick {
                 rng.next_u64();
             }
-            let hash = compute_logic_hash(
+            let hash = compute_logic_hash_v2(
                 req.target_tick,
                 rng.state(),
                 loaded.manifest.chunk_size,
                 loaded.manifest.sun_angle_deg,
                 &loaded.resident_chunks,
                 &loaded.entities,
+                &loaded.entity_rotations,
+                &req.physics,
+                &BTreeMap::new(),
+                &[],
             );
-            timings.simulate_ms = sim_start.elapsed().as_millis() as u64;
-            static_residency = Some(loaded.mesh_residency);
-            (
-                loaded.manifest,
-                loaded.resident_chunks,
-                loaded.entities,
-                hash,
-            )
+            timings.entity_rotations = loaded.entity_rotations;
+            timings.initial_entity_params = loaded.initial_entity_params;
+            (loaded.entities, hash)
         };
+        timings.simulate_ms = sim_start.elapsed().as_millis() as u64;
+        static_residency = Some(loaded.mesh_residency);
+        (loaded.manifest, loaded.resident_chunks, entities, hash)
+    };
 
     // 3. Prepare staging directory for atomic immutable snapshot publication.
     let snapshot_id = format!("snap-{run_id}-t{}", req.target_tick);
@@ -409,6 +617,24 @@ fn execute_session_run(
             .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
         }
     }
+    if let Some(track) = driving_track {
+        let bytes = serde_json::to_vec_pretty(track)
+            .map_err(|e| ProtocolError::new(ErrorCode::InternalError, e.to_string()))?;
+        fs::write(
+            staging_dir.join(vectis_supervisor::PHYSICS_INPUT_TRACK_FILE),
+            bytes,
+        )
+        .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
+    }
+    if !vehicle_telemetry.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&vehicle_telemetry)
+            .map_err(|e| ProtocolError::new(ErrorCode::InternalError, e.to_string()))?;
+        fs::write(
+            staging_dir.join(vectis_supervisor::VEHICLE_TELEMETRY_FILE),
+            bytes,
+        )
+        .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
+    }
 
     let mut frozen = history::freeze(staging_dir, input, &manifest, &entities, &resident_chunks)?;
     if let Some(original) = expected {
@@ -420,6 +646,7 @@ fn execute_session_run(
             || original.logic_hash != logic_hash
             || original.timings_ms.weather != timings.weather
             || original.timings_ms.rendering != timings.rendering
+            || original.timings_ms.physics != timings.physics
             || original.tick != req.target_tick
             || original.resident_chunks != resident_chunks
             || old.manifest_sha256 != frozen.manifest_sha256
@@ -438,6 +665,8 @@ fn execute_session_run(
         manifest: &manifest,
         weather: timings.weather,
         entities: &entities,
+        rotations: &timings.entity_rotations,
+        contacts: &timings.physics_contacts,
         resident_chunks: &resident_chunks,
         snapshot_id: &snapshot_id,
         pack: &staging_dir.join("render"),
@@ -543,6 +772,8 @@ struct RenderInput<'a> {
     manifest: &'a WorldManifest,
     weather: vectis_protocol::Weather,
     entities: &'a [SnapshotEntityRecord],
+    rotations: &'a BTreeMap<String, [f64; 4]>,
+    contacts: &'a [vectis_protocol::PhysicsContact],
     resident_chunks: &'a [ChunkCoord],
     snapshot_id: &'a str,
     pack: &'a Path,
@@ -558,6 +789,8 @@ fn render_views(
         manifest,
         weather,
         entities,
+        rotations,
+        contacts,
         resident_chunks,
         snapshot_id,
         pack,
@@ -594,9 +827,25 @@ fn render_views(
                     pack.join("city.hlsl"),
                 )
                 .map_err(protocol_error)?;
-                renderer
-                    .update(entities, resident_chunks, &Sources::default())
-                    .map_err(protocol_error)?;
+                if rotations.is_empty() {
+                    renderer
+                        .update(entities, resident_chunks, &Sources::default())
+                        .map_err(protocol_error)?;
+                } else {
+                    renderer
+                        .update_with_rotations(
+                            entities,
+                            rotations,
+                            resident_chunks,
+                            &Sources::default(),
+                        )
+                        .map_err(protocol_error)?;
+                }
+                if !contacts.is_empty() {
+                    renderer.set_collision_debug(
+                        vectis_render::diagnostics::CollisionDebugData::from_contacts(contacts),
+                    );
+                }
                 for (idx, v) in req.views.iter().enumerate() {
                     let vid = make_id(idx);
                     let stage = staging_dir.join("views").join(&vid);
@@ -680,12 +929,19 @@ fn render_views(
                 } else {
                     None
                 };
-                let batch = if let Some((dxc, vs, ps)) = bound {
-                    vectis_rhi_dx12::render_m1_mrt_views_with_dxil(
+                let batch = match (bound, rotations.is_empty()) {
+                    (Some((dxc, vs, ps)), true) => vectis_rhi_dx12::render_m1_mrt_views_with_dxil(
                         &scene, &mrt_specs, dxc, &vs, &ps,
-                    )?
-                } else {
-                    vectis_rhi_dx12::render_m1_mrt_views(&scene, &mrt_specs)?
+                    )?,
+                    (Some((dxc, vs, ps)), false) => {
+                        vectis_rhi_dx12::render_m1_mrt_views_with_dxil_and_rotations(
+                            &scene, rotations, &mrt_specs, dxc, &vs, &ps,
+                        )?
+                    }
+                    (None, true) => vectis_rhi_dx12::render_m1_mrt_views(&scene, &mrt_specs)?,
+                    (None, false) => vectis_rhi_dx12::render_m1_mrt_views_with_rotations(
+                        &scene, rotations, &mrt_specs,
+                    )?,
                 };
                 adapter_info = Some(batch.adapter);
                 dxc_info = Some(batch.dxc);
@@ -745,7 +1001,10 @@ fn respond(run_id: String, result: Result<WorkerPayload, ProtocolError>) -> Work
         Err(e) => WorkerResponse::failure(run_id, e),
     }
 }
-fn dispatch(req: WorkerRequest) -> WorkerResponse {
+fn dispatch(
+    req: WorkerRequest,
+    driving_track: Option<&physics_runtime::DrivingInputTrack>,
+) -> WorkerResponse {
     let run_id = req.run_id().to_string();
 
     match req {
@@ -822,10 +1081,15 @@ fn dispatch(req: WorkerRequest) -> WorkerResponse {
             input, replay_log, ..
         } => respond(
             run_id.clone(),
-            execute_session_run(&run_id, &input, replay_log.as_deref(), None).map(|report| {
-                WorkerPayload::SessionRun {
-                    report: Box::new(report),
-                }
+            execute_session_run_with_track(
+                &run_id,
+                &input,
+                replay_log.as_deref(),
+                None,
+                driving_track,
+            )
+            .map(|report| WorkerPayload::SessionRun {
+                report: Box::new(report),
             }),
         ),
         WorkerRequest::CameraCapture { request, .. } => {
@@ -843,7 +1107,7 @@ fn dispatch(req: WorkerRequest) -> WorkerResponse {
             }),
         ),
         WorkerRequest::SessionRun { request, .. } => {
-            match execute_session_run(
+            match execute_session_run_with_track(
                 &run_id,
                 &ReplayInput {
                     session: *request,
@@ -852,6 +1116,7 @@ fn dispatch(req: WorkerRequest) -> WorkerResponse {
                 },
                 None,
                 None,
+                driving_track,
             ) {
                 Ok(report) => WorkerResponse::success(
                     run_id,
@@ -875,7 +1140,7 @@ fn dispatch(req: WorkerRequest) -> WorkerResponse {
             config,
             replay_log,
             ..
-        } => match execute_session_run(
+        } => match execute_session_run_with_track(
             &run_id,
             &ReplayInput {
                 session: *request,
@@ -884,6 +1149,7 @@ fn dispatch(req: WorkerRequest) -> WorkerResponse {
             },
             replay_log.as_deref(),
             None,
+            driving_track,
         ) {
             Ok(report) => WorkerResponse::success(
                 run_id,
@@ -968,7 +1234,21 @@ fn main() -> ExitCode {
         }
     };
 
-    let resp = dispatch(req);
+    let driving_track = match args
+        .request
+        .parent()
+        .map(load_driving_track_from_dir)
+        .transpose()
+    {
+        Ok(t) => t.flatten(),
+        Err(err) => {
+            let resp = WorkerResponse::failure(req.run_id(), err);
+            let _ = write_atomic_json(&args.response, &resp);
+            return ExitCode::from(1);
+        }
+    };
+
+    let resp = dispatch(req, driving_track.as_ref());
     let ok = resp.ok;
     if let Err(e) = write_atomic_json(&args.response, &resp) {
         eprintln!("vectis-worker fatal: {e}");
@@ -1505,6 +1785,500 @@ entity "stay_inside_a" {
         assert_eq!(rel_south.evicted_meshes.len(), 1);
         assert!(loaded.mesh_residency.is_empty());
         assert_eq!(loaded.mesh_residency.stats().resident_total_bytes, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct DeterministicDropPhysicsWorld {
+        gravity_y: f64,
+        step: u64,
+        next_handle: u64,
+        bodies: BTreeMap<
+            String,
+            (
+                vectis_spatial::PhysicsBodyHandle,
+                vectis_spatial::PhysicsBodyDesc,
+                vectis_protocol::PhysicsBodyState,
+            ),
+        >,
+        contacts: Vec<vectis_protocol::PhysicsContact>,
+    }
+
+    impl vectis_spatial::SpatialBackend for DeterministicDropPhysicsWorld {
+        fn execute_query(
+            &self,
+            snapshot_id: &str,
+            world_revision: &str,
+            _query: &vectis_protocol::SpatialQueryKind,
+        ) -> Result<vectis_protocol::SpatialQueryResult, ProtocolError> {
+            Ok(vectis_protocol::SpatialQueryResult {
+                snapshot_id: snapshot_id.to_string(),
+                world_revision: world_revision.to_string(),
+                complete: true,
+                missing_chunks: Vec::new(),
+                precision: vectis_spatial::PRECISION_EXACT_BOX.to_string(),
+                hits: Vec::new(),
+            })
+        }
+    }
+
+    impl vectis_spatial::PhysicsWorld for DeterministicDropPhysicsWorld {
+        fn backend_info(&self) -> vectis_protocol::PhysicsBackendInfo {
+            vectis_protocol::PhysicsBackendInfo {
+                backend: vectis_protocol::PhysicsBackendKind::Jolt,
+                backend_name: "test-drop-world".to_string(),
+                backend_version: "1.0.0".to_string(),
+                double_precision: true,
+                deterministic_order: true,
+                notes: None,
+            }
+        }
+
+        fn create_body(
+            &mut self,
+            desc: &vectis_spatial::PhysicsBodyDesc,
+        ) -> Result<vectis_spatial::PhysicsBodyHandle, ProtocolError> {
+            desc.validate()?;
+            let handle = vectis_spatial::PhysicsBodyHandle(self.next_handle);
+            self.next_handle += 1;
+            let st = vectis_protocol::PhysicsBodyState {
+                body_kind: desc.spec.body_kind,
+                linear_velocity: desc
+                    .spec
+                    .initial_linear_velocity
+                    .unwrap_or(vectis_math::DVec3::ZERO),
+                angular_velocity: desc
+                    .spec
+                    .initial_angular_velocity
+                    .unwrap_or(vectis_math::DVec3::ZERO),
+                sleeping: false,
+                grounded: false,
+                contacts: Vec::new(),
+            };
+            self.bodies
+                .insert(desc.entity_id.clone(), (handle, desc.clone(), st));
+            Ok(handle)
+        }
+
+        fn remove_body(&mut self, entity_id: &str) -> Result<bool, ProtocolError> {
+            Ok(self.bodies.remove(entity_id).is_some())
+        }
+
+        fn step_fixed(
+            &mut self,
+            dt_seconds: f64,
+        ) -> Result<vectis_spatial::PhysicsStepSummary, ProtocolError> {
+            self.step += 1;
+            self.contacts.clear();
+            let statics: Vec<(String, vectis_math::Aabb64)> = self
+                .bodies
+                .iter()
+                .filter(|(_, (_, d, _))| {
+                    d.spec.body_kind == vectis_protocol::PhysicsBodyKind::Static
+                })
+                .map(|(id, (_, d, _))| {
+                    (
+                        id.clone(),
+                        vectis_math::Obb64::new(d.position, d.half_extents, d.rotation)
+                            .world_aabb(),
+                    )
+                })
+                .collect();
+
+            let mut active = 0usize;
+            for (id, (_, desc, st)) in &mut self.bodies {
+                if desc.spec.body_kind != vectis_protocol::PhysicsBodyKind::Dynamic {
+                    continue;
+                }
+                active += 1;
+                st.linear_velocity.y += self.gravity_y * dt_seconds;
+                desc.position = desc.position + st.linear_velocity.scale(dt_seconds);
+                st.grounded = false;
+                st.contacts.clear();
+                let aabb = vectis_math::Obb64::new(desc.position, desc.half_extents, desc.rotation)
+                    .world_aabb();
+                for (sid, saabb) in &statics {
+                    let horiz = aabb.max.x > saabb.min.x
+                        && aabb.min.x < saabb.max.x
+                        && aabb.max.z > saabb.min.z
+                        && aabb.min.z < saabb.max.z;
+                    if horiz && aabb.min.y <= saabb.max.y && aabb.max.y > saabb.min.y {
+                        let pen = saabb.max.y - aabb.min.y;
+                        desc.position.y += pen;
+                        if st.linear_velocity.y < 0.0 {
+                            st.linear_velocity.y = 0.0;
+                        }
+                        st.grounded = true;
+                        st.sleeping = st.linear_velocity.length() < 1e-6;
+                        st.contacts.push(sid.clone());
+                        self.contacts.push(vectis_protocol::PhysicsContact {
+                            entity_a: id.clone(),
+                            entity_b: sid.clone(),
+                            point: vectis_math::DVec3::new(
+                                desc.position.x,
+                                saabb.max.y,
+                                desc.position.z,
+                            ),
+                            normal: vectis_math::DVec3::UNIT_Y,
+                            penetration_depth: pen,
+                            normal_impulse: 0.0,
+                        });
+                    }
+                }
+            }
+            Ok(vectis_spatial::PhysicsStepSummary {
+                step_index: self.step,
+                body_count: self.bodies.len(),
+                active_dynamic_bodies: active,
+                contact_count: self.contacts.len(),
+            })
+        }
+
+        fn body_transform(&self, entity_id: &str) -> Option<vectis_spatial::PhysicsBodyTransform> {
+            let (_, d, _) = self.bodies.get(entity_id)?;
+            Some(vectis_spatial::PhysicsBodyTransform {
+                position: d.position,
+                rotation: d.rotation,
+                aabb: vectis_math::Obb64::new(d.position, d.half_extents, d.rotation).world_aabb(),
+            })
+        }
+
+        fn export_body_states(&self) -> Vec<vectis_spatial::PhysicsBodySnapshot> {
+            self.bodies
+                .iter()
+                .map(|(id, (h, _d, st))| vectis_spatial::PhysicsBodySnapshot {
+                    entity_id: id.clone(),
+                    handle: *h,
+                    transform: self.body_transform(id).unwrap(),
+                    state: st.clone(),
+                })
+                .collect()
+        }
+
+        fn export_dynamic_transforms(&self) -> Vec<(String, vectis_spatial::PhysicsBodyTransform)> {
+            self.bodies
+                .iter()
+                .filter(|(_, (_, d, _))| {
+                    d.spec.body_kind == vectis_protocol::PhysicsBodyKind::Dynamic
+                })
+                .map(|(id, _)| (id.clone(), self.body_transform(id).unwrap()))
+                .collect()
+        }
+
+        fn export_contacts(&self) -> Vec<vectis_protocol::PhysicsContact> {
+            self.contacts.clone()
+        }
+
+        fn raycast(
+            &self,
+            _origin: vectis_math::DVec3,
+            _direction: vectis_math::DVec3,
+            _max_distance: f64,
+        ) -> Result<Vec<vectis_spatial::PhysicsRaycastHit>, ProtocolError> {
+            Ok(Vec::new())
+        }
+
+        fn release(&mut self) {
+            self.bodies.clear();
+            self.contacts.clear();
+        }
+    }
+
+    fn test_drop_factory(
+        cfg: &vectis_protocol::PhysicsConfig,
+    ) -> Result<Box<dyn vectis_spatial::PhysicsWorld>, ProtocolError> {
+        Ok(Box::new(DeterministicDropPhysicsWorld {
+            gravity_y: cfg.gravity[1],
+            step: 0,
+            next_handle: 1,
+            bodies: BTreeMap::new(),
+            contacts: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn worker_m12_physics_disabled_unavailable_and_frozen_snapshots_0_15_180() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("vectis_worker_m12_{}_{stamp}", std::process::id()));
+        let build_dir = root.join("build");
+        let snap_root = root.join("snaps");
+        fs::create_dir_all(&snap_root).unwrap();
+
+        let built = vectis_baker::build_world(&vectis_protocol::WorldBuildRequest {
+            world_file: manifest_dir.join("../../examples/physics_box/world.vworld"),
+            build_dir: build_dir.clone(),
+            full_rebake: false,
+            compile_shaders: false,
+        })
+        .expect("bake physics_box");
+
+        let make_req = |tick: u64, physics: vectis_protocol::PhysicsConfig| ReplayInput {
+            session: SessionRunRequest {
+                build_dir: build_dir.clone(),
+                world_revision: Some(built.world_revision.clone()),
+                snapshot_root: snap_root.clone(),
+                mode: vectis_protocol::RunMode::Replay,
+                seed: 42,
+                target_tick: tick,
+                weather: Default::default(),
+                rendering: Default::default(),
+                physics,
+                load_chunks: None,
+                allow_backfill: false,
+                adapter: vectis_protocol::AdapterSelection::Warp,
+                enable_debug_layer: false,
+                enable_gbv: false,
+                shader_dir: None,
+                views: Vec::new(),
+                spatial_query: None,
+                hold_before_publish_ready_file: None,
+                hold_before_publish_ms: 0,
+            },
+            stream: None,
+            retention_secs: None,
+        };
+
+        // 1. Physics OFF (default): exact V0.2 hash, no physics_backend or entity_physics.
+        let off_rep = execute_session_run(
+            "run-off",
+            &make_req(180, vectis_protocol::PhysicsConfig::default()),
+            None,
+            None,
+        )
+        .expect("physics off run");
+        assert!(off_rep.snapshot.timings_ms.physics_backend.is_none());
+        assert!(off_rep.snapshot.timings_ms.entity_physics.is_empty());
+        let off_box = off_rep
+            .snapshot
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "falling_box")
+            .unwrap();
+        assert_eq!(off_box.position.y, 2.5);
+
+        // 2. Default factory with Jolt requested: real Jolt succeeds when `feature = "jolt"`,
+        // and cleanly returns `PhysicsBackendUnavailable` under `--no-default-features`.
+        let jolt_cfg = vectis_protocol::PhysicsConfig {
+            enabled: true,
+            backend: vectis_protocol::PhysicsBackendKind::Jolt,
+            ..Default::default()
+        };
+        #[cfg(not(feature = "jolt"))]
+        {
+            let err =
+                execute_session_run("run-unavail", &make_req(10, jolt_cfg.clone()), None, None)
+                    .unwrap_err();
+            assert_eq!(err.code, ErrorCode::PhysicsBackendUnavailable);
+            assert!(matches!(
+                err.physics_diagnostic.as_deref(),
+                Some(vectis_protocol::PhysicsDiagnostic::BackendUnavailable { .. })
+            ));
+        }
+        #[cfg(feature = "jolt")]
+        {
+            let real = execute_session_run(
+                "run-jolt-smoke",
+                &make_req(10, jolt_cfg.clone()),
+                None,
+                None,
+            )
+            .expect("real Jolt backend succeeds");
+            assert_eq!(
+                real.snapshot
+                    .timings_ms
+                    .physics_backend
+                    .as_ref()
+                    .unwrap()
+                    .backend,
+                vectis_protocol::PhysicsBackendKind::Jolt
+            );
+        }
+
+        // 3. Frozen snapshots at ticks 0, 15, and 180 using injected deterministic PhysicsWorld.
+        let rep0 = execute_session_run_with_factory(
+            "run-t0",
+            &make_req(0, jolt_cfg.clone()),
+            None,
+            None,
+            None,
+            test_drop_factory,
+        )
+        .expect("tick 0");
+        let rep15 = execute_session_run_with_factory(
+            "run-t15",
+            &make_req(15, jolt_cfg.clone()),
+            None,
+            None,
+            None,
+            test_drop_factory,
+        )
+        .expect("tick 15");
+        let rep180 = execute_session_run_with_factory(
+            "run-t180",
+            &make_req(180, jolt_cfg),
+            None,
+            None,
+            None,
+            test_drop_factory,
+        )
+        .expect("tick 180");
+
+        // Re-read published frozen snapshots from disk independently (as post-Worker queries do).
+        let s0 = vectis_supervisor::load_snapshot(&snap_root, &rep0.snapshot.snapshot_id).unwrap();
+        let s15 =
+            vectis_supervisor::load_snapshot(&snap_root, &rep15.snapshot.snapshot_id).unwrap();
+        let s180 =
+            vectis_supervisor::load_snapshot(&snap_root, &rep180.snapshot.snapshot_id).unwrap();
+
+        let box0 = s0
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "falling_box")
+            .unwrap();
+        let box15 = s15
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "falling_box")
+            .unwrap();
+        let box180 = s180
+            .entities
+            .iter()
+            .find(|e| e.entity_id == "falling_box")
+            .unwrap();
+
+        assert!((box0.position.y - 2.5).abs() < 1e-12);
+        assert!(box15.position.y < 2.5 && box15.position.y > 0.5);
+        assert!((box180.aabb.min.y - 0.0).abs() <= 0.01);
+        let st180 = s180.entity_physics_state("falling_box").unwrap();
+        assert!(st180.linear_velocity.y.abs() <= 0.01);
+        assert!(st180.grounded);
+        assert_eq!(st180.contacts, vec!["static_floor".to_string()]);
+        assert_ne!(s0.logic_hash, s15.logic_hash);
+        assert_ne!(s15.logic_hash, s180.logic_hash);
+
+        // Raycast downward at tick 15 vs tick 180 hits SAME EntityId at DIFFERENT heights!
+        let down_ray = vectis_protocol::SpatialQueryKind::Raycast {
+            origin: vectis_math::DVec3::new(32.0, 10.0, 32.0),
+            direction: vectis_math::DVec3::new(0.0, -1.0, 0.0),
+            max_distance: 20.0,
+        };
+        let q15 =
+            vectis_supervisor::query_snapshot_spatial(&vectis_protocol::SpatialQueryRequest {
+                snapshot_root: snap_root.clone(),
+                snapshot_id: s15.snapshot_id.clone(),
+                query: down_ray.clone(),
+            })
+            .unwrap();
+        let q180 =
+            vectis_supervisor::query_snapshot_spatial(&vectis_protocol::SpatialQueryRequest {
+                snapshot_root: snap_root.clone(),
+                snapshot_id: s180.snapshot_id.clone(),
+                query: down_ray,
+            })
+            .unwrap();
+        assert_eq!(q15.hits[0].entity_a, "falling_box");
+        assert_eq!(q180.hits[0].entity_a, "falling_box");
+        assert!(
+            q180.hits[0].ray_distance.unwrap() > q15.hits[0].ray_distance.unwrap() + 0.5,
+            "landed box at tick 180 must be lower than mid-air box at tick 15"
+        );
+
+        // Runtime state, initial authored params, and KDL source provenance are independently queryable!
+        let inspected = vectis_supervisor::inspect_snapshot(&vectis_protocol::InspectRequest {
+            snapshot_root: snap_root.clone(),
+            snapshot_id: s180.snapshot_id.clone(),
+            entity_id: Some("falling_box".to_string()),
+            chunk: None,
+            include_world_globals: false,
+        })
+        .unwrap();
+        assert_eq!(inspected.entities.len(), 1);
+        let ie = &inspected.entities[0];
+        assert_eq!(ie.initial_params.as_ref().unwrap().position.y, 2.5);
+        assert!((ie.physics_state.as_ref().unwrap().linear_velocity.y).abs() <= 0.01);
+        assert!(ie.physics_state.as_ref().unwrap().grounded);
+        let mass_field = ie
+            .fields
+            .iter()
+            .find(|f| f.field_path == "physics.mass")
+            .expect("physics.mass field");
+        assert_eq!(mass_field.value, serde_json::json!(10.0));
+        assert_eq!(
+            mass_field.provenance.as_ref().unwrap().layer,
+            "base_physics"
+        );
+        let pos_y_field = ie
+            .fields
+            .iter()
+            .find(|f| f.field_path == "position.y")
+            .expect("position.y field");
+        // Runtime position is ~0.5 while initial_params.position.y is 2.5 and provenance points to base_physics!
+        assert!((pos_y_field.value.as_f64().unwrap() - 0.5).abs() <= 0.01);
+        assert_eq!(
+            pos_y_field.provenance.as_ref().unwrap().layer,
+            "base_physics"
+        );
+
+        // 4. M13 physics_ramp baked + frozen snapshot preserves rotations and rejects outer-AABB corner ray!
+        let ramp_build = root.join("build_ramp");
+        let ramp_built = vectis_baker::build_world(&vectis_protocol::WorldBuildRequest {
+            world_file: manifest_dir.join("../../examples/physics_ramp/world.vworld"),
+            build_dir: ramp_build.clone(),
+            full_rebake: false,
+            compile_shaders: false,
+        })
+        .expect("bake physics_ramp");
+        let ramp_req = ReplayInput {
+            session: SessionRunRequest {
+                build_dir: ramp_build,
+                world_revision: Some(ramp_built.world_revision),
+                snapshot_root: snap_root.clone(),
+                mode: vectis_protocol::RunMode::Replay,
+                seed: 42,
+                target_tick: 0,
+                weather: Default::default(),
+                rendering: Default::default(),
+                physics: vectis_protocol::PhysicsConfig::default(),
+                load_chunks: None,
+                allow_backfill: false,
+                adapter: vectis_protocol::AdapterSelection::Warp,
+                enable_debug_layer: false,
+                enable_gbv: false,
+                shader_dir: None,
+                views: Vec::new(),
+                spatial_query: None,
+                hold_before_publish_ready_file: None,
+                hold_before_publish_ms: 0,
+            },
+            stream: None,
+            retention_secs: None,
+        };
+        let ramp_rep = execute_session_run("run-ramp", &ramp_req, None, None).expect("ramp snap");
+        assert!(ramp_rep.snapshot.has_non_identity_rotations());
+        let corner_ray =
+            vectis_supervisor::query_snapshot_spatial(&vectis_protocol::SpatialQueryRequest {
+                snapshot_root: snap_root,
+                snapshot_id: ramp_rep.snapshot.snapshot_id,
+                query: vectis_protocol::SpatialQueryKind::Raycast {
+                    origin: vectis_math::DVec3::new(45.2, 5.0, 33.2),
+                    direction: vectis_math::DVec3::new(0.0, -1.0, 0.0),
+                    max_distance: 10.0,
+                },
+            })
+            .unwrap();
+        assert!(
+            !corner_ray
+                .hits
+                .iter()
+                .any(|h| h.entity_a == "rotated_marker"),
+            "ray through rotated_marker's outer AABB corner must NOT hit rotated_marker: {:?}",
+            corner_ray.hits
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

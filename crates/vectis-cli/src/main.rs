@@ -3,7 +3,15 @@
 
 #[cfg(windows)]
 mod bench;
+#[cfg(windows)]
+mod bench_drive;
 mod city;
+#[cfg(windows)]
+mod demo_v03;
+#[cfg(windows)]
+mod drive;
+#[cfg(windows)]
+mod drive_sim;
 #[cfg(windows)]
 mod flight;
 #[cfg(windows)]
@@ -108,6 +116,49 @@ impl Appearance {
     }
 }
 
+#[derive(Debug, Clone, clap::Args, serde::Serialize)]
+struct PhysicsArgs {
+    /// Enable fixed-step rigid-body physics simulation (disabled by default).
+    #[arg(long)]
+    physics: bool,
+    /// Physics backend implementation (`disabled` or `jolt`). Defaults to `jolt` when `--physics` is set.
+    #[arg(long, value_parser = ["disabled", "jolt"])]
+    physics_backend: Option<String>,
+    /// Fixed physics step rate in Hz.
+    #[arg(long, default_value_t = vectis_protocol::DEFAULT_PHYSICS_FIXED_DT_HZ, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    physics_hz: u32,
+    /// Fixed substeps per simulation tick.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=32))]
+    physics_substeps: u32,
+}
+
+impl PhysicsArgs {
+    fn config(&self) -> Result<vectis_protocol::PhysicsConfig, ProtocolError> {
+        let backend = match self.physics_backend.as_deref() {
+            Some("disabled") => vectis_protocol::PhysicsBackendKind::Disabled,
+            Some("jolt") => vectis_protocol::PhysicsBackendKind::Jolt,
+            None if self.physics => vectis_protocol::PhysicsBackendKind::Jolt,
+            None => vectis_protocol::PhysicsBackendKind::Disabled,
+            Some(other) => {
+                return Err(ProtocolError::invalid_physics_params(
+                    None,
+                    "physics.backend",
+                    format!("unsupported physics backend '{other}'"),
+                ));
+            }
+        };
+        let cfg = vectis_protocol::PhysicsConfig {
+            enabled: self.physics,
+            backend,
+            fixed_dt_hz: self.physics_hz,
+            substeps: self.physics_substeps,
+            ..Default::default()
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "vectis", version, about = "Vectis AI-First 3D Engine CLI")]
 struct Cli {
@@ -176,6 +227,15 @@ enum Commands {
     /// Generate or stream a reproducible glTF city.
     #[command(subcommand)]
     City(city::City),
+    /// Open the interactive V0.3 driving, character, and ragdoll viewport.
+    #[cfg(windows)]
+    Drive(drive::DriveArgs),
+    /// Run the clean-launch headless V0.3 end-to-end demo (M15 + M16 + M18 + M13 capture).
+    #[cfg(windows)]
+    DemoV03(demo_v03::DemoV03Args),
+    /// Benchmark 1080p/1440p driving performance with `--physics off` vs `--physics on`.
+    #[cfg(windows)]
+    BenchDrive(bench_drive::BenchDriveArgs),
     /// Enumerate DXGI adapters and discovered DXC compiler version.
     ListAdapters {
         #[arg(long)]
@@ -218,6 +278,8 @@ enum Commands {
     Run {
         #[command(flatten)]
         appearance: Appearance,
+        #[command(flatten)]
+        physics: PhysicsArgs,
         #[arg(long)]
         build_dir: PathBuf,
         #[arg(long)]
@@ -430,6 +492,18 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
             return invoke_tool("vectis_camera_capture", args);
         }
         Some(Commands::City(cmd)) => return city::execute(cmd, &cli),
+        #[cfg(windows)]
+        Some(Commands::Drive(args)) => {
+            return drive::execute(&cli, args).map_err(vectis_rhi_dx12::city::protocol_error);
+        }
+        #[cfg(windows)]
+        Some(Commands::DemoV03(args)) => {
+            return demo_v03::execute(&cli, args).map_err(vectis_rhi_dx12::city::protocol_error);
+        }
+        #[cfg(windows)]
+        Some(Commands::BenchDrive(args)) => {
+            return bench_drive::execute(&cli, args).map_err(vectis_rhi_dx12::city::protocol_error);
+        }
         Some(Commands::Validate { world }) => {
             let report = validate_world(world);
             if cli.json {
@@ -773,6 +847,7 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
         }
         Some(Commands::Run {
             appearance,
+            physics,
             build_dir,
             snapshot_root,
             revision,
@@ -816,10 +891,12 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                         .collect::<Result<_,_>>()?},
                 }]
             };
+            let physics_cfg = physics.config()?;
             let run_id = supervisor.next_run_id("cli-run");
             let mut request = Box::new(SessionRunRequest {
                     weather: appearance.weather.settings(),
                     rendering: appearance.options(),
+                    physics: physics_cfg,
                     build_dir,
                     world_revision: revision,
                     snapshot_root,
@@ -873,6 +950,16 @@ fn run(cli: Cli) -> Result<(), ProtocolError> {
                 println!("Hash     : {}", s.logic_hash);
                 println!("Chunks   : {:?}", s.resident_chunks);
                 println!("Entities : {}", s.entities.len());
+                if s.timings_ms.physics.enabled || s.has_physics_state() {
+                    println!(
+                        "Physics  : enabled={} backend={} bodies={} contacts={} stalled={:?}",
+                        s.timings_ms.physics.enabled,
+                        s.timings_ms.physics.backend,
+                        s.timings_ms.entity_physics.len(),
+                        s.timings_ms.physics_contacts.len(),
+                        s.timings_ms.physics_stalled_chunks
+                    );
+                }
                 for v in &s.views {
                     println!(
                         "View     : {} ({}x{}) mapping={:?}",
@@ -1044,5 +1131,214 @@ fn main() -> ExitCode {
             }
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_run_physics_flags_default_off_and_parse_overrides() {
+        let off = Cli::try_parse_from([
+            "vectis",
+            "run",
+            "--build-dir",
+            "build",
+            "--snapshot-root",
+            "snaps",
+        ])
+        .expect("default run parses");
+        match off.command {
+            Some(Commands::Run { physics, .. }) => {
+                let cfg = physics.config().expect("default physics config valid");
+                assert!(!cfg.enabled);
+                assert_eq!(cfg.backend, vectis_protocol::PhysicsBackendKind::Disabled);
+                assert_eq!(cfg.fixed_dt_hz, 60);
+                assert_eq!(cfg.substeps, 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let on = Cli::try_parse_from([
+            "vectis",
+            "run",
+            "--build-dir",
+            "build",
+            "--snapshot-root",
+            "snaps",
+            "--physics",
+            "--physics-backend",
+            "jolt",
+            "--physics-hz",
+            "120",
+            "--physics-substeps",
+            "2",
+        ])
+        .expect("physics run parses");
+        match on.command {
+            Some(Commands::Run { physics, .. }) => {
+                let cfg = physics.config().expect("enabled physics config valid");
+                assert!(cfg.enabled);
+                assert_eq!(cfg.backend, vectis_protocol::PhysicsBackendKind::Jolt);
+                assert_eq!(cfg.fixed_dt_hz, 120);
+                assert_eq!(cfg.substeps, 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let invalid = Cli::try_parse_from([
+            "vectis",
+            "run",
+            "--build-dir",
+            "build",
+            "--snapshot-root",
+            "snaps",
+            "--physics",
+            "--physics-backend",
+            "disabled",
+        ])
+        .expect("cli parses combination");
+        match invalid.command {
+            Some(Commands::Run { physics, .. }) => {
+                let err = physics.config().expect_err("enabled+disabled must fail");
+                assert_eq!(err.code, ErrorCode::InvalidPhysicsParams);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cli_v03_drive_demo_and_bench_subcommands_parse() {
+        let drive_cli = Cli::try_parse_from([
+            "vectis",
+            "drive",
+            "--world",
+            "examples/driving_city/world.vworld",
+            "--replay",
+            "--physical-sky",
+            "--shadows",
+            "--smoke-frames",
+            "60",
+            "--hidden",
+        ])
+        .expect("vectis drive parses");
+        assert!(matches!(drive_cli.command, Some(Commands::Drive(_))));
+
+        let demo_cli = Cli::try_parse_from([
+            "vectis",
+            "demo-v03",
+            "--out",
+            "out/test-demo",
+            "--width",
+            "1280",
+            "--height",
+            "720",
+        ])
+        .expect("vectis demo-v03 parses");
+        assert!(matches!(demo_cli.command, Some(Commands::DemoV03(_))));
+
+        let bench_off = Cli::try_parse_from([
+            "vectis",
+            "--no-debug-layer",
+            "--adapter-luid",
+            "00000000:02b8c556",
+            "bench-drive",
+            "--out",
+            "out/test-bench",
+            "--width",
+            "2560",
+            "--height",
+            "1440",
+            "--frames",
+            "1001",
+            "--physics",
+            "off",
+        ])
+        .expect("vectis bench-drive off parses");
+        match bench_off.command {
+            Some(Commands::BenchDrive(args)) => {
+                assert_eq!(args.physics, bench_drive::DrivePhysicsMode::Off);
+                assert_eq!(args.width, 2560);
+                assert_eq!(args.height, 1440);
+                assert_eq!(args.frames, 1001);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v03_drive_track_loads_and_covers_all_1170_ticks() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let track_path =
+            manifest_dir.join("../../examples/driving_city/tracks/v03_drive_track.json");
+        let track =
+            drive_sim::DriveTrackFile::load(&track_path).expect("load v03_drive_track.json");
+        assert_eq!(track.total_ticks, 1170);
+        assert_eq!(track.fixed_dt_hz, 60);
+        assert_eq!(track.vehicle_entity_id, "sedan_01");
+        assert_eq!(track.segment_name_at_tick(0), "settle");
+        assert_eq!(
+            track.segment_name_at_tick(800),
+            "turn_onto_south_avenue_crossing_256"
+        );
+        assert_eq!(
+            track.segment_name_at_tick(1169),
+            "emergency_brake_full_stop"
+        );
+    }
+
+    #[cfg(all(windows, not(feature = "jolt")))]
+    #[test]
+    fn v03_jolt_commands_return_backend_unavailable_without_jolt_feature() {
+        let cli = Cli::try_parse_from([
+            "vectis",
+            "--no-debug-layer",
+            "--adapter-luid",
+            "00000000:02b8c556",
+            "demo-v03",
+            "--out",
+            "out/unused",
+        ])
+        .unwrap();
+        let Some(Commands::DemoV03(args)) = &cli.command else {
+            panic!("expected DemoV03");
+        };
+        let err = vectis_rhi_dx12::city::protocol_error(
+            demo_v03::execute(&cli, args).expect_err("demo-v03 must fail without jolt feature"),
+        );
+        assert_eq!(err.code, ErrorCode::PhysicsBackendUnavailable);
+    }
+
+    #[cfg(all(windows, feature = "jolt"))]
+    #[test]
+    fn v03_drive_sim_spawns_driver_on_ground_and_handles_seat_and_curb_offset() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let world_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/driving_city/world.vworld");
+        let manifest = gpu::bake(&world_file, tmp.path()).expect("bake driving_city");
+        let instances =
+            drive_sim::load_baked_instances(tmp.path(), &manifest).expect("load instances");
+        let mut sim =
+            drive_sim::DriveSim::from_baked(manifest, instances).expect("create DriveSim");
+        let c0 = sim.character_state().expect("character state");
+        assert!(
+            c0.position[1].abs() <= 0.02,
+            "driver_01 foot must spawn on y=0.0 road, got y={:.3}",
+            c0.position[1]
+        );
+        let init_bodies = sim.world.jolt_live_body_count();
+        sim.enter_vehicle().expect("enter sedan_01");
+        assert!(sim.is_seated());
+        assert_eq!(sim.world.jolt_live_body_count(), init_bodies - 1);
+        let exited = sim.exit_vehicle([-1.75, 0.0, 0.0]).expect("exit sedan_01");
+        assert!(
+            exited.position[1] <= 0.04,
+            "driver_01 must exit onto y=0.0 road, got y={:.3}",
+            exited.position[1]
+        );
+        assert_eq!(sim.world.jolt_live_body_count(), init_bodies);
     }
 }

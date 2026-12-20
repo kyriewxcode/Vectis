@@ -1,8 +1,11 @@
 //! Immutable bindless meshlet pages. A slot holds every referenced page until
 //! its direct queue fence completes, including pages evicted in later frames.
 use super::*;
-use std::cell::RefCell;
-use std::sync::{mpsc, Arc};
+use std::cell::{Cell, RefCell};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc, Arc,
+};
 use std::thread;
 
 const PAGE_BYTES: u64 = 65536;
@@ -10,9 +13,62 @@ const CLUSTER_BYTES: usize = 4096;
 
 pub use vectis_render::metrics::MeshStats;
 
+/// One meshlet page fetch request issued by the city renderer for a pluggable [`MeshPageSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshPageRequest {
+    pub page_hash: String,
+    pub path: PathBuf,
+    pub generation: u64,
+    pub priority: i32,
+}
+
+/// One GPU-readable meshlet page returned by a [`MeshPageSource`].
+pub struct MeshPageLoaded {
+    pub resource: ID3D12Resource,
+    pub clusters: u32,
+    pub aligned_bytes: u64,
+    /// Optional opaque lease identifier returned to [`MeshPageSource::retire_page`]
+    /// when this page is evicted or dropped.
+    pub lease_id: Option<u64>,
+}
+
+/// Result batch returned by [`MeshPageSource::fetch_pages`] in exact request order.
+pub struct MeshPageBatch {
+    pub pages: Vec<MeshPageLoaded>,
+    /// If present, the graphics queue executes `Wait(&fence, value)` before executing
+    /// any command list consuming pages from this batch.
+    pub storage_fence: Option<(ID3D12Fence, u64)>,
+}
+
+/// Pluggable meshlet page storage source (M17: loose files, VMPK packs, DirectStorage,
+/// CPU/GPU decompression, and pooled placed heaps).
+pub trait MeshPageSource {
+    /// Fetch all `requests` into GPU-readable buffers in exact request order.
+    fn fetch_pages(
+        &mut self,
+        device: &ID3D12Device,
+        requests: &[MeshPageRequest],
+    ) -> Result<MeshPageBatch>;
+
+    /// Enqueue an evicted page's `lease_id` for deferred retirement after `graphics_fence`.
+    fn retire_page(&mut self, lease_id: u64, graphics_fence: u64) {
+        let _ = (lease_id, graphics_fence);
+    }
+
+    /// Reclaim retired page leases whose graphics fence (`<= completed_graphics_fence`)
+    /// and internal storage fence have both completed. Returns reclaimed bytes.
+    fn collect_retired(&mut self, completed_graphics_fence: u64) -> Result<u64> {
+        let _ = completed_graphics_fence;
+        Ok(0)
+    }
+}
+
 struct Page {
     resource: ID3D12Resource,
     clusters: u32,
+    aligned_bytes: u64,
+    lease_id: Option<u64>,
+    last_graphics_fence: AtomicU64,
 }
 
 fn load(d: &ID3D12Device, root: &Path, hash: &str) -> Result<Page> {
@@ -50,6 +106,9 @@ fn load(d: &ID3D12Device, root: &Path, hash: &str) -> Result<Page> {
     Ok(Page {
         resource,
         clusters: (data.len() / CLUSTER_BYTES) as u32,
+        aligned_bytes: PAGE_BYTES,
+        lease_id: None,
+        last_graphics_fence: AtomicU64::new(0),
     })
 }
 
@@ -122,6 +181,8 @@ pub(super) struct Cache {
     seen: RefCell<BTreeSet<(usize, usize)>>,
     readers: RefCell<Vec<Reader>>,
     tables: RefCell<Vec<Arc<Table>>>,
+    generation: Cell<u64>,
+    pending_storage_wait: RefCell<Option<(ID3D12Fence, u64)>>,
 }
 
 impl Renderer {
@@ -131,30 +192,89 @@ impl Renderer {
         self.targets
             .as_ref()
             .and_then(|t| t.mesh.as_ref())
-            .map_or(0, |cache| cache.pages.borrow().len() as u64 * PAGE_BYTES)
+            .map_or(0, |cache| {
+                cache
+                    .pages
+                    .borrow()
+                    .values()
+                    .map(|p| p.aligned_bytes)
+                    .sum::<u64>()
+            })
+    }
+
+    /// Install a pluggable M17 meshlet page source (e.g. VMPK / DirectStorage / placed heap).
+    /// Flushes and retires any cached pages from the previous source first.
+    pub fn set_mesh_page_source(&mut self, source: Box<dyn MeshPageSource>) -> Result<()> {
+        self.flush()?;
+        self.evict_all_mesh_pages()?;
+        self.mesh_source = Some(source);
+        Ok(())
+    }
+
+    /// Revert to the default V0.2 loose `.vpage` file reader, retiring any cached custom leases.
+    pub fn clear_mesh_page_source(&mut self) -> Result<()> {
+        self.flush()?;
+        self.evict_all_mesh_pages()?;
+        self.mesh_source = None;
+        Ok(())
+    }
+
+    pub(super) fn evict_all_mesh_pages(&mut self) -> Result<()> {
+        let completed = self.completed();
+        if let Some(cache) = self.targets.as_mut().and_then(|t| t.mesh.as_mut()) {
+            cache.evict_all(self.mesh_source.as_deref_mut(), completed)?;
+        } else if let Some(source) = self.mesh_source.as_deref_mut() {
+            let _ = source.collect_retired(completed)?;
+        }
+        Ok(())
     }
 
     pub(super) fn collect_mesh(&mut self) {
-        if !self.storage.records.is_empty() {
-            return;
+        let completed = self.completed();
+        if self.storage.records.is_empty() {
+            if let Some(cache) = self.targets.as_mut().and_then(|t| t.mesh.as_mut()) {
+                cache.tables.get_mut().clear();
+                // A pending slot keeps its descriptor and backing allocation until
+                // resolve_oldest has observed the corresponding queue fence.
+                let mut retired = Vec::new();
+                cache.pages.get_mut().retain(|_, p| {
+                    if Arc::strong_count(p) > 1 {
+                        true
+                    } else {
+                        if let Some(id) = p.lease_id {
+                            retired.push((id, p.last_graphics_fence.load(Ordering::Relaxed)));
+                        }
+                        false
+                    }
+                });
+                if let Some(source) = self.mesh_source.as_deref_mut() {
+                    for (id, fence) in retired {
+                        source.retire_page(id, fence);
+                    }
+                }
+            }
         }
-        if let Some(cache) = self.targets.as_mut().and_then(|t| t.mesh.as_mut()) {
-            cache.tables.get_mut().clear();
-            // A pending slot keeps its descriptor and backing allocation until
-            // resolve_oldest has observed the corresponding queue fence.
-            cache
-                .pages
-                .get_mut()
-                .retain(|_, p| Arc::strong_count(p) > 1);
+        if let Some(source) = self.mesh_source.as_deref_mut() {
+            let _ = source.collect_retired(completed);
         }
     }
 }
 
 pub(super) struct Flight {
     table: Arc<Table>,
-    _pinned: Vec<Arc<Page>>,
+    pinned: Vec<Arc<Page>>,
+    pub storage_fence: Option<(ID3D12Fence, u64)>,
     pub fallback: BTreeSet<u32>,
     pub stats: MeshStats,
+}
+
+impl Flight {
+    pub fn mark_submitted(&self, graphics_fence: u64) {
+        for page in &self.pinned {
+            page.last_graphics_fence
+                .fetch_max(graphics_fence, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Cache {
@@ -223,12 +343,37 @@ impl Cache {
         Ok(table)
     }
 
+    pub fn clear_storage_wait(&self) {
+        *self.pending_storage_wait.borrow_mut() = None;
+    }
+
+    pub fn evict_all(
+        &mut self,
+        source: Option<&mut (dyn MeshPageSource + 'static)>,
+        completed_graphics_fence: u64,
+    ) -> Result<()> {
+        self.tables.get_mut().clear();
+        *self.pending_storage_wait.get_mut() = None;
+        let drained = std::mem::take(self.pages.get_mut());
+        if let Some(src) = source {
+            for (_, page) in drained {
+                if let Some(id) = page.lease_id {
+                    src.retire_page(id, page.last_graphics_fence.load(Ordering::Relaxed));
+                }
+            }
+            let _ = src.collect_retired(completed_graphics_fence)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare(
         &self,
         d: &ID3D12Device,
         s: &Storage,
         v: &View,
         origins: &[[f32; 4]],
+        mut source: Option<&mut (dyn MeshPageSource + 'static)>,
+        completed_graphics_fence: u64,
     ) -> Result<Flight> {
         let f = v.validate()?;
         let directory = &s.library.mesh_pages;
@@ -295,22 +440,32 @@ impl Cache {
             }
         }
         let mut pages = self.pages.borrow_mut();
+        let mut evicted_leases = Vec::new();
         pages.retain(|&(key, _), page| {
             if wanted[key] {
                 return true;
             }
             if Arc::strong_count(page) > 1 {
-                stats.pending_bytes += PAGE_BYTES;
+                stats.pending_bytes += page.aligned_bytes;
                 true
             } else {
                 stats.evictions += 1;
+                if let Some(id) = page.lease_id {
+                    evicted_leases.push((id, page.last_graphics_fence.load(Ordering::Relaxed)));
+                }
                 false
             }
         });
+        if let Some(src) = source.as_mut() {
+            for (id, fence) in evicted_leases {
+                src.retire_page(id, fence);
+            }
+            let _ = src.collect_retired(completed_graphics_fence)?;
+        }
         // Reserve all in-flight bytes before issuing any concurrent reads.
         let mut missing = Vec::new();
         let mut quota = if v.capture { usize::MAX } else { 4 };
-        for key in selected {
+        for (rank, key) in selected.into_iter().enumerate() {
             for id in 0..directory[key].len() {
                 let address = (key, id);
                 if pages.contains_key(&address) {
@@ -323,7 +478,12 @@ impl Cache {
                     );
                     break;
                 }
-                missing.push(address);
+                let prio = if required[key] {
+                    i32::MAX
+                } else {
+                    (i32::MAX - 1).saturating_sub(rank as i32)
+                };
+                missing.push((address, prio));
                 if !required[key] {
                     quota -= 1;
                 }
@@ -339,9 +499,54 @@ impl Cache {
             })
             .collect();
         if !missing.is_empty() {
-            let loaded = self.fetch(d, s, &missing)?;
+            let (loaded, storage_fence) = if let Some(src) = source {
+                let gen = self.generation.get().wrapping_add(1);
+                self.generation.set(gen);
+                let root = s.library.root.join("shared/meshlets");
+                let reqs: Vec<MeshPageRequest> = missing
+                    .iter()
+                    .map(|&((key, id), priority)| {
+                        let page_hash = s.library.mesh_pages[key][id].clone();
+                        let path = root.join(format!("{page_hash}.vpage"));
+                        MeshPageRequest {
+                            page_hash,
+                            path,
+                            generation: gen,
+                            priority,
+                        }
+                    })
+                    .collect();
+                let batch = src.fetch_pages(d, &reqs)?;
+                ensure!(
+                    batch.pages.len() == reqs.len(),
+                    "MeshPageSource returned {} pages for {} requests",
+                    batch.pages.len(),
+                    reqs.len()
+                );
+                let mut out = Vec::with_capacity(batch.pages.len());
+                for p in batch.pages {
+                    ensure!(
+                        (1..=16).contains(&p.clusters) && p.aligned_bytes > 0,
+                        "invalid meshlet page metadata from MeshPageSource"
+                    );
+                    out.push(Page {
+                        resource: p.resource,
+                        clusters: p.clusters,
+                        aligned_bytes: p.aligned_bytes,
+                        lease_id: p.lease_id,
+                        last_graphics_fence: AtomicU64::new(0),
+                    });
+                }
+                (out, batch.storage_fence)
+            } else {
+                let addrs: Vec<_> = missing.iter().map(|&(addr, _)| addr).collect();
+                (self.fetch(d, s, &addrs)?, None)
+            };
+            if let Some(wait) = storage_fence {
+                *self.pending_storage_wait.borrow_mut() = Some(wait);
+            }
             let mut seen = self.seen.borrow_mut();
-            for ((key, id), page) in missing.into_iter().zip(loaded) {
+            for (((key, id), _), page) in missing.into_iter().zip(loaded) {
                 ensure!(
                     id + 1 == directory[key].len() || page.clusters == 16,
                     "short intermediate meshlet page"
@@ -391,10 +596,12 @@ impl Cache {
                 fallback.insert(key as u32);
             }
         }
-        stats.resident_bytes = pages.len() as u64 * PAGE_BYTES;
+        stats.resident_bytes = pages.values().map(|p| p.aligned_bytes).sum::<u64>();
+        let storage_fence = self.pending_storage_wait.borrow().clone();
         Ok(Flight {
             table: self.table(d, table)?,
-            _pinned: references,
+            pinned: references,
+            storage_fence,
             fallback,
             stats,
         })

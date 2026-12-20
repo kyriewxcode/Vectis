@@ -235,6 +235,25 @@ pub fn inspect(mut args: Value) -> Result<Value> {
     }
     let data = inspect_selected(&req, fields.as_ref())?;
     let mut value = encode(&data)?;
+    let telem_path = req
+        .snapshot_root
+        .join(&req.snapshot_id)
+        .join(crate::VEHICLE_TELEMETRY_FILE);
+    if telem_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&telem_path) {
+            if let Ok(Value::Object(telem_map)) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(entities) = value["entities"].as_array_mut() {
+                    for ent in entities {
+                        if let Some(eid) = ent["entity_id"].as_str() {
+                            if let Some(vt) = telem_map.get(eid) {
+                                ent["vehicle_telemetry"] = vt.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(id) = compare {
         req.snapshot_id = id.clone();
         let old = inspect_selected(&req, fields.as_ref())?;

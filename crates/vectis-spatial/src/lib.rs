@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vectis_math::{Aabb64, ChunkCoord, DVec3};
+use vectis_math::{Aabb64, ChunkCoord, DVec3, Obb64, Quat};
 use vectis_protocol::{
     ErrorCode, ProtocolError, SnapshotEntityRecord, SnapshotManifest, SpatialDependency,
     SpatialHit, SpatialQueryKind, SpatialQueryResult,
@@ -17,10 +17,16 @@ mod m2_ray_tests;
 mod m2_region_tests;
 #[cfg(test)]
 mod m2_tests;
+pub mod physics;
+
+pub use physics::{
+    DetailedRayHit, PhysicsBodyDesc, PhysicsBodyHandle, PhysicsBodySnapshot, PhysicsBodyTransform,
+    PhysicsRaycastHit, PhysicsStepSummary, PhysicsWorld,
+};
 
 pub const PRECISION_EXACT_BOX: &str = "exact_box";
 
-/// Stable spatial query backend boundary (M1 exact box -> M2 BVH).
+/// Stable spatial query backend boundary (M1 exact box -> M2 BVH -> M13 OBB).
 pub trait SpatialBackend {
     fn execute_query(
         &self,
@@ -30,13 +36,11 @@ pub trait SpatialBackend {
     ) -> Result<SpatialQueryResult, ProtocolError>;
 }
 
-/// Reserved physics backend trait for the planned Jolt evaluation.
-pub trait PhysicsWorld: SpatialBackend {
-    fn step_fixed(&mut self, dt_seconds: f64);
-}
-
 /// Pure-Rust exact-box spatial index over a frozen snapshot's loaded chunks,
 /// backed by a deterministic static f64 BVH built once in `from_snapshot`.
+///
+/// Entities with non-identity rotations are conservatively bounded by their rotated
+/// world AABB in the BVH and tested against exact [`Obb64`] raycast and 15-axis SAT overlap.
 pub struct ExactBoxSpatialIndex {
     chunk_size: f64,
     all_world_chunks: BTreeSet<ChunkCoord>,
@@ -45,9 +49,13 @@ pub struct ExactBoxSpatialIndex {
     metric_rays: bool,
     /// Deduplicated entities sorted strictly ascending by persistent `EntityId`.
     entities: Vec<SnapshotEntityRecord>,
+    /// Per-entity unit orientation quaternion (parallel to `entities`).
+    rotations: Vec<Quat>,
+    /// Per-entity conservative world AABB enclosing rotated OBBs (parallel to `entities`).
+    entity_bounds: Vec<Aabb64>,
     /// Lookup from persistent `EntityId` to dense index in `entities`.
     entity_indices: BTreeMap<String, usize>,
-    /// Shared static f64 BVH built once over `entities`.
+    /// Shared static f64 BVH built once over `entity_bounds`.
     bvh: bvh::Bvh64,
 }
 
@@ -72,12 +80,31 @@ impl ExactBoxSpatialIndex {
                 .or_insert_with(|| e.clone());
         }
         let entities: Vec<SnapshotEntityRecord> = dedup.into_values().collect();
+        let rotations: Vec<Quat> = entities
+            .iter()
+            .map(|e| snapshot.entity_quat(&e.entity_id))
+            .collect();
+        let entity_bounds: Vec<Aabb64> = entities
+            .iter()
+            .zip(&rotations)
+            .map(|(e, &rot)| {
+                if rot.is_identity() {
+                    e.aabb
+                } else {
+                    let obb_aabb = Obb64::new(e.position, e.half_extents, rot).world_aabb();
+                    Aabb64 {
+                        min: e.aabb.min.min(obb_aabb.min),
+                        max: e.aabb.max.max(obb_aabb.max),
+                    }
+                }
+            })
+            .collect();
         let entity_indices: BTreeMap<String, usize> = entities
             .iter()
             .enumerate()
             .map(|(idx, e)| (e.entity_id.clone(), idx))
             .collect();
-        let bvh = bvh::Bvh64::build(&entities);
+        let bvh = bvh::Bvh64::build_with_bounds(&entity_bounds);
         Self {
             chunk_size: snapshot.chunk_size,
             all_world_chunks: snapshot.all_world_chunks.iter().copied().collect(),
@@ -89,9 +116,42 @@ impl ExactBoxSpatialIndex {
                 .unwrap_or_default(),
             metric_rays: snapshot.timings_ms.spatial_dependencies.is_some(),
             entities,
+            rotations,
+            entity_bounds,
             entity_indices,
             bvh,
         }
+    }
+
+    /// Detailed raycast returning exact hit distance, world point, and outward world normal
+    /// for both axis-aligned and rotated OBB entities.
+    pub fn raycast_with_normals(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+    ) -> Result<Vec<DetailedRayHit>, ProtocolError> {
+        let dir = if self.metric_rays {
+            metric_direction(origin, direction, max_distance)?
+        } else {
+            validate_and_normalize_ray(direction, max_distance)?
+        };
+        let matches =
+            self.bvh
+                .query_ray_detailed(&self.entities, &self.rotations, origin, dir, max_distance);
+        Ok(matches
+            .into_iter()
+            .map(|(idx, hit)| {
+                let e = &self.entities[idx];
+                DetailedRayHit {
+                    entity_id: e.entity_id.clone(),
+                    distance: hit.t,
+                    point: hit.point,
+                    normal: hit.normal,
+                    aabb: self.entity_bounds[idx],
+                }
+            })
+            .collect())
     }
 
     pub fn hit_precision(&self, hit: &SpatialHit) -> &'static str {
@@ -121,7 +181,9 @@ impl ExactBoxSpatialIndex {
         region: Option<&Aabb64>,
         counter: &mut C,
     ) -> Vec<SpatialHit> {
-        let pairs = self.bvh.overlap_all_pairs(&self.entities, region, counter);
+        let pairs = self
+            .bvh
+            .overlap_all_pairs(&self.entities, &self.rotations, region, counter);
         let mut hits = Vec::with_capacity(pairs.len());
         for (lo, hi, ov) in pairs {
             let a = &self.entities[lo];
@@ -143,9 +205,9 @@ impl ExactBoxSpatialIndex {
         region: &Aabb64,
         counter: &mut C,
     ) -> Vec<SpatialHit> {
-        let matches = self
-            .bvh
-            .query_aabb_overlaps(&self.entities, region, None, counter);
+        let matches =
+            self.bvh
+                .query_aabb_overlaps(&self.entities, &self.rotations, region, None, counter);
         let mut hits = Vec::with_capacity(matches.len());
         for (idx, ov) in matches {
             let e = &self.entities[idx];
@@ -167,9 +229,13 @@ impl ExactBoxSpatialIndex {
         counter: &mut C,
     ) -> Vec<SpatialHit> {
         let target = &self.entities[target_idx];
-        let matches =
-            self.bvh
-                .query_aabb_overlaps(&self.entities, &target.aabb, Some(target_idx), counter);
+        let matches = self.bvh.query_aabb_overlaps(
+            &self.entities,
+            &self.rotations,
+            &self.entity_bounds[target_idx],
+            Some(target_idx),
+            counter,
+        );
         let mut hits = Vec::with_capacity(matches.len());
         for (idx, ov) in matches {
             let other = &self.entities[idx];
@@ -192,9 +258,14 @@ impl ExactBoxSpatialIndex {
         max_distance: f64,
         counter: &mut C,
     ) -> Vec<SpatialHit> {
-        let matches = self
-            .bvh
-            .query_ray(&self.entities, origin, dir, max_distance, counter);
+        let matches = self.bvh.query_ray(
+            &self.entities,
+            &self.rotations,
+            origin,
+            dir,
+            max_distance,
+            counter,
+        );
         let mut hits = Vec::with_capacity(matches.len());
         for (idx, dist) in matches {
             let e = &self.entities[idx];
@@ -654,6 +725,8 @@ mod tests {
             unresolved: Vec::new(),
             metric_rays: true,
             entities: Vec::new(),
+            rotations: Vec::new(),
+            entity_bounds: Vec::new(),
             entity_indices: BTreeMap::new(),
             bvh: bvh::Bvh64::build(&[]),
         };
@@ -766,5 +839,434 @@ mod tests {
         assert_eq!(res.hits.len(), 1);
         let ov = res.hits[0].overlap_extents.unwrap();
         assert!((ov.x - 0.5).abs() < 1e-12);
+    }
+
+    fn make_rotated_entity(
+        id: &str,
+        pos: DVec3,
+        ext: DVec3,
+        rot: Quat,
+    ) -> (SnapshotEntityRecord, [f64; 4]) {
+        let aabb = Obb64::new(pos, ext, rot).world_aabb();
+        let home = ChunkCoord::from_world_pos(pos, 256.0);
+        (
+            SnapshotEntityRecord {
+                entity_id: id.to_string(),
+                home_chunk: home,
+                intersected_chunks: aabb.intersected_chunks(256.0),
+                asset: "builtin:box".to_string(),
+                mesh_hash: "boxhash".to_string(),
+                position: pos,
+                half_extents: ext,
+                color: [0.9, 0.3, 0.1],
+                aabb,
+            },
+            rot.canonicalize().to_xyzw(),
+        )
+    }
+
+    #[test]
+    fn rotated_box_raycast_rejects_outer_aabb_corner_and_hits_obb_with_exact_normal() {
+        let rot45 = Quat::from_euler_deg(0.0, 45.0, 0.0);
+        let center = DVec3::new(32.0, 1.0, 32.0);
+        let ext = DVec3::new(1.0, 1.0, 1.0);
+        let (rot_box, rot_arr) = make_rotated_entity("rot_box", center, ext, rot45);
+
+        let mut snap = SnapshotManifest {
+            snapshot_id: "snap-obb-ray".to_string(),
+            world_revision: "rev-obb".to_string(),
+            run_id: "run-obb".to_string(),
+            mode: RunMode::Replay,
+            seed: 42,
+            tick: 10,
+            logic_hash: "obb".to_string(),
+            build_dir: PathBuf::from("build"),
+            chunk_size: 256.0,
+            all_world_chunks: vec![ChunkCoord::new(0, 0)],
+            resident_chunks: vec![ChunkCoord::new(0, 0)],
+            sun_angle_deg: [35.0, 55.0],
+            entities: vec![rot_box.clone()],
+            views: Vec::new(),
+            adapter: None,
+            dxc: None,
+            debug_layer_messages: Vec::new(),
+            timings_ms: SessionTimingsMs::default(),
+        };
+        snap.set_entity_rotation("rot_box", rot_arr);
+
+        // 1. Ray through the expanded outer AABB corner at (33.2, 5.0, 33.2) going down (-Y):
+        //    Hits enclosing AABB, MUST NOT hit the rotated OBB!
+        let corner_origin = DVec3::new(33.2, 5.0, 33.2);
+        let down = DVec3::new(0.0, -1.0, 0.0);
+        assert!(
+            rot_box
+                .aabb
+                .intersect_ray(corner_origin, down, 10.0)
+                .is_some(),
+            "sanity check: ray must hit outer AABB"
+        );
+        let miss = run_spatial_query(
+            &snap,
+            &SpatialQueryKind::Raycast {
+                origin: corner_origin,
+                direction: down,
+                max_distance: 10.0,
+            },
+        )
+        .unwrap();
+        assert!(
+            miss.hits.is_empty(),
+            "ray hitting only outer AABB corner of rotated box must NOT false-hit: {:?}",
+            miss.hits
+        );
+
+        // 2. Ray along -local_x directly into +local_x face: MUST hit at exact distance and normal!
+        let obb = snap.entity_obb(&rot_box);
+        let [ax, _, _] = obb.axes();
+        let hit_origin = center + ax.scale(6.0);
+        let hit_dir = ax.scale(-1.0);
+        let hit_res = run_spatial_query(
+            &snap,
+            &SpatialQueryKind::Raycast {
+                origin: hit_origin,
+                direction: hit_dir,
+                max_distance: 20.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(hit_res.hits.len(), 1);
+        assert_eq!(hit_res.hits[0].entity_a, "rot_box");
+        assert!((hit_res.hits[0].ray_distance.unwrap() - 5.0).abs() < 1e-12);
+
+        let index = ExactBoxSpatialIndex::for_queries(&snap);
+        let detailed = index
+            .raycast_with_normals(hit_origin, hit_dir, 20.0)
+            .unwrap();
+        assert_eq!(detailed.len(), 1);
+        assert!((detailed[0].distance - 5.0).abs() < 1e-12);
+        assert!((detailed[0].normal.x - ax.x).abs() < 1e-12);
+        assert!((detailed[0].normal.y - ax.y).abs() < 1e-12);
+        assert!((detailed[0].normal.z - ax.z).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rotated_box_region_and_overlap_queries_reject_outer_aabb_false_positives() {
+        let rot45 = Quat::from_euler_deg(0.0, 45.0, 0.0);
+        // Two 45-deg boxes whose enclosing world AABBs overlap, but OBBs are separated!
+        let (a, rot_a) = make_rotated_entity(
+            "rot_a",
+            DVec3::new(32.0, 1.0, 32.0),
+            DVec3::new(1.0, 1.0, 1.0),
+            rot45,
+        );
+        let (b_sep, rot_b_sep) = make_rotated_entity(
+            "rot_b_sep",
+            DVec3::new(33.5, 1.0, 33.5),
+            DVec3::new(1.0, 1.0, 1.0),
+            rot45,
+        );
+        // Third rotated box that genuinely overlaps rot_a.
+        let (c_ov, rot_c) = make_rotated_entity(
+            "rot_c_ov",
+            DVec3::new(33.2, 1.0, 33.2),
+            DVec3::new(1.0, 1.0, 1.0),
+            rot45,
+        );
+        assert!(
+            a.aabb.overlap_extents(&b_sep.aabb).is_some(),
+            "outer AABBs of rot_a and rot_b_sep must overlap"
+        );
+
+        let mut entities = vec![a.clone(), b_sep, c_ov];
+        // Add 32 distant filler boxes so the BVH has multiple internal levels.
+        for i in 0..32 {
+            let x = 80.0 + (i as f64) * 4.0;
+            entities.push(make_entity(&format!("filler_{i:02}"), x, 1.0, 1.0));
+        }
+
+        let mut snap = SnapshotManifest {
+            snapshot_id: "snap-obb-ov".to_string(),
+            world_revision: "rev-obb".to_string(),
+            run_id: "run-obb".to_string(),
+            mode: RunMode::Replay,
+            seed: 42,
+            tick: 10,
+            logic_hash: "obb-ov".to_string(),
+            build_dir: PathBuf::from("build"),
+            chunk_size: 256.0,
+            all_world_chunks: vec![ChunkCoord::new(0, 0)],
+            resident_chunks: vec![ChunkCoord::new(0, 0)],
+            sun_angle_deg: [35.0, 55.0],
+            entities,
+            views: Vec::new(),
+            adapter: None,
+            dxc: None,
+            debug_layer_messages: Vec::new(),
+            timings_ms: SessionTimingsMs::default(),
+        };
+        snap.set_entity_rotation("rot_a", rot_a);
+        snap.set_entity_rotation("rot_b_sep", rot_b_sep);
+        snap.set_entity_rotation("rot_c_ov", rot_c);
+
+        // Region placed strictly inside rot_a's outer AABB corner (33.15..33.35, 0.5..1.5, 33.15..33.35)
+        // misses rot_a's OBB (which is separated along (1,0,1))!
+        let corner_region = Aabb64 {
+            min: DVec3::new(33.15, 0.5, 33.15),
+            max: DVec3::new(33.35, 1.5, 33.35),
+        };
+        assert!(a.aabb.overlap_extents(&corner_region).is_some());
+        let reg_res = run_spatial_query(
+            &snap,
+            &SpatialQueryKind::Region {
+                region: corner_region,
+            },
+        )
+        .unwrap();
+        assert!(
+            !reg_res.hits.iter().any(|h| h.entity_a == "rot_a"),
+            "region hitting only rot_a's outer AABB corner must not report rot_a"
+        );
+
+        // OverlapEntity(rot_a) must report rot_c_ov but NOT rot_b_sep!
+        let ent_res = run_spatial_query(
+            &snap,
+            &SpatialQueryKind::OverlapEntity {
+                entity_id: "rot_a".to_string(),
+            },
+        )
+        .unwrap();
+        let neighbors: Vec<&str> = ent_res
+            .hits
+            .iter()
+            .filter_map(|h| h.entity_b.as_deref())
+            .collect();
+        assert_eq!(neighbors, vec!["rot_c_ov"]);
+
+        // OverlapAll must NOT contain (rot_a, rot_b_sep)!
+        let all_res =
+            run_spatial_query(&snap, &SpatialQueryKind::OverlapAll { region: None }).unwrap();
+        assert!(
+            !all_res.hits.iter().any(|h| {
+                (h.entity_a == "rot_a" && h.entity_b.as_deref() == Some("rot_b_sep"))
+                    || (h.entity_a == "rot_b_sep" && h.entity_b.as_deref() == Some("rot_a"))
+            }),
+            "OverlapAll must not false-hit separated rotated OBBs"
+        );
+        assert!(all_res
+            .hits
+            .iter()
+            .any(|h| h.entity_a == "rot_a" && h.entity_b.as_deref() == Some("rot_c_ov")));
+    }
+
+    #[test]
+    fn physics_world_trait_is_object_safe_and_validates_body_lifecycle() {
+        use vectis_protocol::{
+            EntityPhysicsSpec, PhysicsBackendInfo, PhysicsBackendKind, PhysicsBodyKind,
+            PhysicsBodyState, PhysicsContact,
+        };
+
+        struct MockPhysicsWorld {
+            next_handle: u64,
+            step: u64,
+            bodies: BTreeMap<String, (PhysicsBodyHandle, PhysicsBodyDesc, PhysicsBodyState)>,
+        }
+
+        impl SpatialBackend for MockPhysicsWorld {
+            fn execute_query(
+                &self,
+                snapshot_id: &str,
+                world_revision: &str,
+                _query: &SpatialQueryKind,
+            ) -> Result<SpatialQueryResult, ProtocolError> {
+                Ok(SpatialQueryResult {
+                    snapshot_id: snapshot_id.to_string(),
+                    world_revision: world_revision.to_string(),
+                    complete: true,
+                    missing_chunks: Vec::new(),
+                    precision: PRECISION_EXACT_BOX.to_string(),
+                    hits: Vec::new(),
+                })
+            }
+        }
+
+        impl PhysicsWorld for MockPhysicsWorld {
+            fn backend_info(&self) -> PhysicsBackendInfo {
+                PhysicsBackendInfo {
+                    backend: PhysicsBackendKind::Jolt,
+                    backend_name: "mock".to_string(),
+                    backend_version: "0.1.0".to_string(),
+                    double_precision: true,
+                    deterministic_order: true,
+                    notes: None,
+                }
+            }
+
+            fn create_body(
+                &mut self,
+                desc: &PhysicsBodyDesc,
+            ) -> Result<PhysicsBodyHandle, ProtocolError> {
+                desc.validate()?;
+                let handle = PhysicsBodyHandle(self.next_handle);
+                self.next_handle += 1;
+                let st = PhysicsBodyState {
+                    body_kind: desc.spec.body_kind,
+                    ..Default::default()
+                };
+                self.bodies
+                    .insert(desc.entity_id.clone(), (handle, desc.clone(), st));
+                Ok(handle)
+            }
+
+            fn remove_body(&mut self, entity_id: &str) -> Result<bool, ProtocolError> {
+                Ok(self.bodies.remove(entity_id).is_some())
+            }
+
+            fn step_fixed(&mut self, dt_seconds: f64) -> Result<PhysicsStepSummary, ProtocolError> {
+                if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+                    return Err(ProtocolError::invalid_physics_params(
+                        None,
+                        "dt_seconds",
+                        "must be positive finite",
+                    ));
+                }
+                self.step += 1;
+                let mut active = 0;
+                for (_, desc, st) in self.bodies.values_mut() {
+                    if desc.spec.body_kind == PhysicsBodyKind::Dynamic {
+                        st.linear_velocity.y -= 9.81 * dt_seconds;
+                        desc.position.y += st.linear_velocity.y * dt_seconds;
+                        active += 1;
+                    }
+                }
+                Ok(PhysicsStepSummary {
+                    step_index: self.step,
+                    body_count: self.bodies.len(),
+                    active_dynamic_bodies: active,
+                    contact_count: 0,
+                })
+            }
+
+            fn body_transform(&self, entity_id: &str) -> Option<PhysicsBodyTransform> {
+                let (_, desc, _) = self.bodies.get(entity_id)?;
+                let aabb = Obb64::new(desc.position, desc.half_extents, desc.rotation).world_aabb();
+                Some(PhysicsBodyTransform {
+                    position: desc.position,
+                    rotation: desc.rotation,
+                    aabb,
+                })
+            }
+
+            fn export_body_states(&self) -> Vec<PhysicsBodySnapshot> {
+                self.bodies
+                    .iter()
+                    .map(|(id, (handle, _desc, st))| PhysicsBodySnapshot {
+                        entity_id: id.clone(),
+                        handle: *handle,
+                        transform: self.body_transform(id).unwrap(),
+                        state: st.clone(),
+                    })
+                    .collect()
+            }
+
+            fn export_dynamic_transforms(&self) -> Vec<(String, PhysicsBodyTransform)> {
+                self.bodies
+                    .iter()
+                    .filter(|(_, (_, desc, _))| desc.spec.body_kind == PhysicsBodyKind::Dynamic)
+                    .map(|(id, _)| (id.clone(), self.body_transform(id).unwrap()))
+                    .collect()
+            }
+
+            fn export_contacts(&self) -> Vec<PhysicsContact> {
+                Vec::new()
+            }
+
+            fn raycast(
+                &self,
+                origin: DVec3,
+                direction: DVec3,
+                max_distance: f64,
+            ) -> Result<Vec<PhysicsRaycastHit>, ProtocolError> {
+                let dir = validate_and_normalize_ray(direction, max_distance)?;
+                let mut out = Vec::new();
+                for (id, (handle, desc, _)) in &self.bodies {
+                    let obb = Obb64::new(desc.position, desc.half_extents, desc.rotation);
+                    if let Some(hit) = obb.intersect_ray(origin, dir, max_distance) {
+                        out.push(PhysicsRaycastHit {
+                            entity_id: id.clone(),
+                            handle: *handle,
+                            distance: hit.t,
+                            point: hit.point,
+                            normal: hit.normal,
+                        });
+                    }
+                }
+                out.sort_by(|a, b| {
+                    a.distance
+                        .total_cmp(&b.distance)
+                        .then_with(|| a.entity_id.cmp(&b.entity_id))
+                });
+                Ok(out)
+            }
+
+            fn release(&mut self) {
+                self.bodies.clear();
+            }
+        }
+
+        let mut world: Box<dyn PhysicsWorld> = Box::new(MockPhysicsWorld {
+            next_handle: 1,
+            step: 0,
+            bodies: BTreeMap::new(),
+        });
+
+        let bad = PhysicsBodyDesc {
+            entity_id: "bad".to_string(),
+            position: DVec3::new(0.0, f64::NAN, 0.0),
+            rotation: Quat::IDENTITY,
+            half_extents: DVec3::new(0.5, 0.5, 0.5),
+            spec: EntityPhysicsSpec::default(),
+            home_chunk: None,
+        };
+        assert_eq!(
+            world.create_body(&bad).unwrap_err().code,
+            ErrorCode::InvalidPhysicsParams
+        );
+
+        let desc = PhysicsBodyDesc {
+            entity_id: "falling_box".to_string(),
+            position: DVec3::new(32.0, 2.5, 32.0),
+            rotation: Quat::IDENTITY,
+            half_extents: DVec3::new(0.5, 0.5, 0.5),
+            spec: EntityPhysicsSpec {
+                body_kind: PhysicsBodyKind::Dynamic,
+                mass: Some(10.0),
+                lock_rotation: true,
+                ..Default::default()
+            },
+            home_chunk: Some(ChunkCoord::new(0, 0)),
+        };
+        let handle = world.create_body(&desc).unwrap();
+        assert_eq!(handle, PhysicsBodyHandle(1));
+
+        let summary = world.step_fixed(1.0 / 60.0).unwrap();
+        assert_eq!(summary.step_index, 1);
+        assert_eq!(summary.active_dynamic_bodies, 1);
+        assert!(world.body_transform("falling_box").unwrap().position.y < 2.5);
+        assert_eq!(world.export_dynamic_transforms().len(), 1);
+        assert_eq!(world.export_body_states().len(), 1);
+        assert_eq!(
+            world
+                .raycast(
+                    DVec3::new(32.0, 10.0, 32.0),
+                    DVec3::new(0.0, -1.0, 0.0),
+                    20.0
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(world.remove_body("falling_box").unwrap());
+        world.release();
+        assert!(world.export_body_states().is_empty());
     }
 }

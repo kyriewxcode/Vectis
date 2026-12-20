@@ -137,12 +137,13 @@ impl Lighting {
         scene: &Storage,
         dsv: &Heap,
         resolution: [u32; 2],
+        max_commands: u32,
         resources: &mut BTreeMap<Name, ID3D12Resource>,
     ) -> Result<()> {
         let base = scene.view_base;
         let at = |i| scene.texture_heap.at(base + i);
         if self.shadow {
-            let count = scene.library.ids.len().max(1) as u64;
+            let count = u64::from(max_commands.max(1));
             resources.insert(
                 "sun_atlas",
                 depth_texture(device, [TILE * 2; 2], "sun_atlas", dsv.at(1), at(0))?,

@@ -2,14 +2,14 @@
 //! Visibility changes only through commit/evict. GPU allocations use one monotonic
 //! completion timeline supplied by the renderer, never a guessed frame delay.
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use vectis_math::{ChunkCoord, DVec3};
-use vectis_protocol::{SnapshotEntityRecord, StreamConfig};
+use vectis_protocol::{EntityInitialParams, EntityPhysicsSpec, SnapshotEntityRecord, StreamConfig};
 use vectis_world::{load_asset_catalog, stream_index::load_index, WorldManifest};
 
 use crate::io::{IoCompletion, LoadedChunk, RequestId, Resource, ResourceKey, StreamingIo};
@@ -243,6 +243,20 @@ impl Scheduler {
         radius: u32,
         priorities: &BTreeMap<ChunkCoord, i32>,
     ) -> Result<Vec<ChunkCoord>, String> {
+        self.select_with_pinned(position, radius, priorities, &[])
+    }
+
+    /// Select desired chunks with an ordered list of `pinned` chunks (e.g., active
+    /// physics collision & velocity-prefetch chunks) taking precedence over camera-only
+    /// chunks so large worlds (`> max_chunks`) never starve or evict live physics bodies.
+    /// Both `self.max_chunks` and `self.cpu_budget` remain strictly enforced.
+    pub fn select_with_pinned(
+        &self,
+        position: [f64; 3],
+        radius: u32,
+        priorities: &BTreeMap<ChunkCoord, i32>,
+        pinned: &[ChunkCoord],
+    ) -> Result<Vec<ChunkCoord>, String> {
         if !position.iter().all(|x| x.is_finite()) {
             return Err("non-finite camera sample".into());
         }
@@ -250,8 +264,39 @@ impl Scheduler {
             DVec3::new(position[0], position[1], position[2]),
             self.chunk_size,
         );
+
+        let mut chosen = Vec::new();
+        let mut chosen_set = BTreeSet::new();
+
+        // 1. Reserve slots for known pinned chunks first (preserving caller precedence:
+        // required collision chunks before velocity prefetch chunks).
+        for &c in pinned {
+            if chosen.len() == self.max_chunks {
+                break;
+            }
+            if !self.footprints.contains_key(&c) || chosen_set.contains(&c) {
+                continue;
+            }
+            let bytes = self.cost(chosen.iter().copied().chain([c]));
+            if bytes > self.cpu_budget {
+                if chosen.is_empty() {
+                    return Err(format!(
+                        "chunk {c} requires {bytes} CPU bytes including pinned resources, budget {}",
+                        self.cpu_budget
+                    ));
+                }
+                continue;
+            }
+            chosen.push(c);
+            chosen_set.insert(c);
+        }
+
+        // 2. Fill remaining capacity with camera-sorted candidates within `radius`.
         let mut candidates = Vec::new();
         for &c in self.footprints.keys() {
+            if chosen_set.contains(&c) {
+                continue;
+            }
             let dx = c.x.abs_diff(center.x);
             let dz = c.z.abs_diff(center.z);
             if dx.max(dz) <= radius {
@@ -264,7 +309,6 @@ impl Scheduler {
             }
         }
         candidates.sort_unstable();
-        let mut chosen = Vec::new();
         for (_, _, c) in candidates {
             if chosen.len() == self.max_chunks {
                 break;
@@ -272,17 +316,30 @@ impl Scheduler {
             let bytes = self.cost(chosen.iter().copied().chain([c]));
             if bytes > self.cpu_budget {
                 if chosen.is_empty() {
-                    return Err(format!("chunk {c} requires {bytes} CPU bytes including pinned resources, budget {}", self.cpu_budget));
+                    return Err(format!(
+                        "chunk {c} requires {bytes} CPU bytes including pinned resources, budget {}",
+                        self.cpu_budget
+                    ));
                 }
                 continue;
             }
             chosen.push(c);
+            chosen_set.insert(c);
         }
         Ok(chosen)
     }
 
     pub fn visible(&self) -> &BTreeMap<ChunkCoord, LoadedChunk> {
         &self.visible
+    }
+    pub fn chunk_size(&self) -> f64 {
+        self.chunk_size
+    }
+    pub fn known_chunks(&self) -> BTreeSet<ChunkCoord> {
+        self.footprints.keys().copied().collect()
+    }
+    pub fn is_chunk_known(&self, c: ChunkCoord) -> bool {
+        self.footprints.contains_key(&c)
     }
     pub fn pending(&self) -> Vec<ChunkCoord> {
         self.pending.keys().copied().collect()
@@ -303,6 +360,36 @@ impl Scheduler {
             .into_values()
             .cloned()
             .collect()
+    }
+
+    pub fn entity_rotations(&self) -> BTreeMap<String, [f64; 4]> {
+        let mut out = BTreeMap::new();
+        for chunk in self.visible.values() {
+            for (id, &rot) in &chunk.rotations {
+                out.entry(id.clone()).or_insert(rot);
+            }
+        }
+        out
+    }
+
+    pub fn entity_physics_specs(&self) -> BTreeMap<String, EntityPhysicsSpec> {
+        let mut out = BTreeMap::new();
+        for chunk in self.visible.values() {
+            for (id, spec) in &chunk.physics_specs {
+                out.entry(id.clone()).or_insert_with(|| spec.clone());
+            }
+        }
+        out
+    }
+
+    pub fn initial_entity_params(&self) -> BTreeMap<String, EntityInitialParams> {
+        let mut out = BTreeMap::new();
+        for chunk in self.visible.values() {
+            for (id, params) in &chunk.initial_params {
+                out.entry(id.clone()).or_insert_with(|| params.clone());
+            }
+        }
+        out
     }
 
     pub fn request(&mut self, c: ChunkCoord, priority: i32) -> Result<(), String> {

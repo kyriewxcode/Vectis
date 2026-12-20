@@ -7,6 +7,7 @@ struct Instance {
     float3 extent; uint hasFar;
     float3 tint; uint pad;
     DrawRange nearMesh, farMesh;
+    float4 rotation;
 };
 struct Vertex { float3 position, normal; float2 uv; uint primitive; };
 struct Material { float4 factor; float metallic, roughness; uint tex, smp; };
@@ -248,6 +249,22 @@ void SunCull(uint3 id:SV_DispatchThreadID) {
     }
 }
 
+float3 quatRotate(float4 q, float3 v) {
+    float3 t = 2. * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+float3x3 quatToMat3(float4 q) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    return float3x3(
+        1. - 2. * (yy + zz), 2. * (xy - wz),      2. * (xz + wy),
+        2. * (xy + wz),      1. - 2. * (xx + zz), 2. * (yz - wx),
+        2. * (xz - wy),      2. * (yz + wx),      1. - 2. * (xx + yy)
+    );
+}
+
 struct SunVertex {
     float4 clip:SV_Position;
     float4 edges:SV_ClipDistance0;
@@ -256,7 +273,7 @@ SunVertex SunVS(uint id:SV_VertexID) {
     Instance inst=instances[drawSlot];
     uint level=drawLod>>1;
     uint first=(drawLod&1)?inst.farMesh.base:inst.nearMesh.base;
-    float3 p=origins[inst.chunk].xyz+inst.position+vertices[first+id].position*inst.scale;
+    float3 p=origins[inst.chunk].xyz+(inst.position+quatRotate(inst.rotation,vertices[first+id].position*inst.scale));
     float2 xy=lightClip(p,level);
     SunVertex o;
     o.edges=float4(1+xy,1-xy);
@@ -314,12 +331,12 @@ struct Interpolants {
 };
 
 Interpolants transformVertex(Instance inst, Vertex v) {
-    float3 rel=origins[inst.chunk].xyz+(inst.position+v.position*inst.scale);
+    float3 rel=origins[inst.chunk].xyz+(inst.position+quatRotate(inst.rotation,v.position*inst.scale));
     float4 p=float4(rel,1);
     Interpolants o;
     o.clip=float4(dot(rows[0],p),dot(rows[1],p),dot(rows[2],p),dot(rows[3],p));
     o.world=rel;
-    o.normal=normalize(v.normal/inst.scale);
+    o.normal=normalize(quatRotate(inst.rotation,v.normal/inst.scale));
     o.uv=v.uv;
     o.mid=bindings[inst.materialOffset+v.primitive];
     o.sid=inst.shortId;
@@ -607,3 +624,38 @@ float4 SkyPS(float4 p:SV_Position):SV_Target0 {
     sky=cloudySky(sky,ray,offset*(1-lodConfig.w),ray.y<0 && pos.y>=0 ? dist : 50000.,p.xy);
     return float4(tone(sky),1);
 }
+
+#if defined(VECTIS_WIRE)
+struct WireVertex {
+    float3 position;
+    uint color;
+};
+StructuredBuffer<WireVertex> wireVertices : register(t9);
+struct WireOut {
+    float4 position : SV_Position;
+    float4 color : COLOR0;
+};
+WireOut WireVS(uint id : SV_VertexID) {
+    WireVertex v = wireVertices[id];
+    float4 p = float4(v.position, 1);
+    float4 clip = float4(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p), dot(rows[3], p));
+    // Scale-invariant Reversed-Z pull so flush collider edges never z-fight solid geometry.
+    if (clip.w > 0.0) {
+        clip.z = min(clip.w, clip.z * 1.0005 + clip.w * 2e-5);
+    }
+    WireOut o;
+    o.position = clip;
+    float4 rgba = float4(
+        float(v.color & 255u) / 255.0,
+        float((v.color >> 8u) & 255u) / 255.0,
+        float((v.color >> 16u) & 255u) / 255.0,
+        float((v.color >> 24u) & 255u) / 255.0
+    );
+    rgba.a *= asfloat(drawSlot);
+    o.color = rgba;
+    return o;
+}
+float4 WirePS(WireOut i) : SV_Target0 {
+    return i.color;
+}
+#endif

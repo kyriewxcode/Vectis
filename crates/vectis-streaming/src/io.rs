@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vectis_math::ChunkCoord;
-use vectis_protocol::SnapshotEntityRecord;
+use vectis_protocol::{EntityInitialParams, EntityPhysicsSpec, SnapshotEntityRecord};
 use vectis_world::{LoadedGeometryAsset, LoadedTextureAsset, MaterialAsset, WorldManifest};
 
 use source::Source;
@@ -46,6 +46,12 @@ pub struct LoadedChunk {
     pub chunk: ChunkCoord,
     /// Includes the primary record of each object crossing into this chunk.
     pub entities: Vec<SnapshotEntityRecord>,
+    /// Per-entity non-identity orientation quaternions `[x, y, z, w]` loaded from `.vchunk`.
+    pub rotations: BTreeMap<String, [f64; 4]>,
+    /// Per-entity authored physics specs (CPU-readable collision & rigid-body metadata).
+    pub physics_specs: BTreeMap<String, EntityPhysicsSpec>,
+    /// Per-entity initial authored parameters preserved separately from runtime physics state.
+    pub initial_params: BTreeMap<String, EntityInitialParams>,
     pub instance_bytes: u64,
     /// Per-asset association and submesh order, computed once during decoding.
     pub binding_digest: [u8; 32],

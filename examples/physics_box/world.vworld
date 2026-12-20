@@ -1,0 +1,25 @@
+// Vectis M12 Acceptance World: physics_box
+// Single-chunk (0, 0) deterministic rigid-body drop verification sample:
+// - static_floor: top surface at y = 0.0 m (y in [-1.0, 0.0], x/z in [16.0, 48.0])
+// - falling_box:  1.0 m cube with bottom initially at y = 2.0 m (center y = 2.5 m),
+//                 restitution = 0.0, lock_rotation = #true
+// Physics is OFF by default; enable explicitly in SessionRunRequest.physics.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=35.0 elevation=55.0
+}
+
+physics {
+    enabled #false
+    backend "jolt"
+    fixed_dt_hz 60
+    gravity x=0.0 y=-9.81 z=0.0
+}
+
+layers {
+    layer "base_physics" path="layers/base_physics.vlayer"
+    layer "physics_override" path="layers/physics_override.vlayer"
+}

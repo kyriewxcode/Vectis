@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "world": "examples/driving_city/world.vworld",
+  "fixed_dt_hz": 60,
+  "vehicle_entity_id": "sedan_01",
+  "character_entity_id": "driver_01",
+  "impact_entity_id": "impact_prop_01",
+  "drive_track": "tracks/v03_drive_track.json",
+  "description": "End-to-end V0.3 demo scenario (M15 + M16 + M18): character boards sedan -> drives across two chunks over speed bump, ramp, and 90 deg turn -> emergency brakes to stop -> exits car -> walks east up 0.15 m curb and 0.30 m plaza stair -> receives impact -> ragdoll handoff -> recovers walking control.",
+  "phases": [
+    {
+      "phase": "walk_to_sedan",
+      "ticks": 60,
+      "action": "character_walk",
+      "desired_velocity_xz": [1.5, 1.5]
+    },
+    {
+      "phase": "enter_sedan",
+      "ticks": 1,
+      "action": "character_enter_vehicle",
+      "vehicle_entity_id": "sedan_01",
+      "seat_index": 0
+    },
+    {
+      "phase": "drive_v03_track",
+      "ticks": 1170,
+      "action": "replay_drive_track",
+      "track_file": "tracks/v03_drive_track.json"
+    },
+    {
+      "phase": "exit_sedan_east_side",
+      "ticks": 1,
+      "action": "character_exit_vehicle",
+      "exit_offset_local": [-1.75, 0.0, 0.0]
+    },
+    {
+      "phase": "walk_up_curb_and_plaza_stairs",
+      "ticks": 180,
+      "action": "character_walk",
+      "desired_velocity_xz": [2.2, 0.0]
+    },
+    {
+      "phase": "impact_ragdoll_handoff",
+      "ticks": 1,
+      "action": "character_trigger_ragdoll",
+      "impact_velocity": [0.0, 1.5, -5.0]
+    },
+    {
+      "phase": "ragdoll_tumble",
+      "ticks": 90,
+      "action": "step_physics_only"
+    },
+    {
+      "phase": "recover_character_control",
+      "ticks": 1,
+      "action": "character_recover_from_ragdoll"
+    },
+    {
+      "phase": "post_recovery_walk",
+      "ticks": 60,
+      "action": "character_walk",
+      "desired_velocity_xz": [2.0, 0.0]
+    }
+  ],
+  "m18_agent_edit_check": {
+    "pick_entity_id": "sedan_01",
+    "source_file": "examples/driving_city/layers/vehicles.vlayer",
+    "override_file": "examples/driving_city/layers/vehicle_override.vlayer",
+    "field_path": "physics.suspension.stiffness",
+    "baseline_value": 2.2,
+    "modified_value": 4.5
+  }
+}

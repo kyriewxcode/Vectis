@@ -8,6 +8,8 @@ pub mod history;
 pub use history::*;
 pub mod m1;
 pub use m1::*;
+pub mod physics;
+pub use physics::*;
 mod weather;
 pub use weather::{CloudTransition, Weather};
 
@@ -53,6 +55,9 @@ pub enum ErrorCode {
     BakeFailed,
     SourceStale,
     VerificationFailed,
+    PhysicsBackendUnavailable,
+    InvalidPhysicsParams,
+    PhysicsChunkStalled,
     InternalError,
 }
 
@@ -77,6 +82,9 @@ impl fmt::Display for ErrorCode {
             Self::BakeFailed => "BAKE_FAILED",
             Self::SourceStale => "SOURCE_STALE",
             Self::VerificationFailed => "VERIFICATION_FAILED",
+            Self::PhysicsBackendUnavailable => "PHYSICS_BACKEND_UNAVAILABLE",
+            Self::InvalidPhysicsParams => "INVALID_PHYSICS_PARAMS",
+            Self::PhysicsChunkStalled => "PHYSICS_CHUNK_STALLED",
             Self::InternalError => "INTERNAL_ERROR",
         };
         f.write_str(s)
@@ -93,6 +101,8 @@ pub struct ProtocolError {
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dred: Option<Box<DredReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics_diagnostic: Option<Box<PhysicsDiagnostic>>,
 }
 
 impl ProtocolError {
@@ -102,6 +112,7 @@ impl ProtocolError {
             message: message.into(),
             details: None,
             dred: None,
+            physics_diagnostic: None,
         }
     }
 
@@ -112,6 +123,11 @@ impl ProtocolError {
 
     pub fn with_dred(mut self, dred: DredReport) -> Self {
         self.dred = Some(Box::new(dred));
+        self
+    }
+
+    pub fn with_physics_diagnostic(mut self, diagnostic: PhysicsDiagnostic) -> Self {
+        self.physics_diagnostic = Some(Box::new(diagnostic));
         self
     }
 }

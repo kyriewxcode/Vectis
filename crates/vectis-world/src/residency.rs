@@ -987,6 +987,8 @@ mod tests {
             half_extents: half,
             color: [0.5, 0.5, 0.5],
             aabb: Aabb64::from_center_half_extents(pos, half),
+            rotation: vectis_protocol::IDENTITY_ROTATION_XYZW,
+            physics: None,
         }
     }
 
@@ -1032,6 +1034,7 @@ mod tests {
             provenance_file: PathBuf::from("revisions")
                 .join(world_revision)
                 .join("provenance.json"),
+            physics: None,
         }
     }
 

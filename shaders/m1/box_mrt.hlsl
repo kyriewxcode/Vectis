@@ -35,7 +35,13 @@ struct GpuBoxInstance {
     uint short_id; // 0 = background, 1..N = visible entities in this view
     float3 color_rgb;
     float pad;
+    float4 rotation; // unit quaternion xyzw
 };
+
+float3 quatRotate(float4 q, float3 v) {
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
 
 struct VsOutput {
     float4 clip_pos : SV_Position;
@@ -59,7 +65,7 @@ VsOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
     GpuBoxInstance inst = instances[instance_id];
     GpuChunkHeader ch = chunks[inst.chunk_index];
 
-    float3 rel_pos = ch.origin_rel.xyz + inst.local_position + v.position * inst.half_extents;
+    float3 rel_pos = ch.origin_rel.xyz + (inst.local_position + quatRotate(inst.rotation, v.position * inst.half_extents));
     float4 p4 = float4(rel_pos, 1.0);
 
     VsOutput out_v;
@@ -69,7 +75,7 @@ VsOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
         dot(frame.view_proj_row2, p4),
         dot(frame.view_proj_row3, p4)
     );
-    out_v.world_normal = v.normal;
+    out_v.world_normal = normalize(quatRotate(inst.rotation, v.normal));
     out_v.color_rgb = inst.color_rgb;
     out_v.short_id = inst.short_id;
     return out_v;

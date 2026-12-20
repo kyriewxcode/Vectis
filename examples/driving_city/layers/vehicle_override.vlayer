@@ -1,0 +1,3 @@
+// Non-destructive override layer for M18 Agent suspension edit -> replay -> undo verification.
+// Empty by default so baseline runs match `layers/vehicles.vlayer` verbatim.
+schema_version 1

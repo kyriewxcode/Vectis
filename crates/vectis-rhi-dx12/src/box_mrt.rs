@@ -8,9 +8,10 @@ use std::mem::{size_of, ManuallyDrop};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use vectis_math::{ChunkCoord, OrthoCamera};
+use vectis_math::{ChunkCoord, OrthoCamera, Quat};
 use vectis_protocol::{
     AdapterInfo, AdapterSelection, DxcToolInfo, ErrorCode, ProtocolError, SnapshotEntityRecord,
+    IDENTITY_ROTATION_XYZW,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -55,7 +56,9 @@ struct GpuBoxInstance {
     short_id: u32,
     color_rgb: [f32; 3],
     pad: f32,
+    rotation: [f32; 4],
 }
+const _: () = assert!(size_of::<GpuBoxInstance>() == 64);
 
 /// Request to render one or more views of the same frozen M1 scene into offscreen RGB + lossless
 /// `R32_UINT entity_id` buffers.
@@ -372,19 +375,60 @@ pub fn render_m1_mrt_views(
     scene: &MrtRenderScene<'_>,
     views: &[MrtViewSpec],
 ) -> Result<MrtBatchOutput, ProtocolError> {
+    render_m1_mrt_views_inner(scene, None, views)
+}
+
+/// Render all views in `views` with optional per-entity unit `[x, y, z, w]` quaternion rotations
+/// (matching `SnapshotManifest::timings_ms.entity_rotations`).
+pub fn render_m1_mrt_views_with_rotations(
+    scene: &MrtRenderScene<'_>,
+    rotations: &BTreeMap<String, [f64; 4]>,
+    views: &[MrtViewSpec],
+) -> Result<MrtBatchOutput, ProtocolError> {
+    render_m1_mrt_views_inner(scene, Some(rotations), views)
+}
+
+fn render_m1_mrt_views_inner(
+    scene: &MrtRenderScene<'_>,
+    rotations: Option<&BTreeMap<String, [f64; 4]>>,
+    views: &[MrtViewSpec],
+) -> Result<MrtBatchOutput, ProtocolError> {
     vectis_protocol::validate_debug_flags(scene.enable_debug_layer, scene.enable_gbv)?;
     let dxc = discover_dxc()?;
     let shader_dir = resolve_m1_shader_dir(scene.shader_dir)?;
     let hlsl = shader_dir.join("box_mrt.hlsl");
     let vs = compile_hlsl(&dxc, &hlsl, "vs_main", "vs_6_6", Some(&shader_dir))?;
     let ps = compile_hlsl(&dxc, &hlsl, "ps_main", "ps_6_6", Some(&shader_dir))?;
-    render_m1_mrt_views_with_dxil(scene, views, dxc, &vs, &ps)
+    render_m1_mrt_views_with_dxil_inner(scene, rotations, views, dxc, &vs, &ps)
 }
 
 /// Render with the immutable shader pair recorded at bake time. No source files
 /// or local DXC installation are needed when using a compiled world revision.
 pub fn render_m1_mrt_views_with_dxil(
     scene: &MrtRenderScene<'_>,
+    views: &[MrtViewSpec],
+    dxc: DxcToolInfo,
+    vs_dxil: &[u8],
+    ps_dxil: &[u8],
+) -> Result<MrtBatchOutput, ProtocolError> {
+    render_m1_mrt_views_with_dxil_inner(scene, None, views, dxc, vs_dxil, ps_dxil)
+}
+
+/// Render with precompiled DXIL and per-entity `[x, y, z, w]` quaternion rotations.
+pub fn render_m1_mrt_views_with_dxil_and_rotations(
+    scene: &MrtRenderScene<'_>,
+    rotations: &BTreeMap<String, [f64; 4]>,
+    views: &[MrtViewSpec],
+    dxc: DxcToolInfo,
+    vs_dxil: &[u8],
+    ps_dxil: &[u8],
+) -> Result<MrtBatchOutput, ProtocolError> {
+    render_m1_mrt_views_with_dxil_inner(scene, Some(rotations), views, dxc, vs_dxil, ps_dxil)
+}
+
+fn render_m1_mrt_views_with_dxil_inner(
+    scene: &MrtRenderScene<'_>,
+    rotations: Option<&BTreeMap<String, [f64; 4]>>,
     views: &[MrtViewSpec],
     dxc: DxcToolInfo,
     vs_dxil: &[u8],
@@ -579,6 +623,21 @@ pub fn render_m1_mrt_views_with_dxil(
         });
         let chunk_origin = e.home_chunk.origin(scene.chunk_size);
         let local_pos = (e.position - chunk_origin).to_f32_array();
+        let raw_rot = rotations
+            .and_then(|m| m.get(&e.entity_id).copied())
+            .unwrap_or(IDENTITY_ROTATION_XYZW);
+        let q = Quat::from_xyzw(raw_rot).try_normalize().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                format!("entity '{}' has invalid rotation {raw_rot:?}", e.entity_id),
+            )
+        })?;
+        let rotation = if q.is_identity() {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            let c = q.canonicalize();
+            [c.x as f32, c.y as f32, c.z as f32, c.w as f32]
+        };
 
         gpu_instances.push(GpuBoxInstance {
             local_position: local_pos,
@@ -587,6 +646,7 @@ pub fn render_m1_mrt_views_with_dxil(
             short_id,
             color_rgb: e.color,
             pad: 0.0,
+            rotation,
         });
     }
 

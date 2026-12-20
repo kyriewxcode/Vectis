@@ -201,6 +201,8 @@ pub(super) struct Storage {
     bindings: BTreeMap<String, Range>,
     // A revision fixes the transform of each persistent ID.
     pub records: BTreeMap<String, (u32, Instance)>,
+    pub rotations: BTreeMap<String, [f64; 4]>,
+    pub collision_debug: vectis_render::diagnostics::CollisionDebugData,
     pub entities: Vec<SnapshotEntityRecord>,
     pub resident: Vec<ChunkCoord>,
     pub active: ID3D12Resource,
@@ -229,10 +231,11 @@ impl Storage {
             .sum::<u64>();
         let num_tex = u32::try_from(cat.textures.len().max(1) * 4)?;
         let page_count = u32::try_from(library.mesh_pages.iter().map(Vec::len).sum::<usize>())?;
+        let instance_slots = ((count * 4 + 64).max(512)).next_multiple_of(512);
         let arenas = [
             Arena::new::<Vertex>(d, max_indices * 8, "mesh vertices")?,
             Arena::new::<u32>(d, max_indices * 8, "mesh indices")?,
-            Arena::new::<Instance>(d, count * 4, "static instances")?,
+            Arena::new::<Instance>(d, instance_slots, "static instances")?,
             Arena::new::<Material>(d, cat.materials.len() as u64 * 4, "shared materials")?,
             Arena::new::<u32>(d, num_bindings * 4, "material bindings")?,
         ];
@@ -267,6 +270,8 @@ impl Storage {
             materials: BTreeMap::new(),
             bindings: BTreeMap::new(),
             records: BTreeMap::new(),
+            rotations: BTreeMap::new(),
+            collision_debug: Default::default(),
             entities: Vec::new(),
             resident: Vec::new(),
             active,
@@ -612,6 +617,18 @@ impl Storage {
         resident: &[ChunkCoord],
         sources: &Sources<'_>,
     ) -> Result<()> {
+        self.update_with_rotations(d, completed, entities, None, resident, sources)
+    }
+
+    pub fn update_with_rotations<'a>(
+        &mut self,
+        d: &ID3D12Device,
+        completed: u64,
+        entities: impl Iterator<Item = &'a SnapshotEntityRecord> + Clone,
+        rotations: Option<&BTreeMap<String, [f64; 4]>>,
+        resident: &[ChunkCoord],
+        sources: &Sources<'_>,
+    ) -> Result<()> {
         ensure!(
             self.staged.is_empty(),
             "submit staged texture copies before changing residency"
@@ -722,9 +739,18 @@ impl Storage {
         const BATCH: usize = 512;
         let mut ids = Vec::with_capacity(BATCH);
         let mut changes = Vec::with_capacity(BATCH);
+        let mut next_rotations = BTreeMap::new();
         for e in entities {
             let &(binding, near, far) = &draws[e.asset.as_str()];
-            let inst = self.library.instance(e, binding, near, far)?;
+            let rot = rotations
+                .and_then(|m| m.get(&e.entity_id).copied())
+                .unwrap_or(vectis_protocol::IDENTITY_ROTATION_XYZW);
+            let inst = self
+                .library
+                .instance_with_rotation(e, rot, binding, near, far)?;
+            if !vectis_protocol::is_identity_rotation(&rot) {
+                next_rotations.insert(e.entity_id.clone(), rot);
+            }
             // A persistent ID may survive a transform or material edit. Never overwrite a
             // GPU slot referenced by an in-flight indirect command.
             if self
@@ -745,28 +771,210 @@ impl Storage {
         }
         self.upload_instances(&ids, &changes)?;
         if active_changed {
-            let ids: Vec<_> = self.records.values().map(|&(i, _)| i).collect();
-            let active = create_upload_buffer(
-                d,
-                if ids.is_empty() {
-                    &[0; 4]
-                } else {
-                    bytemuck::cast_slice(&ids)
-                },
-                "active slots",
-            )?;
-            self.reserve(size(d, &active))?;
-            let old = std::mem::replace(&mut self.active, active);
-            let bytes = size(d, &old);
-            self.stats.uploading += bytes;
-            self.retired
-                .enqueue(self.last, bytes, Allocation::Staging(old));
-            self.stats.upload_bytes += (ids.len() * 4) as u64;
+            self.rebuild_active_slots(d)?;
         }
+        self.rotations = next_rotations;
         self.entities.clear();
         self.resident = resident.to_vec();
         self.collect(d, completed);
         Ok(())
+    }
+
+    fn rebuild_active_slots(&mut self, d: &ID3D12Device) -> Result<()> {
+        let ids: Vec<_> = self.records.values().map(|&(i, _)| i).collect();
+        let active = create_upload_buffer(
+            d,
+            if ids.is_empty() {
+                &[0; 4]
+            } else {
+                bytemuck::cast_slice(&ids)
+            },
+            "active slots",
+        )?;
+        self.reserve(size(d, &active))?;
+        let old = std::mem::replace(&mut self.active, active);
+        let bytes = size(d, &old);
+        self.stats.uploading += bytes;
+        self.retired
+            .enqueue(self.last, bytes, Allocation::Staging(old));
+        self.stats.upload_bytes += (ids.len() * 4) as u64;
+        Ok(())
+    }
+
+    fn ensure_asset_resident(
+        &mut self,
+        d: &ID3D12Device,
+        asset: &str,
+        home: ChunkCoord,
+        sources: &Sources<'_>,
+    ) -> Result<()> {
+        if self.bindings.contains_key(asset) {
+            return Ok(());
+        }
+        let b = self
+            .library
+            .catalog
+            .assets
+            .get(asset)
+            .context("unknown dynamic render asset")?;
+        let geom_hash = b.geometry_hash.clone();
+        let far_hash = self.library.far.get(asset).cloned();
+        let submesh_materials = b.submesh_materials.clone();
+        let new_textures: Vec<_> = b
+            .texture_hashes
+            .iter()
+            .filter(|h| !self.textures.contains_key(*h))
+            .map(|h| (h.clone(), home))
+            .collect();
+        self.geometry(&geom_hash, sources)?;
+        if let Some(fh) = &far_hash {
+            self.geometry(fh, sources)?;
+        }
+        if !new_textures.is_empty() {
+            self.add_textures(d, new_textures, sources)?;
+        }
+        ensure!(
+            self.meshes[&geom_hash].primitives == submesh_materials.len(),
+            "primitive bindings mismatch"
+        );
+        if let Some(fh) = &far_hash {
+            ensure!(
+                self.meshes[fh].primitives == submesh_materials.len(),
+                "far primitive bindings mismatch"
+            );
+        }
+        let mut slots = Vec::with_capacity(submesh_materials.len());
+        for hash in submesh_materials {
+            slots.push(self.material(d, &hash, sources)?);
+        }
+        let r = self.arenas[BINDING].push(&slots)?;
+        self.stats.upload_bytes += r.length as u64 * 4;
+        self.bindings.insert(asset.to_owned(), r);
+        Ok(())
+    }
+
+    /// Fast M15/M16 dynamic-body add/update/remove path: upserts dynamic entities
+    /// (updating existing instances via fenced slots or inserting newly spawned
+    /// entities such as wheels or 7 ragdoll limbs) and retires removed entity slots
+    /// without rescanning static instances or evicting static/shared assets.
+    /// Returns `true` if any GPU instance slot or active slot table changed.
+    pub fn sync_dynamic_instances(
+        &mut self,
+        d: &ID3D12Device,
+        completed: u64,
+        upserts: &[SnapshotEntityRecord],
+        remove_ids: &[&str],
+        rotations: Option<&BTreeMap<String, [f64; 4]>>,
+        sources: &Sources<'_>,
+    ) -> Result<bool> {
+        self.collect(d, completed);
+        if upserts.is_empty() && remove_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut seen = HashSet::with_capacity(upserts.len());
+        for e in upserts {
+            ensure!(
+                seen.insert(e.entity_id.as_str()),
+                "duplicate dynamic entity {}",
+                e.entity_id
+            );
+        }
+        let track_entities = !self.entities.is_empty();
+        let mut vacated = Vec::new();
+        let mut removed_ids = HashSet::new();
+        for &id in remove_ids {
+            if seen.contains(id) {
+                continue;
+            }
+            if let Some((slot, _)) = self.records.remove(id) {
+                vacated.push(slot);
+                removed_ids.insert(id);
+            }
+            self.rotations.remove(id);
+        }
+        let mut active_changed = !vacated.is_empty();
+        if !vacated.is_empty() {
+            self.retire_instances(&mut vacated);
+        }
+        let mut ids = Vec::with_capacity(upserts.len());
+        let mut changes = Vec::with_capacity(upserts.len());
+        let mut updated_map = HashMap::new();
+        for e in upserts {
+            self.library.register_dynamic_id(&e.entity_id)?;
+            self.ensure_asset_resident(d, &e.asset, e.home_chunk, sources)?;
+            let b = &self.library.catalog.assets[&e.asset];
+            let binding = self.bindings[&e.asset].start;
+            let near = self.meshes[&b.geometry_hash].draw();
+            let far = self
+                .library
+                .far
+                .get(&e.asset)
+                .and_then(|h| self.meshes.get(h))
+                .map(Mesh::draw);
+            let rot = rotations
+                .and_then(|m| m.get(&e.entity_id).copied())
+                .or_else(|| self.rotations.get(&e.entity_id).copied())
+                .unwrap_or(vectis_protocol::IDENTITY_ROTATION_XYZW);
+            let inst = self
+                .library
+                .instance_with_rotation(e, rot, binding, near, far)?;
+            if vectis_protocol::is_identity_rotation(&rot) {
+                self.rotations.remove(&e.entity_id);
+            } else {
+                self.rotations.insert(e.entity_id.clone(), rot);
+            }
+            if track_entities {
+                updated_map.insert(e.entity_id.as_str(), e);
+            }
+            if self
+                .records
+                .get(&e.entity_id)
+                .is_some_and(|(_, old)| *old == inst)
+            {
+                continue;
+            }
+            active_changed = true;
+            ids.push(e.entity_id.as_str());
+            changes.push(inst);
+        }
+        if track_entities {
+            if !removed_ids.is_empty() {
+                self.entities
+                    .retain(|ent| !removed_ids.contains(ent.entity_id.as_str()));
+            }
+            if !updated_map.is_empty() {
+                for ent in &mut self.entities {
+                    if let Some(fresh) = updated_map.remove(ent.entity_id.as_str()) {
+                        *ent = fresh.clone();
+                    }
+                }
+                for e in upserts {
+                    if updated_map.remove(e.entity_id.as_str()).is_some() {
+                        self.entities.push(e.clone());
+                    }
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.upload_instances(&ids, &changes)?;
+        }
+        if active_changed {
+            self.rebuild_active_slots(d)?;
+        }
+        self.collect(d, completed);
+        Ok(active_changed)
+    }
+
+    /// Fast M15 dynamic-body transform update/upsert path without rescanning static
+    /// entities or reloading static assets. Returns `true` if any GPU instance slot changed.
+    pub fn update_dynamic_instances(
+        &mut self,
+        d: &ID3D12Device,
+        completed: u64,
+        entities: &[SnapshotEntityRecord],
+        rotations: Option<&BTreeMap<String, [f64; 4]>>,
+    ) -> Result<bool> {
+        self.sync_dynamic_instances(d, completed, entities, &[], rotations, &Sources::default())
     }
 
     pub fn record_uploads(&self, list: &ID3D12GraphicsCommandList) {

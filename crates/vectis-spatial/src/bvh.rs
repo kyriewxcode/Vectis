@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use vectis_math::{Aabb64, DVec3};
+use vectis_math::{Aabb64, DVec3, Obb64, Quat, RayObbHit};
 use vectis_protocol::SnapshotEntityRecord;
 
 /// Maximum number of entities stored directly in a BVH leaf.
@@ -324,23 +324,29 @@ impl Bvh64 {
     }
     /// Build a static deterministic BVH over `entities`.
     pub(crate) fn build(entities: &[SnapshotEntityRecord]) -> Self {
-        if entities.is_empty() {
+        let bounds: Vec<Aabb64> = entities.iter().map(|e| e.aabb).collect();
+        Self::build_with_bounds(&bounds)
+    }
+
+    /// Build a static deterministic BVH over precomputed conservative world AABBs (one per entity).
+    pub(crate) fn build_with_bounds(entity_bounds: &[Aabb64]) -> Self {
+        if entity_bounds.is_empty() {
             return Self {
                 nodes: Vec::new(),
                 entity_order: Vec::new(),
             };
         }
 
-        let centroids: Vec<DVec3> = entities.iter().map(|e| safe_center(&e.aabb)).collect();
-        let mut entity_order: Vec<usize> = (0..entities.len()).collect();
-        let mut nodes = Vec::with_capacity(entities.len());
+        let centroids: Vec<DVec3> = entity_bounds.iter().map(safe_center).collect();
+        let mut entity_order: Vec<usize> = (0..entity_bounds.len()).collect();
+        let mut nodes = Vec::with_capacity(entity_bounds.len());
 
         build_node(
-            entities,
+            entity_bounds,
             &centroids,
             &mut entity_order,
             0,
-            entities.len(),
+            entity_bounds.len(),
             0,
             &mut nodes,
         );
@@ -358,6 +364,7 @@ impl Bvh64 {
     pub(crate) fn overlap_all_pairs<C: TraversalCounter>(
         &self,
         entities: &[SnapshotEntityRecord],
+        rotations: &[Quat],
         region: Option<&Aabb64>,
         counter: &mut C,
     ) -> Vec<(usize, usize, DVec3)> {
@@ -380,7 +387,14 @@ impl Bvh64 {
                     match node.kind {
                         BvhNodeKind::Leaf { first, count } => {
                             let slice = &self.entity_order[first..(first + count)];
-                            emit_leaf_self_pairs(slice, entities, region, counter, &mut raw_pairs);
+                            emit_leaf_self_pairs(
+                                slice,
+                                entities,
+                                rotations,
+                                region,
+                                counter,
+                                &mut raw_pairs,
+                            );
                         }
                         BvhNodeKind::Internal { left, right } => {
                             let left_ok = bounds_pass_region(&self.nodes[left].bounds, region);
@@ -423,6 +437,7 @@ impl Bvh64 {
                                 slice_a,
                                 slice_b,
                                 entities,
+                                rotations,
                                 region,
                                 counter,
                                 &mut raw_pairs,
@@ -497,13 +512,15 @@ impl Bvh64 {
     }
 
     /// Find all entities strictly overlapping `query_box`, optionally excluding a single
-    /// entity index (`exclude_entity`, used by `OverlapEntity` to skip self).
+    /// entity index (`exclude_entity`, used by `OverlapEntity` to skip self and run exact
+    /// OBB-OBB SAT when either target or candidate is rotated).
     ///
     /// Returns `(entity_idx, overlap_extents)` deduplicated and sorted strictly ascending
     /// by `entity_idx` (matching persistent `EntityId` ascending order).
     pub(crate) fn query_aabb_overlaps<C: BoxQueryCounter>(
         &self,
         entities: &[SnapshotEntityRecord],
+        rotations: &[Quat],
         query_box: &Aabb64,
         exclude_entity: Option<usize>,
         counter: &mut C,
@@ -525,6 +542,7 @@ impl Bvh64 {
             emit_leaf_box_hits(
                 slice,
                 entities,
+                rotations,
                 query_box,
                 exclude_entity,
                 counter,
@@ -546,6 +564,7 @@ impl Bvh64 {
                     emit_leaf_box_hits(
                         slice,
                         entities,
+                        rotations,
                         query_box,
                         exclude_entity,
                         counter,
@@ -588,13 +607,15 @@ impl Bvh64 {
     /// where `dir` is already validated and normalized.
     ///
     /// Performs conservative BVH node traversal without shortening `max_distance` (preserving
-    /// all-hits semantics) and evaluates every leaf candidate with [`Aabb64::intersect_ray`].
+    /// all-hits semantics) and evaluates axis-aligned entities with [`Aabb64::intersect_ray`] and
+    /// rotated entities with exact [`Obb64::intersect_ray`].
     ///
     /// Returns `(entity_idx, ray_distance)` deduplicated and sorted ascending by `ray_distance`
     /// (`f64::total_cmp`), breaking ties ascending by `entity_idx` (persistent `EntityId` order).
     pub(crate) fn query_ray<C: RayQueryCounter>(
         &self,
         entities: &[SnapshotEntityRecord],
+        rotations: &[Quat],
         origin: DVec3,
         dir: DVec3,
         max_distance: f64,
@@ -616,7 +637,7 @@ impl Bvh64 {
         if let BvhNodeKind::Leaf { first, count } = self.nodes[0].kind {
             counter.on_leaf_visit();
             let slice = &self.entity_order[first..(first + count)];
-            emit_leaf_ray_hits(slice, entities, &ray, counter, &mut hits);
+            emit_leaf_ray_hits(slice, entities, rotations, &ray, counter, &mut hits);
             sort_ray_hits(&mut hits);
             return hits;
         }
@@ -629,7 +650,7 @@ impl Bvh64 {
                 BvhNodeKind::Leaf { first, count } => {
                     counter.on_leaf_visit();
                     let slice = &self.entity_order[first..(first + count)];
-                    emit_leaf_ray_hits(slice, entities, &ray, counter, &mut hits);
+                    emit_leaf_ray_hits(slice, entities, rotations, &ray, counter, &mut hits);
                 }
                 BvhNodeKind::Internal { left, right } => {
                     counter.on_node_visit();
@@ -668,6 +689,63 @@ impl Bvh64 {
         hits
     }
 
+    /// Detailed raycast returning `(entity_idx, RayObbHit)` with exact world outward normals
+    /// sorted ascending by `(t, entity_idx)`.
+    pub(crate) fn query_ray_detailed(
+        &self,
+        entities: &[SnapshotEntityRecord],
+        rotations: &[Quat],
+        origin: DVec3,
+        dir: DVec3,
+        max_distance: f64,
+    ) -> Vec<(usize, RayObbHit)> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let ray = RaySlab::new(origin, dir, max_distance);
+        if ray.intersect_bounds(&self.nodes[0].bounds).is_none() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let mut stack = Vec::with_capacity(64);
+        stack.push(0usize);
+        while let Some(node_idx) = stack.pop() {
+            match self.nodes[node_idx].kind {
+                BvhNodeKind::Leaf { first, count } => {
+                    let slice = &self.entity_order[first..(first + count)];
+                    for &idx in slice {
+                        let obb = entity_obb(&entities[idx], rotations[idx]);
+                        if let Some(hit) = obb.intersect_ray(ray.origin, ray.dir, ray.max_t) {
+                            hits.push((idx, hit));
+                        }
+                    }
+                }
+                BvhNodeKind::Internal { left, right } => {
+                    let left_t = ray.intersect_bounds(&self.nodes[left].bounds);
+                    let right_t = ray.intersect_bounds(&self.nodes[right].bounds);
+                    match (left_t, right_t) {
+                        (Some(tl), Some(tr)) => {
+                            if tl.total_cmp(&tr) == Ordering::Greater {
+                                stack.push(left);
+                                stack.push(right);
+                            } else {
+                                stack.push(right);
+                                stack.push(left);
+                            }
+                        }
+                        (Some(_), None) => stack.push(left),
+                        (None, Some(_)) => stack.push(right),
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+        hits.sort_unstable_by(|&(idx_a, hit_a), &(idx_b, hit_b)| {
+            hit_a.t.total_cmp(&hit_b.t).then_with(|| idx_a.cmp(&idx_b))
+        });
+        hits
+    }
+
     #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.len()
@@ -692,7 +770,7 @@ impl Bvh64 {
 }
 
 fn build_node(
-    entities: &[SnapshotEntityRecord],
+    entity_bounds: &[Aabb64],
     centroids: &[DVec3],
     entity_order: &mut [usize],
     start: usize,
@@ -704,13 +782,13 @@ fn build_node(
     debug_assert!(count > 0);
 
     let first_idx = entity_order[start];
-    let mut bounds = normalized_bounds(entities[first_idx].aabb);
+    let mut bounds = normalized_bounds(entity_bounds[first_idx]);
     let first_center = centroids[first_idx];
     let mut centroid_min = first_center;
     let mut centroid_max = first_center;
 
     for &idx in &entity_order[(start + 1)..end] {
-        bounds = union_aabb(bounds, normalized_bounds(entities[idx].aabb));
+        bounds = union_aabb(bounds, normalized_bounds(entity_bounds[idx]));
         let c = centroids[idx];
         centroid_min = min_vec3(centroid_min, c);
         centroid_max = max_vec3(centroid_max, c);
@@ -730,7 +808,7 @@ fn build_node(
     }
 
     let mid_offset = partition_range(
-        entities,
+        entity_bounds,
         centroids,
         &mut entity_order[start..end],
         &bounds,
@@ -741,7 +819,7 @@ fn build_node(
     let mid = start + mid_offset;
 
     let left = build_node(
-        entities,
+        entity_bounds,
         centroids,
         entity_order,
         start,
@@ -750,7 +828,7 @@ fn build_node(
         nodes,
     );
     let right = build_node(
-        entities,
+        entity_bounds,
         centroids,
         entity_order,
         mid,
@@ -763,7 +841,7 @@ fn build_node(
 }
 
 fn partition_range(
-    entities: &[SnapshotEntityRecord],
+    entity_bounds: &[Aabb64],
     centroids: &[DVec3],
     slice: &mut [usize],
     bounds: &Aabb64,
@@ -773,7 +851,8 @@ fn partition_range(
 ) -> usize {
     let count = slice.len();
     if depth < MAX_SAH_DEPTH {
-        if let Some(split) = find_sah_split(entities, centroids, slice, centroid_min, centroid_max)
+        if let Some(split) =
+            find_sah_split(entity_bounds, centroids, slice, centroid_min, centroid_max)
         {
             let mut mid_offset = 0usize;
             for i in 0..count {
@@ -802,12 +881,12 @@ fn partition_range(
         axis_val(centroids[a], axis)
             .total_cmp(&axis_val(centroids[b], axis))
             .then_with(|| {
-                axis_val(entities[a].aabb.min, axis)
-                    .total_cmp(&axis_val(entities[b].aabb.min, axis))
+                axis_val(entity_bounds[a].min, axis)
+                    .total_cmp(&axis_val(entity_bounds[b].min, axis))
             })
             .then_with(|| {
-                axis_val(entities[a].aabb.max, axis)
-                    .total_cmp(&axis_val(entities[b].aabb.max, axis))
+                axis_val(entity_bounds[a].max, axis)
+                    .total_cmp(&axis_val(entity_bounds[b].max, axis))
             })
             .then_with(|| a.cmp(&b))
     });
@@ -815,7 +894,7 @@ fn partition_range(
 }
 
 fn find_sah_split(
-    entities: &[SnapshotEntityRecord],
+    entity_bounds: &[Aabb64],
     centroids: &[DVec3],
     slice: &[usize],
     centroid_min: DVec3,
@@ -836,7 +915,7 @@ fn find_sah_split(
         let mut bins = [SahBin::EMPTY; SAH_BINS];
         for &idx in slice {
             let b = bin_for_value(axis_val(centroids[idx], axis), c_min, extent);
-            bins[b].add(normalized_bounds(entities[idx].aabb));
+            bins[b].add(normalized_bounds(entity_bounds[idx]));
         }
 
         let mut left_area = [0.0_f64; SAH_BINS - 1];
@@ -894,9 +973,52 @@ fn find_sah_split(
     best_split
 }
 
+#[inline]
+fn entity_obb(entity: &SnapshotEntityRecord, rot: Quat) -> Obb64 {
+    if rot.is_identity() {
+        Obb64::from_aabb(&entity.aabb)
+    } else {
+        Obb64::new(entity.position, entity.half_extents, rot)
+    }
+}
+
+#[inline]
+fn entity_overlaps_region(
+    entity: &SnapshotEntityRecord,
+    rot: Quat,
+    region: &Aabb64,
+) -> Option<DVec3> {
+    if rot.is_identity() {
+        entity.aabb.overlap_extents(region)
+    } else {
+        let obb = Obb64::new(entity.position, entity.half_extents, rot);
+        let wb = obb.world_aabb();
+        let ov = wb.overlap_extents(region)?;
+        obb.overlaps_aabb(region).then_some(ov)
+    }
+}
+
+#[inline]
+fn entity_pair_overlap(
+    a: &SnapshotEntityRecord,
+    rot_a: Quat,
+    b: &SnapshotEntityRecord,
+    rot_b: Quat,
+) -> Option<DVec3> {
+    if rot_a.is_identity() && rot_b.is_identity() {
+        a.aabb.overlap_extents(&b.aabb)
+    } else {
+        let obb_a = entity_obb(a, rot_a);
+        let obb_b = entity_obb(b, rot_b);
+        let ov = obb_a.world_aabb().overlap_extents(&obb_b.world_aabb())?;
+        obb_a.overlaps_obb(&obb_b).then_some(ov)
+    }
+}
+
 fn emit_leaf_self_pairs<C: TraversalCounter>(
     slice: &[usize],
     entities: &[SnapshotEntityRecord],
+    rotations: &[Quat],
     region: Option<&Aabb64>,
     counter: &mut C,
     out: &mut Vec<(usize, usize, DVec3)>,
@@ -906,20 +1028,20 @@ fn emit_leaf_self_pairs<C: TraversalCounter>(
         let mut active = [0usize; MAX_LEAF_SIZE];
         let mut active_len = 0usize;
         for &idx in slice {
-            if entities[idx].aabb.overlap_extents(r).is_some() {
+            if entity_overlaps_region(&entities[idx], rotations[idx], r).is_some() {
                 active[active_len] = idx;
                 active_len += 1;
             }
         }
         for (i, &idx_a) in active[..active_len].iter().enumerate() {
             for &idx_b in &active[(i + 1)..active_len] {
-                test_exact_pair(idx_a, idx_b, entities, counter, out);
+                test_exact_pair(idx_a, idx_b, entities, rotations, counter, out);
             }
         }
     } else {
         for (i, &idx_a) in slice.iter().enumerate() {
             for &idx_b in &slice[(i + 1)..] {
-                test_exact_pair(idx_a, idx_b, entities, counter, out);
+                test_exact_pair(idx_a, idx_b, entities, rotations, counter, out);
             }
         }
     }
@@ -929,6 +1051,7 @@ fn emit_leaf_cross_pairs<C: TraversalCounter>(
     slice_a: &[usize],
     slice_b: &[usize],
     entities: &[SnapshotEntityRecord],
+    rotations: &[Quat],
     region: Option<&Aabb64>,
     counter: &mut C,
     out: &mut Vec<(usize, usize, DVec3)>,
@@ -939,7 +1062,7 @@ fn emit_leaf_cross_pairs<C: TraversalCounter>(
         let mut active_a = [0usize; MAX_LEAF_SIZE];
         let mut len_a = 0usize;
         for &idx in slice_a {
-            if entities[idx].aabb.overlap_extents(r).is_some() {
+            if entity_overlaps_region(&entities[idx], rotations[idx], r).is_some() {
                 active_a[len_a] = idx;
                 len_a += 1;
             }
@@ -950,20 +1073,20 @@ fn emit_leaf_cross_pairs<C: TraversalCounter>(
         let mut active_b = [0usize; MAX_LEAF_SIZE];
         let mut len_b = 0usize;
         for &idx in slice_b {
-            if entities[idx].aabb.overlap_extents(r).is_some() {
+            if entity_overlaps_region(&entities[idx], rotations[idx], r).is_some() {
                 active_b[len_b] = idx;
                 len_b += 1;
             }
         }
         for &idx_a in &active_a[..len_a] {
             for &idx_b in &active_b[..len_b] {
-                test_exact_pair(idx_a, idx_b, entities, counter, out);
+                test_exact_pair(idx_a, idx_b, entities, rotations, counter, out);
             }
         }
     } else {
         for &idx_a in slice_a {
             for &idx_b in slice_b {
-                test_exact_pair(idx_a, idx_b, entities, counter, out);
+                test_exact_pair(idx_a, idx_b, entities, rotations, counter, out);
             }
         }
     }
@@ -974,6 +1097,7 @@ fn test_exact_pair<C: TraversalCounter>(
     idx_a: usize,
     idx_b: usize,
     entities: &[SnapshotEntityRecord],
+    rotations: &[Quat],
     counter: &mut C,
     out: &mut Vec<(usize, usize, DVec3)>,
 ) {
@@ -984,7 +1108,9 @@ fn test_exact_pair<C: TraversalCounter>(
         (idx_b, idx_a)
     };
     counter.on_exact_pair_test();
-    if let Some(ov) = entities[lo].aabb.overlap_extents(&entities[hi].aabb) {
+    if let Some(ov) =
+        entity_pair_overlap(&entities[lo], rotations[lo], &entities[hi], rotations[hi])
+    {
         out.push((lo, hi, ov));
     }
 }
@@ -992,6 +1118,7 @@ fn test_exact_pair<C: TraversalCounter>(
 fn emit_leaf_box_hits<C: BoxQueryCounter>(
     slice: &[usize],
     entities: &[SnapshotEntityRecord],
+    rotations: &[Quat],
     query_box: &Aabb64,
     exclude_entity: Option<usize>,
     counter: &mut C,
@@ -1003,10 +1130,19 @@ fn emit_leaf_box_hits<C: BoxQueryCounter>(
             continue;
         }
         counter.on_exact_entity_test();
-        let ov = if exclude_entity.is_some() {
-            query_box.overlap_extents(&entities[idx].aabb)
+        let ov = if let Some(target_idx) = exclude_entity {
+            if rotations[target_idx].is_identity() && rotations[idx].is_identity() {
+                query_box.overlap_extents(&entities[idx].aabb)
+            } else {
+                entity_pair_overlap(
+                    &entities[target_idx],
+                    rotations[target_idx],
+                    &entities[idx],
+                    rotations[idx],
+                )
+            }
         } else {
-            entities[idx].aabb.overlap_extents(query_box)
+            entity_overlaps_region(&entities[idx], rotations[idx], query_box)
         };
         if let Some(ov) = ov {
             out.push((idx, ov));
@@ -1017,6 +1153,7 @@ fn emit_leaf_box_hits<C: BoxQueryCounter>(
 fn emit_leaf_ray_hits<C: RayQueryCounter>(
     slice: &[usize],
     entities: &[SnapshotEntityRecord],
+    rotations: &[Quat],
     ray: &RaySlab,
     counter: &mut C,
     out: &mut Vec<(usize, f64)>,
@@ -1024,10 +1161,20 @@ fn emit_leaf_ray_hits<C: RayQueryCounter>(
     debug_assert!(slice.len() <= MAX_LEAF_SIZE);
     for &idx in slice {
         counter.on_exact_entity_test();
-        if let Some(dist) = entities[idx]
-            .aabb
+        let hit_t = if rotations[idx].is_identity() {
+            entities[idx]
+                .aabb
+                .intersect_ray(ray.origin, ray.dir, ray.max_t)
+        } else {
+            Obb64::new(
+                entities[idx].position,
+                entities[idx].half_extents,
+                rotations[idx],
+            )
             .intersect_ray(ray.origin, ray.dir, ray.max_t)
-        {
+            .map(|h| h.t)
+        };
+        if let Some(dist) = hit_t {
             out.push((idx, dist));
         }
     }

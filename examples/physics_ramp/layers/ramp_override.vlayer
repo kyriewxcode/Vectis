@@ -1,0 +1,2 @@
+// Non-destructive override layer (empty by default for baseline M13 verification).
+schema_version 1

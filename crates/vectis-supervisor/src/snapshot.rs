@@ -53,9 +53,9 @@ fn provenance(root: &Path, s: &SnapshotManifest) -> Result<ProvenanceIndex, Prot
 use std::path::Path;
 
 use vectis_protocol::{
-    DiagnosticChannel, ErrorCode, InspectRequest, InspectResult, InspectedEntity, InspectedField,
-    PickRequest, PickResult, ProtocolError, SnapshotEntityRecord, SnapshotManifest,
-    SpatialQueryRequest, SpatialQueryResult,
+    is_identity_rotation, DiagnosticChannel, ErrorCode, InspectRequest, InspectResult,
+    InspectedEntity, InspectedField, PhysicsColliderShape, PickRequest, PickResult, ProtocolError,
+    SnapshotEntityRecord, SnapshotManifest, SpatialQueryRequest, SpatialQueryResult,
 };
 use vectis_spatial::run_spatial_query;
 use vectis_world::{
@@ -153,7 +153,12 @@ pub fn load_snapshot(
     Ok(snapshot)
 }
 
-fn entity_field_value(e: &SnapshotEntityRecord, field_path: &str) -> Option<serde_json::Value> {
+fn snapshot_entity_field_value(
+    snapshot: &SnapshotManifest,
+    e: &SnapshotEntityRecord,
+    field_path: &str,
+    explicit_request: bool,
+) -> Option<serde_json::Value> {
     match field_path {
         "asset" => Some(serde_json::json!(e.asset)),
         "position" => Some(serde_json::json!({
@@ -180,8 +185,147 @@ fn entity_field_value(e: &SnapshotEntityRecord, field_path: &str) -> Option<serd
         "color.r" => Some(serde_json::json!(e.color[0])),
         "color.g" => Some(serde_json::json!(e.color[1])),
         "color.b" => Some(serde_json::json!(e.color[2])),
+        "rotation" | "rotation.qx" | "rotation.qy" | "rotation.qz" | "rotation.qw" => {
+            let rot = snapshot.entity_rotation(&e.entity_id);
+            if !explicit_request && is_identity_rotation(&rot) {
+                return None;
+            }
+            match field_path {
+                "rotation" => Some(serde_json::json!({
+                    "qx": rot[0],
+                    "qy": rot[1],
+                    "qz": rot[2],
+                    "qw": rot[3]
+                })),
+                "rotation.qx" => Some(serde_json::json!(rot[0])),
+                "rotation.qy" => Some(serde_json::json!(rot[1])),
+                "rotation.qz" => Some(serde_json::json!(rot[2])),
+                "rotation.qw" => Some(serde_json::json!(rot[3])),
+                _ => None,
+            }
+        }
+        other if other.starts_with("physics.") => {
+            let spec = snapshot
+                .entity_initial_params(&e.entity_id)
+                .and_then(|p| p.physics.as_ref())?;
+            match other {
+                "physics.body" => Some(serde_json::json!(spec.body_kind)),
+                "physics.collider" => spec.collider.as_ref().map(|c| serde_json::json!(c)),
+                "physics.collider.x" => match spec.collider {
+                    Some(PhysicsColliderShape::Box { half_extents }) => {
+                        Some(serde_json::json!(half_extents.x))
+                    }
+                    _ => None,
+                },
+                "physics.collider.y" => match spec.collider {
+                    Some(PhysicsColliderShape::Box { half_extents }) => {
+                        Some(serde_json::json!(half_extents.y))
+                    }
+                    _ => None,
+                },
+                "physics.collider.z" => match spec.collider {
+                    Some(PhysicsColliderShape::Box { half_extents }) => {
+                        Some(serde_json::json!(half_extents.z))
+                    }
+                    _ => None,
+                },
+                "physics.collider.radius" => match spec.collider {
+                    Some(PhysicsColliderShape::Sphere { radius })
+                    | Some(PhysicsColliderShape::Capsule { radius, .. }) => {
+                        Some(serde_json::json!(radius))
+                    }
+                    _ => None,
+                },
+                "physics.collider.half_height" => match spec.collider {
+                    Some(PhysicsColliderShape::Capsule { half_height, .. }) => {
+                        Some(serde_json::json!(half_height))
+                    }
+                    _ => None,
+                },
+                "physics.mass" => spec.mass.map(|v| serde_json::json!(v)),
+                "physics.restitution" => Some(serde_json::json!(spec.restitution)),
+                "physics.friction" => Some(serde_json::json!(spec.friction)),
+                "physics.linear_damping" => Some(serde_json::json!(spec.linear_damping)),
+                "physics.angular_damping" => Some(serde_json::json!(spec.angular_damping)),
+                "physics.lock_rotation" => Some(serde_json::json!(spec.lock_rotation)),
+                "physics.collision_group" => Some(serde_json::json!(spec.collision_group)),
+                "physics.collision_mask" => Some(serde_json::json!(spec.collision_mask)),
+                "physics.linear_velocity.x" => {
+                    spec.initial_linear_velocity.map(|v| serde_json::json!(v.x))
+                }
+                "physics.linear_velocity.y" => {
+                    spec.initial_linear_velocity.map(|v| serde_json::json!(v.y))
+                }
+                "physics.linear_velocity.z" => {
+                    spec.initial_linear_velocity.map(|v| serde_json::json!(v.z))
+                }
+                "physics.angular_velocity.x" => spec
+                    .initial_angular_velocity
+                    .map(|v| serde_json::json!(v.x)),
+                "physics.angular_velocity.y" => spec
+                    .initial_angular_velocity
+                    .map(|v| serde_json::json!(v.y)),
+                "physics.angular_velocity.z" => spec
+                    .initial_angular_velocity
+                    .map(|v| serde_json::json!(v.z)),
+                "physics.suspension.rest_length" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.rest_length)),
+                "physics.suspension.max_travel" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.max_travel)),
+                "physics.suspension.stiffness" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.stiffness)),
+                "physics.suspension.damping" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.damping)),
+                "physics.suspension.wheel_radius" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.wheel_radius)),
+                "physics.suspension.wheel_width" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.wheel_width)),
+                "physics.suspension.max_steer_deg" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.max_steer_deg)),
+                "physics.suspension.max_drive_torque" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.max_drive_torque)),
+                "physics.suspension.max_brake_torque" => spec
+                    .suspension
+                    .as_ref()
+                    .map(|s| serde_json::json!(s.max_brake_torque)),
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+fn lookup_field_provenance<'a>(
+    index: &'a ProvenanceIndex,
+    entity_id: &str,
+    field_path: &str,
+) -> Option<&'a vectis_protocol::SourceLocation> {
+    index.lookup(entity_id, field_path).or_else(|| {
+        if matches!(
+            field_path,
+            "rotation.qx" | "rotation.qy" | "rotation.qz" | "rotation.qw"
+        ) {
+            index.lookup(entity_id, "rotation")
+        } else {
+            None
+        }
+    })
 }
 
 fn check_source_stale(loc: &vectis_protocol::SourceLocation) -> bool {
@@ -303,13 +447,13 @@ pub fn pick_snapshot(req: &PickRequest) -> Result<PickResult, ProtocolError> {
     let provenance_index = provenance(&req.snapshot_root, &snapshot)?;
 
     let (effective_value, provenance, source_stale) = if let Some(ref fpath) = req.field_path {
-        let val = entity_field_value(entity, fpath).ok_or_else(|| {
+        let val = snapshot_entity_field_value(&snapshot, entity, fpath, true).ok_or_else(|| {
             ProtocolError::new(
                 ErrorCode::InvalidArgument,
                 format!("unknown entity field_path '{fpath}'"),
             )
         })?;
-        let prov = provenance_index.lookup(&entity_id, fpath).cloned();
+        let prov = lookup_field_provenance(&provenance_index, &entity_id, fpath).cloned();
         let stale = prov.as_ref().is_some_and(check_source_stale);
         (Some(val), prov, stale)
     } else {
@@ -383,8 +527,8 @@ pub(crate) fn inspect_selected(
             if filter.is_some_and(|fields| !fields.contains(fpath)) {
                 continue;
             }
-            if let Some(val) = entity_field_value(e, fpath) {
-                let prov = prov_index.lookup(&e.entity_id, fpath).cloned();
+            if let Some(val) = snapshot_entity_field_value(&snapshot, e, fpath, filter.is_some()) {
+                let prov = lookup_field_provenance(&prov_index, &e.entity_id, fpath).cloned();
                 let stale = prov.as_ref().is_some_and(&mut stale_file);
                 fields.push(InspectedField {
                     field_path: fpath.to_string(),
@@ -401,6 +545,9 @@ pub(crate) fn inspect_selected(
             intersected_chunks: e.intersected_chunks.clone(),
             mesh_hash: e.mesh_hash.clone(),
             aabb: e.aabb,
+            rotation: snapshot.entity_rotation(&e.entity_id),
+            physics_state: snapshot.entity_physics_state(&e.entity_id).cloned(),
+            initial_params: snapshot.entity_initial_params(&e.entity_id).cloned(),
             fields,
         });
     }
@@ -412,6 +559,8 @@ pub(crate) fn inspect_selected(
             chunk_size: snapshot.chunk_size,
             units: "meters".to_string(),
             sun_angle_deg: snapshot.sun_angle_deg,
+            physics: (!snapshot.timings_ms.physics.is_default())
+                .then(|| snapshot.timings_ms.physics.clone()),
         };
         for &fpath in MergedWorldGlobals::all_field_paths() {
             if filter.is_some_and(|fields| !fields.contains(fpath)) {

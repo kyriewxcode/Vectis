@@ -1,0 +1,294 @@
+// Per-chunk static road ground colliders (exact top y = 0.0 m), physical curbs (|d| = 6.34 m,
+// height 0.15 m matching shaders/city.hlsl streetSurface), beveled speed bump (h = 0.11 m),
+// seamless 8-degree entry/exit ramp + elevated deck, and M16 2-step plaza stair.
+schema_version 1
+
+// ============================================================================
+// 1. Per-Chunk Static Ground Colliders (top surface exact y = 0.0 m, thickness 1.0 m)
+//    One entity per chunk so missing collision chunks stall M14/M15 cleanly.
+// ============================================================================
+
+entity "ground_chunk_0_0" {
+    asset "builtin:box"
+    position x=128.0 y=-0.5 z=128.0
+    half_extents x=128.0 y=0.5 z=128.0
+    color r=0.22 g=0.23 b=0.25
+    physics {
+        body "static"
+        collider "box" x=128.0 y=0.5 z=128.0
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "ground_chunk_1_0" {
+    asset "builtin:box"
+    position x=384.0 y=-0.5 z=128.0
+    half_extents x=128.0 y=0.5 z=128.0
+    color r=0.22 g=0.23 b=0.25
+    physics {
+        body "static"
+        collider "box" x=128.0 y=0.5 z=128.0
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "ground_chunk_0_1" {
+    asset "builtin:box"
+    position x=128.0 y=-0.5 z=384.0
+    half_extents x=128.0 y=0.5 z=128.0
+    color r=0.22 g=0.23 b=0.25
+    physics {
+        body "static"
+        collider "box" x=128.0 y=0.5 z=128.0
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "ground_chunk_1_1" {
+    asset "builtin:box"
+    position x=384.0 y=-0.5 z=384.0
+    half_extents x=128.0 y=0.5 z=128.0
+    color r=0.22 g=0.23 b=0.25
+    physics {
+        body "static"
+        collider "box" x=128.0 y=0.5 z=128.0
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+// ============================================================================
+// 2. Test-Track Speed Bump (West Avenue Z = 256.0, X = 82.0 m)
+//    Beveled 3-box trapezoid: peak height 0.11 m, total chord 1.20 m, width 11.6 m.
+// ============================================================================
+
+entity "speed_bump_entry" {
+    asset "builtin:box"
+    position x=81.7586 y=0.01593 z=256.0
+    half_extents x=0.25598 y=0.04 z=5.8
+    rotation roll=12.4074
+    color r=0.88 g=0.68 b=0.14
+    physics {
+        body "static"
+        collider "box" x=0.25598 y=0.04 z=5.8
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "speed_bump_crown" {
+    asset "builtin:box"
+    position x=82.0 y=0.055 z=256.0
+    half_extents x=0.25 y=0.055 z=5.8
+    color r=0.92 g=0.72 b=0.12
+    physics {
+        body "static"
+        collider "box" x=0.25 y=0.055 z=5.8
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "speed_bump_exit" {
+    asset "builtin:box"
+    position x=82.2414 y=0.01593 z=256.0
+    half_extents x=0.25598 y=0.04 z=5.8
+    rotation roll=-12.4074
+    color r=0.88 g=0.68 b=0.14
+    physics {
+        body "static"
+        collider "box" x=0.25598 y=0.04 z=5.8
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+// ============================================================================
+// 3. Seamless 8-Degree Entry/Exit Ramp + Elevated Deck (West Avenue Z = 256.0, X = 134..162 m)
+//    y_center = half_len*sin(8 deg) - half_thick*cos(8 deg) = 0.497812 m (lower top edge at y=0.0).
+//    Elevated deck top y = 2 * 5.0 * sin(8 deg) = 1.391731 m.
+// ============================================================================
+
+entity "ramp_up_01" {
+    asset "builtin:box"
+    position x=139.0 y=0.497812 z=256.0
+    half_extents x=5.0 y=0.20 z=5.6
+    rotation roll=8.0
+    color r=0.42 g=0.46 b=0.52
+    physics {
+        body "static"
+        collider "box" x=5.0 y=0.20 z=5.6
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "ramp_deck_01" {
+    asset "builtin:box"
+    position x=148.0 y=1.191731 z=256.0
+    half_extents x=4.20 y=0.20 z=5.6
+    color r=0.45 g=0.49 b=0.55
+    physics {
+        body "static"
+        collider "box" x=4.20 y=0.20 z=5.6
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+entity "ramp_down_01" {
+    asset "builtin:box"
+    position x=157.0 y=0.497812 z=256.0
+    half_extents x=5.0 y=0.20 z=5.6
+    rotation roll=-8.0
+    color r=0.42 g=0.46 b=0.52
+    physics {
+        body "static"
+        collider "box" x=5.0 y=0.20 z=5.6
+        restitution 0.0
+        friction 1.0
+    }
+}
+
+// ============================================================================
+// 4. Physical Curbs (|d| = 6.34 m, width 0.36 m, height 0.15 m; broken at (256,256) crosswalks)
+// ============================================================================
+
+entity "curb_west_south" {
+    asset "builtin:box"
+    position x=129.6 y=0.075 z=249.66
+    half_extents x=117.6 y=0.075 z=0.18
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=117.6 y=0.075 z=0.18
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_west_north" {
+    asset "builtin:box"
+    position x=129.6 y=0.075 z=262.34
+    half_extents x=117.6 y=0.075 z=0.18
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=117.6 y=0.075 z=0.18
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_east_south" {
+    asset "builtin:box"
+    position x=382.4 y=0.075 z=249.66
+    half_extents x=117.6 y=0.075 z=0.18
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=117.6 y=0.075 z=0.18
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_east_north" {
+    asset "builtin:box"
+    position x=382.4 y=0.075 z=262.34
+    half_extents x=117.6 y=0.075 z=0.18
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=117.6 y=0.075 z=0.18
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_south_west" {
+    asset "builtin:box"
+    position x=249.66 y=0.075 z=129.6
+    half_extents x=0.18 y=0.075 z=117.6
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=0.18 y=0.075 z=117.6
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_south_east" {
+    asset "builtin:box"
+    position x=262.34 y=0.075 z=129.6
+    half_extents x=0.18 y=0.075 z=117.6
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=0.18 y=0.075 z=117.6
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_north_west" {
+    asset "builtin:box"
+    position x=249.66 y=0.075 z=382.4
+    half_extents x=0.18 y=0.075 z=117.6
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=0.18 y=0.075 z=117.6
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+entity "curb_north_east" {
+    asset "builtin:box"
+    position x=262.34 y=0.075 z=382.4
+    half_extents x=0.18 y=0.075 z=117.6
+    color r=0.68 g=0.69 b=0.71
+    physics {
+        body "static"
+        collider "box" x=0.18 y=0.075 z=117.6
+        restitution 0.0
+        friction 0.85
+    }
+}
+
+// ============================================================================
+// 5. M16 Stopping-Zone Sidewalk & 2-Step Plaza Stair (South Avenue East Side, Z = 208..224 m)
+//    Character exits parked sedan around (260, 0, 216), walks +X over curb_south_east (0.15 m),
+//    crosses sidewalk_plaza_step1 (0.15 m), and steps up plaza_stair_step2 (0.30 m).
+// ============================================================================
+
+entity "sidewalk_plaza_step1" {
+    asset "builtin:box"
+    position x=264.26 y=0.075 z=216.0
+    half_extents x=1.74 y=0.075 z=8.0
+    color r=0.64 g=0.65 b=0.67
+    physics {
+        body "static"
+        collider "box" x=1.74 y=0.075 z=8.0
+        restitution 0.0
+        friction 0.9
+    }
+}
+
+entity "plaza_stair_step2" {
+    asset "builtin:box"
+    position x=267.5 y=0.15 z=216.0
+    half_extents x=1.5 y=0.15 z=8.0
+    color r=0.58 g=0.60 b=0.64
+    physics {
+        body "static"
+        collider "box" x=1.5 y=0.15 z=8.0
+        restitution 0.0
+        friction 0.9
+    }
+}

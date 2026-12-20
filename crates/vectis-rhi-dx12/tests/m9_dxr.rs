@@ -153,14 +153,19 @@ fn m9_offscreen_reflection_shadow_and_retirement() -> anyhow::Result<()> {
     assert_eq!(empty.telemetry.dxr.unwrap().instances, 0);
     assert!(empty.ids()?.iter().all(|&id| id == 0));
 
-    // All three queued frames need their own acceleration structures,
-    // scratch and instance data until their fences signal. The next batch
-    // may reuse these allocations without increasing the live byte count.
+    // All three queued frames need their own TLAS, scratch and instance data
+    // until their fences signal, while sharing the immutable cached static BLAS
+    // when geometry uploads do not change. The next batch reuses all pooled
+    // allocations without increasing the live byte count.
     view.sun = Some([0., 0.]);
+    let blas_before_batches = renderer.dxr_blas_rebuilds();
+    let tlas_before_batches = renderer.dxr_tlas_rebuilds();
+    let mut first_bytes = 0;
     let mut peak = 0;
     for batch in 0_u64..2 {
         let hold = renderer.hold()?;
         let mut last = 0;
+        let mut prev_bytes = 0;
         for i in 0..3 {
             behind.color = if (i + batch).is_multiple_of(2) {
                 [1., 0., 0.]
@@ -174,14 +179,28 @@ fn m9_offscreen_reflection_shadow_and_retirement() -> anyhow::Result<()> {
             )?;
             last = renderer.submit(100 + 3 * batch + i, &view)?;
             assert!(renderer.completed() < last);
-            if batch == 0 && i == 0 {
-                peak = 3 * renderer.dxr_bytes();
-                assert!(peak > 0);
+            let live = renderer.dxr_bytes();
+            if batch == 0 {
+                if i == 0 {
+                    first_bytes = live;
+                    assert!(first_bytes > 0);
+                } else {
+                    assert!(
+                        live > prev_bytes,
+                        "expected distinct in-flight TLAS/scratch/instance buffers: prev={prev_bytes} live={live}"
+                    );
+                }
+                prev_bytes = live;
+                if i == 2 {
+                    peak = live;
+                    assert!(
+                        peak <= 3 * first_bytes,
+                        "shared BLAS should not exceed 3x first frame: peak={peak} first={first_bytes}"
+                    );
+                }
+            } else {
+                assert_eq!(live, peak);
             }
-            assert_eq!(
-                renderer.dxr_bytes(),
-                if batch == 0 { peak / 3 * (i + 1) } else { peak }
-            );
         }
         hold.release()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -209,6 +228,12 @@ fn m9_offscreen_reflection_shadow_and_retirement() -> anyhow::Result<()> {
         }
         assert_eq!(renderer.dxr_bytes(), peak);
     }
+    assert_eq!(
+        renderer.dxr_blas_rebuilds(),
+        blas_before_batches + 1,
+        "cached BLAS should build once and be reused across all 6 TLAS-only updates"
+    );
+    assert_eq!(renderer.dxr_tlas_rebuilds(), tlas_before_batches + 6);
     renderer.drain()?;
     assert!(renderer.dxr_bytes() > 0 && renderer.dxr_bytes() < peak);
     view.dxr = false;

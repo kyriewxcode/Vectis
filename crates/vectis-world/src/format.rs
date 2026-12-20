@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vectis_math::{Aabb64, ChunkCoord, DVec3};
-use vectis_protocol::{ErrorCode, ProtocolError, SnapshotEntityRecord, SourceLocation};
+use vectis_math::{Aabb64, ChunkCoord, DVec3, Quat};
+use vectis_protocol::{
+    identity_rotation_xyzw, is_identity_rotation, EntityInitialParams, EntityPhysicsSpec,
+    ErrorCode, PhysicsBackendKind, PhysicsBodyKind, PhysicsBodyState, PhysicsConfig,
+    PhysicsContact, PhysicsWorldSpaceMode, ProtocolError, SnapshotEntityRecord, SourceLocation,
+};
 
 pub const CHUNK_FORMAT_VERSION: u32 = 1;
 
@@ -29,6 +33,15 @@ pub struct ChunkStaticInstance {
     pub half_extents: DVec3,
     pub color: [f32; 3],
     pub aabb: Aabb64,
+    /// Unit orientation quaternion `[x, y, z, w]` (omitted from JSON when identity for V0.2 compat).
+    #[serde(
+        default = "identity_rotation_xyzw",
+        skip_serializing_if = "is_identity_rotation"
+    )]
+    pub rotation: [f64; 4],
+    /// Optional authored physics specification preserved separately from runtime physics state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<EntityPhysicsSpec>,
 }
 
 impl ChunkStaticInstance {
@@ -43,6 +56,16 @@ impl ChunkStaticInstance {
             half_extents: self.half_extents,
             color: self.color,
             aabb: self.aabb,
+        }
+    }
+
+    /// Extract immutable authored initial parameters preserved independently of runtime physics.
+    pub fn to_initial_params(&self) -> EntityInitialParams {
+        EntityInitialParams {
+            position: self.world_position,
+            rotation: self.rotation,
+            half_extents: self.half_extents,
+            physics: self.physics.clone(),
         }
     }
 }
@@ -113,6 +136,9 @@ pub struct WorldManifest {
     pub shared_meshes: BTreeMap<String, String>,
     pub dependencies: Vec<DependencyEntry>,
     pub provenance_file: PathBuf,
+    /// Optional world-level physics defaults authored in `.vworld` (omitted when absent for V0.2 compat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<PhysicsConfig>,
 }
 
 /// Persisted field provenance index (`revisions/<world_revision>/provenance.json`).
@@ -327,6 +353,211 @@ pub fn compute_logic_hash(
         hasher.update(canonical_f32_bits(e.color[0]));
         hasher.update(canonical_f32_bits(e.color[1]));
         hasher.update(canonical_f32_bits(e.color[2]));
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn backend_kind_tag(kind: PhysicsBackendKind) -> u8 {
+    match kind {
+        PhysicsBackendKind::Disabled => 0,
+        PhysicsBackendKind::Jolt => 1,
+    }
+}
+
+fn world_space_mode_tag(mode: PhysicsWorldSpaceMode) -> u8 {
+    match mode {
+        PhysicsWorldSpaceMode::Auto => 0,
+        PhysicsWorldSpaceMode::WorldF64 => 1,
+        PhysicsWorldSpaceMode::LocalOrigin => 2,
+    }
+}
+
+fn body_kind_tag(kind: PhysicsBodyKind) -> u8 {
+    match kind {
+        PhysicsBodyKind::Static => 0,
+        PhysicsBodyKind::Dynamic => 1,
+        PhysicsBodyKind::Kinematic => 2,
+    }
+}
+
+/// Versioned deterministic logic hash (V0.3):
+///
+/// - When physics is disabled, all entity rotations are identity, and no runtime physics state or
+///   contacts exist, delegates directly to [`compute_logic_hash`] (`VECTIS_LOGIC_HASH_V1`) so all
+///   V0.1 and V0.2 worlds preserve bit-for-bit identical logic hashes.
+/// - Otherwise hashes under `VECTIS_LOGIC_HASH_V2`, incorporating canonicalized entity rotations,
+///   physics configuration, runtime rigid-body velocities/flags/contacts, and sorted contact pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_logic_hash_v2(
+    tick: u64,
+    rng_state: u64,
+    chunk_size: f64,
+    sun_angle_deg: [f64; 2],
+    resident_chunks: &[ChunkCoord],
+    entities: &[SnapshotEntityRecord],
+    entity_rotations: &BTreeMap<String, [f64; 4]>,
+    physics_config: &PhysicsConfig,
+    entity_physics: &BTreeMap<String, PhysicsBodyState>,
+    physics_contacts: &[PhysicsContact],
+) -> String {
+    let all_rotations_identity = entity_rotations.values().all(is_identity_rotation);
+    if !physics_config.enabled
+        && all_rotations_identity
+        && entity_physics.is_empty()
+        && physics_contacts.is_empty()
+    {
+        return compute_logic_hash(
+            tick,
+            rng_state,
+            chunk_size,
+            sun_angle_deg,
+            resident_chunks,
+            entities,
+        );
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"VECTIS_LOGIC_HASH_V2");
+    hasher.update(tick.to_le_bytes());
+    hasher.update(rng_state.to_le_bytes());
+    hasher.update(canonical_f64_bits(chunk_size));
+    hasher.update(canonical_f64_bits(sun_angle_deg[0]));
+    hasher.update(canonical_f64_bits(sun_angle_deg[1]));
+
+    // Physics configuration.
+    hasher.update([
+        u8::from(physics_config.enabled),
+        backend_kind_tag(physics_config.backend),
+        world_space_mode_tag(physics_config.large_world_mode),
+    ]);
+    hasher.update(physics_config.fixed_dt_hz.to_le_bytes());
+    hasher.update(physics_config.substeps.to_le_bytes());
+    for g in physics_config.gravity {
+        hasher.update(canonical_f64_bits(g));
+    }
+
+    let mut sorted_chunks = resident_chunks.to_vec();
+    sorted_chunks.sort();
+    sorted_chunks.dedup();
+    hasher.update((sorted_chunks.len() as u64).to_le_bytes());
+    for c in &sorted_chunks {
+        hasher.update(c.x.to_le_bytes());
+        hasher.update(c.z.to_le_bytes());
+    }
+
+    let mut sorted_entities: Vec<&SnapshotEntityRecord> = entities.iter().collect();
+    sorted_entities.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+    hasher.update((sorted_entities.len() as u64).to_le_bytes());
+    for e in sorted_entities {
+        hasher.update((e.entity_id.len() as u64).to_le_bytes());
+        hasher.update(e.entity_id.as_bytes());
+        hasher.update(e.home_chunk.x.to_le_bytes());
+        hasher.update(e.home_chunk.z.to_le_bytes());
+        let mut ic = e.intersected_chunks.clone();
+        ic.sort();
+        hasher.update((ic.len() as u64).to_le_bytes());
+        for c in &ic {
+            hasher.update(c.x.to_le_bytes());
+            hasher.update(c.z.to_le_bytes());
+        }
+        hasher.update((e.asset.len() as u64).to_le_bytes());
+        hasher.update(e.asset.as_bytes());
+        hasher.update((e.mesh_hash.len() as u64).to_le_bytes());
+        hasher.update(e.mesh_hash.as_bytes());
+        hasher.update(canonical_f64_bits(e.position.x));
+        hasher.update(canonical_f64_bits(e.position.y));
+        hasher.update(canonical_f64_bits(e.position.z));
+        hasher.update(canonical_f64_bits(e.half_extents.x));
+        hasher.update(canonical_f64_bits(e.half_extents.y));
+        hasher.update(canonical_f64_bits(e.half_extents.z));
+        hasher.update(canonical_f32_bits(e.color[0]));
+        hasher.update(canonical_f32_bits(e.color[1]));
+        hasher.update(canonical_f32_bits(e.color[2]));
+
+        let rot = entity_rotations
+            .get(&e.entity_id)
+            .copied()
+            .unwrap_or_else(identity_rotation_xyzw);
+        let q = Quat::from_xyzw(rot).canonicalize();
+        hasher.update(canonical_f64_bits(q.x));
+        hasher.update(canonical_f64_bits(q.y));
+        hasher.update(canonical_f64_bits(q.z));
+        hasher.update(canonical_f64_bits(q.w));
+
+        match entity_physics.get(&e.entity_id) {
+            None => hasher.update([0u8]),
+            Some(st) => {
+                hasher.update([
+                    1u8,
+                    body_kind_tag(st.body_kind),
+                    u8::from(st.sleeping),
+                    u8::from(st.grounded),
+                ]);
+                hasher.update(canonical_f64_bits(st.linear_velocity.x));
+                hasher.update(canonical_f64_bits(st.linear_velocity.y));
+                hasher.update(canonical_f64_bits(st.linear_velocity.z));
+                hasher.update(canonical_f64_bits(st.angular_velocity.x));
+                hasher.update(canonical_f64_bits(st.angular_velocity.y));
+                hasher.update(canonical_f64_bits(st.angular_velocity.z));
+                let mut contacts = st.contacts.clone();
+                contacts.sort();
+                contacts.dedup();
+                hasher.update((contacts.len() as u64).to_le_bytes());
+                for cid in &contacts {
+                    hasher.update((cid.len() as u64).to_le_bytes());
+                    hasher.update(cid.as_bytes());
+                }
+            }
+        }
+    }
+
+    // Canonicalize and sort contacts deterministically.
+    let mut sorted_contacts: Vec<PhysicsContact> = physics_contacts
+        .iter()
+        .map(|c| {
+            if c.entity_a <= c.entity_b {
+                c.clone()
+            } else {
+                PhysicsContact {
+                    entity_a: c.entity_b.clone(),
+                    entity_b: c.entity_a.clone(),
+                    point: c.point,
+                    normal: -c.normal,
+                    penetration_depth: c.penetration_depth,
+                    normal_impulse: c.normal_impulse,
+                }
+            }
+        })
+        .collect();
+    sorted_contacts.sort_by(|a, b| {
+        a.entity_a
+            .cmp(&b.entity_a)
+            .then_with(|| a.entity_b.cmp(&b.entity_b))
+            .then_with(|| a.point.x.total_cmp(&b.point.x))
+            .then_with(|| a.point.y.total_cmp(&b.point.y))
+            .then_with(|| a.point.z.total_cmp(&b.point.z))
+    });
+    hasher.update((sorted_contacts.len() as u64).to_le_bytes());
+    for c in &sorted_contacts {
+        hasher.update((c.entity_a.len() as u64).to_le_bytes());
+        hasher.update(c.entity_a.as_bytes());
+        hasher.update((c.entity_b.len() as u64).to_le_bytes());
+        hasher.update(c.entity_b.as_bytes());
+        hasher.update(canonical_f64_bits(c.point.x));
+        hasher.update(canonical_f64_bits(c.point.y));
+        hasher.update(canonical_f64_bits(c.point.z));
+        hasher.update(canonical_f64_bits(c.normal.x));
+        hasher.update(canonical_f64_bits(c.normal.y));
+        hasher.update(canonical_f64_bits(c.normal.z));
+        hasher.update(canonical_f64_bits(c.penetration_depth));
+        hasher.update(canonical_f64_bits(c.normal_impulse));
     }
 
     let digest = hasher.finalize();

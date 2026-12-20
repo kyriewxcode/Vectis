@@ -1,0 +1,22 @@
+[package]
+name = "vectis-physics-jolt"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+description = "Pinned JoltPhysics v5.7.0 backend and pure-Rust fallback for Vectis V0.3"
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["jolt", "double-precision"]
+jolt = []
+double-precision = ["jolt"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

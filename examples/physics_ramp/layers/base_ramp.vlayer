@@ -1,0 +1,63 @@
+// Base layer declaring floor, 30-degree ramp, non-equilateral tumbling box, and 45-degree marker.
+schema_version 1
+
+entity "static_floor" {
+    asset "builtin:box"
+    position x=32.0 y=-0.5 z=32.0
+    half_extents x=24.0 y=0.5 z=24.0
+    color r=0.35 g=0.38 b=0.42
+    physics {
+        body "static"
+        collider "box" x=24.0 y=0.5 z=24.0
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+// 30-degree pitch ramp (half_extents = 4.0 x 0.25 x 6.0):
+// Lower top edge at z_local=+6, y_local=+0.25 lies at y_world = 2.78349365 - 6*sin(30) + 0.25*cos(30) = 0.0 m.
+entity "tilted_ramp" {
+    asset "builtin:box"
+    position x=32.0 y=2.78349365 z=32.0
+    half_extents x=4.0 y=0.25 z=6.0
+    rotation pitch=30.0 yaw=0.0 roll=0.0
+    color r=0.28 g=0.56 b=0.78
+    physics {
+        body "static"
+        collider "box" x=4.0 y=0.25 z=6.0
+        restitution 0.05
+        friction 0.45
+    }
+}
+
+// Non-equilateral dynamic box positioned above the upper slope so it tumbles down the ramp.
+entity "tumbling_box" {
+    asset "builtin:box"
+    position x=32.0 y=5.8 z=29.0
+    half_extents x=0.9 y=0.4 z=0.6
+    rotation pitch=15.0 yaw=20.0 roll=10.0
+    color r=0.92 g=0.42 b=0.14
+    physics {
+        body "dynamic"
+        collider "box" x=0.9 y=0.4 z=0.6
+        mass 15.0
+        restitution 0.1
+        friction 0.4
+        lock_rotation #false
+    }
+}
+
+// Static 45-degree rotated cube whose outer AABB corner at (45.2, *, 33.2) lies outside its OBB.
+entity "rotated_marker" {
+    asset "builtin:box"
+    position x=44.0 y=1.0 z=32.0
+    half_extents x=1.0 y=1.0 z=1.0
+    rotation pitch=0.0 yaw=45.0 roll=0.0
+    color r=0.24 g=0.76 b=0.44
+    physics {
+        body "static"
+        collider "box" x=1.0 y=1.0 z=1.0
+        restitution 0.0
+        friction 0.6
+    }
+}

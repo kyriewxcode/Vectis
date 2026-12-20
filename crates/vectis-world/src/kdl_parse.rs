@@ -7,16 +7,22 @@ use std::path::{Path, PathBuf};
 
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use sha2::{Digest, Sha256};
-use vectis_math::{Aabb64, ChunkCoord, DVec3, DEFAULT_CHUNK_SIZE_METERS};
+use vectis_math::{Aabb64, ChunkCoord, DVec3, Quat, DEFAULT_CHUNK_SIZE_METERS};
 use vectis_protocol::{
-    ErrorCode, ProtocolError, SourceLocation, WorldValidateReport, WorldValidationIssue,
+    is_identity_rotation, EntityInitialParams, EntityPhysicsSpec, ErrorCode, PhysicsConfig,
+    ProtocolError, SourceLocation, WorldValidateReport, WorldValidationIssue,
 };
 
 use crate::assets::{
-    classify_world_asset, home_chunk_for_aabb, transform_local_bounds_to_world, WorldAssetKind,
-    UNIT_BOX_LOCAL_BOUNDS,
+    classify_world_asset, home_chunk_for_aabb, transform_local_bounds_to_world_rotated,
+    WorldAssetKind, UNIT_BOX_LOCAL_BOUNDS,
 };
 use crate::gltf_import::{import_gltf_static_with_settings, GltfImportSettings, ImportedGltfAsset};
+use crate::kdl_physics::{
+    apply_rotation_override, apply_rotation_to_new_entity, entity_rotation_or_physics_field_json,
+    merge_entity_physics, parse_entity_physics_block, parse_rotation_node,
+    parse_world_physics_block, PartialPhysics, PartialRotation,
+};
 
 pub const WORLD_SCHEMA_VERSION: u32 = 1;
 pub const WORLD_GLOBAL_KEY: &str = "__world__";
@@ -111,14 +117,26 @@ pub struct MergedEntity {
     pub entity_id: String,
     pub asset: String,
     pub position: DVec3,
+    pub rotation: [f64; 4],
+    pub rotation_euler_deg: Option<[f64; 3]>,
     pub half_extents: DVec3,
     pub color: [f32; 3],
+    pub physics: Option<EntityPhysicsSpec>,
     pub home_chunk: ChunkCoord,
     pub intersected_chunks: Vec<ChunkCoord>,
     pub aabb: Aabb64,
 }
 
 impl MergedEntity {
+    pub fn to_initial_params(&self) -> EntityInitialParams {
+        EntityInitialParams {
+            position: self.position,
+            rotation: self.rotation,
+            half_extents: self.half_extents,
+            physics: self.physics.clone(),
+        }
+    }
+
     pub fn field_value_json(&self, field_path: &str) -> Option<serde_json::Value> {
         match field_path {
             "asset" => Some(serde_json::json!(self.asset)),
@@ -146,7 +164,12 @@ impl MergedEntity {
             "color.r" => Some(serde_json::json!(self.color[0])),
             "color.g" => Some(serde_json::json!(self.color[1])),
             "color.b" => Some(serde_json::json!(self.color[2])),
-            _ => None,
+            other => entity_rotation_or_physics_field_json(
+                self.rotation,
+                self.rotation_euler_deg,
+                self.physics.as_ref(),
+                other,
+            ),
         }
     }
 
@@ -162,6 +185,44 @@ impl MergedEntity {
             "color.r",
             "color.g",
             "color.b",
+            "rotation",
+            "rotation.qx",
+            "rotation.qy",
+            "rotation.qz",
+            "rotation.qw",
+            "rotation.pitch",
+            "rotation.yaw",
+            "rotation.roll",
+            "physics.body",
+            "physics.collider",
+            "physics.collider.x",
+            "physics.collider.y",
+            "physics.collider.z",
+            "physics.collider.radius",
+            "physics.collider.half_height",
+            "physics.mass",
+            "physics.restitution",
+            "physics.friction",
+            "physics.linear_damping",
+            "physics.angular_damping",
+            "physics.lock_rotation",
+            "physics.collision_group",
+            "physics.collision_mask",
+            "physics.linear_velocity.x",
+            "physics.linear_velocity.y",
+            "physics.linear_velocity.z",
+            "physics.angular_velocity.x",
+            "physics.angular_velocity.y",
+            "physics.angular_velocity.z",
+            "physics.suspension.rest_length",
+            "physics.suspension.max_travel",
+            "physics.suspension.stiffness",
+            "physics.suspension.damping",
+            "physics.suspension.wheel_radius",
+            "physics.suspension.wheel_width",
+            "physics.suspension.max_steer_deg",
+            "physics.suspension.max_drive_torque",
+            "physics.suspension.max_brake_torque",
         ]
     }
 }
@@ -173,6 +234,7 @@ pub struct MergedWorldGlobals {
     pub chunk_size: f64,
     pub units: String,
     pub sun_angle_deg: [f64; 2], // [azimuth, elevation]
+    pub physics: Option<PhysicsConfig>,
 }
 
 impl MergedWorldGlobals {
@@ -186,6 +248,36 @@ impl MergedWorldGlobals {
             })),
             "lighting.sun_angle.azimuth" => Some(serde_json::json!(self.sun_angle_deg[0])),
             "lighting.sun_angle.elevation" => Some(serde_json::json!(self.sun_angle_deg[1])),
+            "physics.enabled" => self.physics.as_ref().map(|p| serde_json::json!(p.enabled)),
+            "physics.backend" => self.physics.as_ref().map(|p| serde_json::json!(p.backend)),
+            "physics.fixed_dt_hz" => self
+                .physics
+                .as_ref()
+                .map(|p| serde_json::json!(p.fixed_dt_hz)),
+            "physics.substeps" => self.physics.as_ref().map(|p| serde_json::json!(p.substeps)),
+            "physics.large_world_mode" => self
+                .physics
+                .as_ref()
+                .map(|p| serde_json::json!(p.large_world_mode)),
+            "physics.gravity" => self.physics.as_ref().map(|p| {
+                serde_json::json!({
+                    "x": p.gravity[0],
+                    "y": p.gravity[1],
+                    "z": p.gravity[2]
+                })
+            }),
+            "physics.gravity.x" => self
+                .physics
+                .as_ref()
+                .map(|p| serde_json::json!(p.gravity[0])),
+            "physics.gravity.y" => self
+                .physics
+                .as_ref()
+                .map(|p| serde_json::json!(p.gravity[1])),
+            "physics.gravity.z" => self
+                .physics
+                .as_ref()
+                .map(|p| serde_json::json!(p.gravity[2])),
             _ => None,
         }
     }
@@ -197,6 +289,15 @@ impl MergedWorldGlobals {
             "lighting.sun_angle",
             "lighting.sun_angle.azimuth",
             "lighting.sun_angle.elevation",
+            "physics.enabled",
+            "physics.backend",
+            "physics.fixed_dt_hz",
+            "physics.substeps",
+            "physics.large_world_mode",
+            "physics.gravity",
+            "physics.gravity.x",
+            "physics.gravity.y",
+            "physics.gravity.z",
         ]
     }
 }
@@ -253,6 +354,8 @@ struct PartialEntity {
     col_r: Option<(f32, SourceLocation)>,
     col_g: Option<(f32, SourceLocation)>,
     col_b: Option<(f32, SourceLocation)>,
+    rotation: Option<PartialRotation>,
+    physics: Option<PartialPhysics>,
 }
 
 impl PartialEntity {
@@ -268,6 +371,8 @@ impl PartialEntity {
             col_r: None,
             col_g: None,
             col_b: None,
+            rotation: None,
+            physics: None,
         }
     }
 }
@@ -799,6 +904,16 @@ fn parse_entity_body(
                     }
                 }
             }
+            "rotation" => {
+                partial.rotation = Some(parse_rotation_node(
+                    child, entity_id, file, layer, line_index, hash, issues,
+                ));
+            }
+            "physics" => {
+                partial.physics = Some(parse_entity_physics_block(
+                    child, entity_id, file, layer, line_index, hash, issues,
+                ));
+            }
             other => {
                 issues.push(WorldValidationIssue {
                     code: "UNKNOWN_FIELD".to_string(),
@@ -872,6 +987,7 @@ pub fn load_and_merge_world_with_assets(
     let mut chunk_size = DEFAULT_CHUNK_SIZE_METERS;
     let mut units = "meters".to_string();
     let mut sun_angle = [35.0_f64, 55.0_f64];
+    let mut world_physics: Option<PhysicsConfig> = None;
     let mut layers: Vec<LayerRef> = Vec::new();
     let mut provenance: BTreeMap<(String, String), SourceLocation> = BTreeMap::new();
 
@@ -987,6 +1103,18 @@ pub fn load_and_merge_world_with_assets(
                     hash: &world_hash,
                 };
                 parse_lighting_block(node, &pctx, &mut sun_angle, &mut provenance, &mut issues);
+            }
+            "physics" => {
+                parse_world_physics_block(
+                    node,
+                    world_file,
+                    "world",
+                    &world_lines,
+                    &world_hash,
+                    &mut world_physics,
+                    &mut provenance,
+                    &mut issues,
+                );
             }
             "layers" => {
                 if let Some(children) = node.children() {
@@ -1181,6 +1309,18 @@ pub fn load_and_merge_world_with_assets(
                     };
                     parse_lighting_block(node, &pctx, &mut sun_angle, &mut provenance, &mut issues);
                 }
+                "physics" => {
+                    parse_world_physics_block(
+                        node,
+                        &lref.path,
+                        &lref.name,
+                        &llines,
+                        &lhash,
+                        &mut world_physics,
+                        &mut provenance,
+                        &mut issues,
+                    );
+                }
                 "entity" => {
                     let Some(id_entry) = node.entries().first().filter(|e| e.name().is_none())
                     else {
@@ -1319,7 +1459,33 @@ pub fn load_and_merge_world_with_assets(
 
                     let pos = DVec3::new(px, py, pz);
                     let ext = DVec3::new(ex, ey, ez);
-                    let aabb = Aabb64::from_center_half_extents(pos, ext);
+                    let (rotation, rotation_euler_deg) = apply_rotation_to_new_entity(
+                        entity_id,
+                        partial.rotation,
+                        &mut provenance,
+                        &mut issues,
+                    );
+                    let mut physics = None;
+                    merge_entity_physics(
+                        entity_id,
+                        partial.physics,
+                        true,
+                        ext,
+                        &mut physics,
+                        &mut provenance,
+                        &mut issues,
+                    );
+                    let rot_quat = if is_identity_rotation(&rotation) {
+                        Quat::IDENTITY
+                    } else {
+                        Quat::from_xyzw(rotation).normalize()
+                    };
+                    let aabb = transform_local_bounds_to_world_rotated(
+                        UNIT_BOX_LOCAL_BOUNDS,
+                        pos,
+                        ext,
+                        rot_quat,
+                    );
                     let home_chunk = ChunkCoord::from_world_pos(pos, chunk_size);
                     let intersected_chunks = aabb.intersected_chunks(chunk_size);
 
@@ -1329,8 +1495,11 @@ pub fn load_and_merge_world_with_assets(
                             entity_id: entity_id.to_string(),
                             asset,
                             position: pos,
+                            rotation,
+                            rotation_euler_deg,
                             half_extents: ext,
                             color: [cr, cg, cb],
+                            physics,
                             home_chunk,
                             intersected_chunks,
                             aabb,
@@ -1446,10 +1615,36 @@ pub fn load_and_merge_world_with_assets(
                         target.color[2] = v;
                         provenance.insert((entity_id.to_string(), "color.b".to_string()), loc);
                     }
+                    apply_rotation_override(
+                        entity_id,
+                        partial.rotation,
+                        &mut target.rotation,
+                        &mut target.rotation_euler_deg,
+                        &mut provenance,
+                        &mut issues,
+                    );
+                    merge_entity_physics(
+                        entity_id,
+                        partial.physics,
+                        false,
+                        target.half_extents,
+                        &mut target.physics,
+                        &mut provenance,
+                        &mut issues,
+                    );
 
                     // Recompute spatial bounds and chunk membership after override.
-                    target.aabb =
-                        Aabb64::from_center_half_extents(target.position, target.half_extents);
+                    let rot_quat = if is_identity_rotation(&target.rotation) {
+                        Quat::IDENTITY
+                    } else {
+                        Quat::from_xyzw(target.rotation).normalize()
+                    };
+                    target.aabb = transform_local_bounds_to_world_rotated(
+                        UNIT_BOX_LOCAL_BOUNDS,
+                        target.position,
+                        target.half_extents,
+                        rot_quat,
+                    );
                     target.home_chunk = ChunkCoord::from_world_pos(target.position, chunk_size);
                     target.intersected_chunks = target.aabb.intersected_chunks(chunk_size);
                 }
@@ -1613,8 +1808,17 @@ pub fn load_and_merge_world_with_assets(
     for entity in entities.values_mut() {
         if let Some(resolved) = resolved_assets.get(&entity.asset) {
             let local_bounds = resolved.local_bounds();
-            entity.aabb =
-                transform_local_bounds_to_world(local_bounds, entity.position, entity.half_extents);
+            let rot_quat = if is_identity_rotation(&entity.rotation) {
+                Quat::IDENTITY
+            } else {
+                Quat::from_xyzw(entity.rotation).normalize()
+            };
+            entity.aabb = transform_local_bounds_to_world_rotated(
+                local_bounds,
+                entity.position,
+                entity.half_extents,
+                rot_quat,
+            );
             entity.home_chunk = home_chunk_for_aabb(&entity.aabb, chunk_size);
             entity.intersected_chunks = entity.aabb.intersected_chunks(chunk_size);
         }
@@ -1627,6 +1831,7 @@ pub fn load_and_merge_world_with_assets(
             chunk_size,
             units,
             sun_angle_deg: sun_angle,
+            physics: world_physics,
         },
         layer_order,
         source_files,

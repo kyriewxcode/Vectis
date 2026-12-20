@@ -93,6 +93,7 @@ fn session_run_req(
         target_tick: 10,
         weather: Default::default(),
         rendering: Default::default(),
+        physics: Default::default(),
         load_chunks: Some(load_chunks),
         allow_backfill,
         adapter: AdapterSelection::Warp,

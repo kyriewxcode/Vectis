@@ -33,13 +33,20 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
     uint base = (group.x%16)*4096;
     uint4 a = packed.Load4(base), b = packed.Load4(base+16);
     float3 lo = asfloat(a.xyz), hi = asfloat(b.xyz);
-    float3 center = origins[inst.chunk].xyz + (inst.position + (lo+hi)*.5*inst.scale);
-    float3 extent = (hi-lo)*.5*inst.scale;
+    float3 lc = (lo + hi) * 0.5 * inst.scale;
+    float3 le = (hi - lo) * 0.5 * inst.scale;
+    float3 center = origins[inst.chunk].xyz + (inst.position + quatRotate(inst.rotation, lc));
+    float3x3 rot = quatToMat3(inst.rotation);
+    float3 ax = float3(rot[0][0], rot[1][0], rot[2][0]);
+    float3 ay = float3(rot[0][1], rot[1][1], rot[2][1]);
+    float3 az = float3(rot[0][2], rot[1][2], rot[2][2]);
     bool rejected = false;
     [unroll] for (uint i=0; i<6; ++i) {
         float4 plane = planes[i], ap = abs(plane);
         precise float d = dotOrdered(plane.xyz, center) + plane.w;
-        precise float r = dotOrdered(ap.xyz, extent);
+        precise float r = (abs(dotOrdered(plane.xyz, ax)) * le.x
+                         + abs(dotOrdered(plane.xyz, ay)) * le.y)
+                         + abs(dotOrdered(plane.xyz, az)) * le.z;
         precise float tol = 1e-5*(1+dotOrdered(ap.xyz,abs(center))+ap.w+r);
         rejected = rejected || d+r < -tol;
     }

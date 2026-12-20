@@ -675,3 +675,185 @@ fn m5_recovery_locked_bake_and_capture() {
     assert_eq!(batch["views"].as_array().unwrap().len(), 1);
     assert_eq!(fs::read(dir.join("snapshot.json")).unwrap(), old);
 }
+
+#[test]
+fn m12_m13_physics_mcp_contract_and_obb_raycast() {
+    let mut t = Test::new();
+
+    // Verify `vectis_session_run` schema exposes the optional `physics` configuration object.
+    let tools = t.server.rpc("tools/list", json!({}));
+    let session_tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "vectis_session_run")
+        .expect("vectis_session_run must exist in tools/list");
+    assert!(
+        session_tool["inputSchema"]["properties"]["physics"].is_object(),
+        "vectis_session_run must declare physics schema"
+    );
+
+    // Copy and bake `examples/physics_ramp` (contains rotated ramp, dynamic tumbling box, and 45 deg rotated_marker).
+    let ramp_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/physics_ramp");
+    let ramp_root = t.root.join("physics_ramp");
+    fs::create_dir_all(ramp_root.join("layers")).unwrap();
+    for p in [
+        "world.vworld",
+        "layers/base_ramp.vlayer",
+        "layers/ramp_override.vlayer",
+    ] {
+        fs::copy(ramp_src.join(p), ramp_root.join(p)).unwrap();
+    }
+    let build_dir = ramp_root.join("build");
+    let baked = t.server.call(
+        "build",
+        json!({"world_file": ramp_root.join("world.vworld"), "build_dir": build_dir}),
+    );
+
+    let mut session = json!({
+        "snapshot_root": t.root.join("physics_history"),
+        "build_dir": build_dir,
+        "world_revision": baked["world_revision"],
+        "adapter": {"mode": "warp"},
+        "target_tick": 10,
+        "views": [{
+            "name": "marker_top",
+            "width": 128,
+            "height": 128,
+            "channels": ["rgb", "entity_id"],
+            "camera": OrthoCamera::top_down(44.0, 10.0, 32.0, 4.0, 4.0, 0.1, 40.0)
+        }]
+    });
+
+    // 1. Default run (physics OFF) succeeds and preserves rotation, initial_params, and KDL provenance.
+    let snap = t.server.call("session_run", session.clone())["snapshot"].take();
+    assert_eq!(snap["tick"], 10);
+    let view_id = snap["views"][0]["view_id"].as_str().unwrap().to_owned();
+
+    // Pick center of 45 deg rotated_marker -> hits rotated_marker with rotation.qy KDL provenance.
+    let center_pick = t.server.call(
+        "pick",
+        json!({
+            "snapshot_root": session["snapshot_root"],
+            "snapshot_id": snap["snapshot_id"],
+            "view_id": view_id,
+            "x": 64,
+            "y": 64,
+            "field_path": "rotation.qy"
+        }),
+    );
+    assert_eq!(center_pick["hit"], true);
+    assert_eq!(center_pick["entity_id"], "rotated_marker");
+    assert!(
+        (center_pick["effective_value"].as_f64().unwrap() - std::f64::consts::FRAC_PI_8.sin())
+            .abs()
+            < 1e-6
+    );
+    assert!(center_pick["provenance"]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("base_ramp.vlayer"));
+
+    // Pick pixel at (26, 26) -> world offset (-1.1875, -1.1875) lies INSIDE the outer AABB
+    // (+/-1.414 m) but OUTSIDE the 45 deg rotated OBB -> MUST NOT pick rotated_marker!
+    let corner_pick = t.server.call(
+        "pick",
+        json!({
+            "snapshot_root": session["snapshot_root"],
+            "snapshot_id": snap["snapshot_id"],
+            "view_id": view_id,
+            "x": 26,
+            "y": 26
+        }),
+    );
+    assert_eq!(corner_pick["hit"], true);
+    assert_eq!(
+        corner_pick["entity_id"], "static_floor",
+        "rotated MRT pixel inside outer AABB corner must not false-pick rotated_marker: {corner_pick}"
+    );
+
+    let inspected = t.server.call(
+        "ecs_inspect",
+        json!({
+            "snapshot_root": session["snapshot_root"],
+            "snapshot_id": snap["snapshot_id"],
+            "entity_id": "rotated_marker",
+            "fields": ["rotation.qy", "physics.body", "physics.restitution"]
+        }),
+    );
+    let marker = &inspected["entities"][0];
+    assert_eq!(marker["entity_id"], "rotated_marker");
+    assert!(marker["rotation"].is_array());
+    assert_eq!(marker["initial_params"]["physics"]["body_kind"], "static");
+    let qy_field = marker["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["field_path"] == "rotation.qy")
+        .expect("rotation.qy field must be inspected");
+    assert!((qy_field["value"].as_f64().unwrap() - std::f64::consts::FRAC_PI_8.sin()).abs() < 1e-6);
+    assert!(qy_field["provenance"]["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("base_ramp.vlayer"));
+
+    // 2. Exact OBB raycast via MCP: ray through rotated_marker's expanded outer AABB corner MUST MISS,
+    // while ray through its center MUST HIT `rotated_marker`.
+    let batch = t.server.call(
+        "spatial_query",
+        json!({
+            "snapshot_root": session["snapshot_root"],
+            "snapshot_id": snap["snapshot_id"],
+            "queries": [
+                {
+                    "kind": "raycast",
+                    "origin": {"x": 45.2, "y": 5.0, "z": 33.2},
+                    "direction": {"x": 0.0, "y": -1.0, "z": 0.0},
+                    "max_distance": 4.9
+                },
+                {
+                    "kind": "raycast",
+                    "origin": {"x": 44.0, "y": 5.0, "z": 32.0},
+                    "direction": {"x": 0.0, "y": -1.0, "z": 0.0},
+                    "max_distance": 10.0
+                }
+            ]
+        }),
+    );
+    let results = batch["results"].as_array().unwrap();
+    assert!(
+        results[0]["hits"].as_array().unwrap().is_empty(),
+        "ray through outer AABB corner of 45 deg rotated_marker must not false-hit: {}",
+        results[0]
+    );
+    assert_eq!(results[1]["hits"][0]["entity_a"], "rotated_marker");
+
+    // 3. Invalid physics params (enabled=true, backend=disabled) rejected cleanly.
+    session["views"] = json!([]);
+    session["physics"] = json!({"enabled": true, "backend": "disabled"});
+    let invalid_err = t.fail("session_run", session.clone(), "INVALID_PHYSICS_PARAMS");
+    assert_eq!(
+        invalid_err["physics_diagnostic"]["field_path"],
+        "physics.backend"
+    );
+
+    // 4. Requesting Jolt executes real JoltPhysics v5.7.0 and simulates `tumbling_box` on the ramp.
+    session["physics"] = json!({"enabled": true, "backend": "jolt", "fixed_dt_hz": 60});
+    session["target_tick"] = json!(60);
+    let jolt_snap = t.server.call("session_run", session)["snapshot"].take();
+    assert_eq!(jolt_snap["physics_backend"]["backend"], "jolt");
+    assert!(jolt_snap["physics_backend"]["backend_version"]
+        .as_str()
+        .unwrap()
+        .starts_with("5.7.0"));
+    let box_ent = jolt_snap["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entity_id"] == "tumbling_box")
+        .expect("tumbling_box present");
+    assert!(
+        box_ent["position"]["y"].as_f64().unwrap() < 5.5,
+        "real Jolt must drop tumbling_box onto tilted_ramp: {box_ent}"
+    );
+}

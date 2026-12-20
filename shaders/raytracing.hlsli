@@ -54,7 +54,8 @@ float3 rayReflection(float3 p, float3 n, float3 v, float roughness, float3 dayli
     Vertex c = vertices[draw.base + rayIndices[first+2]];
     float2 bc = q.CommittedTriangleBarycentrics();
     float3 w = float3(1.-bc.x-bc.y, bc);
-    float3 normal = (w.x*a.normal + w.y*b.normal + w.z*c.normal) / hit.scale;
+    float3 localNormal = (w.x*a.normal + w.y*b.normal + w.z*c.normal) / hit.scale;
+    float3 normal = quatRotate(hit.rotation, localNormal);
     normal *= rsqrt(max(1.e-16, dot(normal, normal)));
     if(dot(normal, r)>0.) normal = -normal;
     Material mat = materials[bindings[hit.materialOffset + a.primitive]];

@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "world": "examples/driving_city/world.vworld",
+  "vehicle_entity_id": "sedan_01",
+  "fixed_dt_hz": 60,
+  "total_ticks": 1170,
+  "description": "Recorded 60 Hz M15 driving input sequence on driving_city: settle -> launch -> 0.11 m speed bump (x=82) -> 8 deg ramp & deck (x=134..162) -> cruise to downtown intersection (256, 256) -> brake for corner -> 90 deg turn onto South Avenue crossing X=256 and Z=256 chunk boundaries -> emergency brake to full stop beside M16 stopping plaza at (259.97, 0.853, 216.00).",
+  "segments": [
+    {
+      "name": "settle",
+      "start_tick": 0,
+      "end_tick": 30,
+      "throttle": 0.0,
+      "brake": 0.0,
+      "steer": 0.0,
+      "handbrake": 0.0
+    },
+    {
+      "name": "launch_and_speed_bump",
+      "start_tick": 30,
+      "end_tick": 260,
+      "throttle": 0.65,
+      "brake": 0.0,
+      "steer": 0.0,
+      "handbrake": 0.0
+    },
+    {
+      "name": "ramp_and_approach_intersection",
+      "start_tick": 260,
+      "end_tick": 640,
+      "throttle": 0.65,
+      "brake": 0.0,
+      "steer": 0.0,
+      "handbrake": 0.0
+    },
+    {
+      "name": "brake_for_intersection",
+      "start_tick": 640,
+      "end_tick": 755,
+      "throttle": 0.0,
+      "brake": 0.70,
+      "steer": 0.0,
+      "handbrake": 0.0
+    },
+    {
+      "name": "turn_onto_south_avenue_crossing_256",
+      "start_tick": 755,
+      "end_tick": 845,
+      "throttle": 0.30,
+      "brake": 0.0,
+      "steer": -0.60,
+      "handbrake": 0.0
+    },
+    {
+      "name": "straighten_south_avenue",
+      "start_tick": 845,
+      "end_tick": 960,
+      "throttle": 0.35,
+      "brake": 0.0,
+      "steer": 0.0,
+      "handbrake": 0.0
+    },
+    {
+      "name": "emergency_brake_full_stop",
+      "start_tick": 960,
+      "end_tick": 1170,
+      "throttle": 0.0,
+      "brake": 1.0,
+      "steer": 0.0,
+      "handbrake": 1.0
+    }
+  ]
+}

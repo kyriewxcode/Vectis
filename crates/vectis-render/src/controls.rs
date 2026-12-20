@@ -3,8 +3,11 @@
 use crate::metrics::Frame;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use vectis_math::{Camera, DVec3};
+use vectis_math::{Camera, DVec3, Quat};
 use vectis_protocol::DiagnosticChannel;
+
+pub const SIM_HZ: f64 = 60.0;
+pub const SIM_DT: f64 = 1.0 / SIM_HZ;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +56,209 @@ impl Pose {
     }
     pub fn camera(self, aspect: f32) -> Camera {
         Camera::look_at(self.position, self.position + self.direction(), 57., aspect)
+    }
+    pub fn lerp(a: Self, b: Self, alpha: f64) -> Self {
+        let t = alpha.clamp(0.0, 1.0);
+        let dyaw = (b.yaw - a.yaw).sin().atan2((b.yaw - a.yaw).cos());
+        Self {
+            position: a.position + (b.position - a.position).scale(t),
+            yaw: a.yaw + dyaw * t,
+            pitch: a.pitch + (b.pitch - a.pitch) * t,
+        }
+    }
+}
+
+/// Render-interpolated 64-bit rigid-body pose (`position` + unit `xyzw` quaternion).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RenderPose {
+    pub position: DVec3,
+    pub rotation: [f64; 4],
+}
+
+impl Default for RenderPose {
+    fn default() -> Self {
+        Self {
+            position: DVec3::ZERO,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+impl RenderPose {
+    pub const fn new(position: DVec3, rotation: [f64; 4]) -> Self {
+        Self { position, rotation }
+    }
+
+    /// Interpolate between adjacent 60 Hz simulation poses at render fraction `alpha` in `[0, 1]`.
+    /// Uses 64-bit linear position interpolation and shortest-arc spherical linear quaternion interpolation.
+    pub fn interpolate(prev: Self, curr: Self, alpha: f64) -> Self {
+        let t = alpha.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return prev;
+        }
+        if t >= 1.0 {
+            return curr;
+        }
+        let pos = prev.position + (curr.position - prev.position).scale(t);
+        let rot = Quat::from_xyzw(prev.rotation)
+            .slerp(Quat::from_xyzw(curr.rotation), t)
+            .to_xyzw();
+        Self {
+            position: pos,
+            rotation: rot,
+        }
+    }
+}
+
+/// Fixed 60 Hz simulation clock decoupled from monitor refresh rate (e.g., 120 FPS display).
+/// Freezes stepping and interpolation fraction on pause or missing-collision-chunk stall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedClock {
+    pub tick: u64,
+    fraction: f64,
+    pub paused: bool,
+    pub stalled: bool,
+    pub total_catchup_steps: u64,
+}
+
+impl Default for FixedClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FixedClock {
+    pub const fn new() -> Self {
+        Self {
+            tick: 0,
+            fraction: 0.0,
+            paused: false,
+            stalled: false,
+            total_catchup_steps: 0,
+        }
+    }
+
+    /// Advance accumulator by `dt` seconds and return how many fixed 60 Hz simulation steps
+    /// should execute on this frame (0 on intermediate 120 FPS frames, capped by `max_substeps`).
+    /// Never advances while `paused` or `stalled`.
+    pub fn consume_steps(&mut self, dt: f64, max_substeps: u32) -> u32 {
+        if self.paused || self.stalled || !dt.is_finite() || dt <= 0.0 {
+            return 0;
+        }
+        let limit = max_substeps.max(1);
+        self.fraction += dt.clamp(0.0, 0.25) * SIM_HZ;
+        let mut steps = 0u32;
+        while self.fraction + 1e-9 >= 1.0 && steps < limit {
+            self.fraction = (self.fraction - 1.0).max(0.0);
+            self.tick += 1;
+            steps += 1;
+        }
+        if steps == limit && self.fraction >= 1.0 {
+            self.fraction = 1.0 - 1e-6;
+        }
+        if steps > 1 {
+            self.total_catchup_steps += u64::from(steps - 1);
+        }
+        steps
+    }
+
+    /// Current interpolation fraction in `[0.0, 1.0]` between `prev` and `curr` tick poses.
+    pub fn alpha(&self) -> f64 {
+        self.fraction.clamp(0.0, 1.0)
+    }
+
+    /// Snap to exact latest integer tick (`alpha == 1.0`) for headless snapshots or replay end.
+    pub fn snap_integer_tick(&mut self) {
+        self.fraction = 1.0;
+    }
+
+    /// Clear accumulated sub-tick fraction (e.g., on focus loss, resize, or replay start).
+    pub fn reset_fraction(&mut self) {
+        self.fraction = 0.0;
+    }
+}
+
+/// Fixed-step 60 Hz driving and character input sample for M15/M16 recording and replay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriveInput {
+    pub throttle: f32,
+    pub brake: f32,
+    pub steer: f32,
+    pub handbrake: bool,
+    pub toggle_seat: bool,
+    pub walk_forward: f32,
+    pub walk_right: f32,
+    pub jump: bool,
+}
+
+/// Deterministic 60 Hz chase camera derived purely from vehicle/character pose (never alters physics).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowCamera {
+    pub distance: f64,
+    pub height: f64,
+    pub look_ahead: f64,
+    pub look_height: f64,
+    pub prev_eye: DVec3,
+    pub curr_eye: DVec3,
+    pub prev_target: DVec3,
+    pub curr_target: DVec3,
+    initialized: bool,
+}
+
+impl Default for FollowCamera {
+    fn default() -> Self {
+        Self {
+            distance: 7.5,
+            height: 2.8,
+            look_ahead: 3.0,
+            look_height: 1.1,
+            prev_eye: DVec3::ZERO,
+            curr_eye: DVec3::ZERO,
+            prev_target: DVec3::ZERO,
+            curr_target: DVec3::ZERO,
+            initialized: false,
+        }
+    }
+}
+
+impl FollowCamera {
+    pub fn snap(&mut self, target_pos: DVec3, forward: DVec3) {
+        let f = DVec3::new(forward.x, 0.0, forward.z)
+            .try_normalize()
+            .unwrap_or(DVec3::UNIT_Z);
+        let eye = target_pos - f.scale(self.distance) + DVec3::UNIT_Y.scale(self.height);
+        let target = target_pos + f.scale(self.look_ahead) + DVec3::UNIT_Y.scale(self.look_height);
+        self.prev_eye = eye;
+        self.curr_eye = eye;
+        self.prev_target = target;
+        self.curr_target = target;
+        self.initialized = true;
+    }
+
+    pub fn step_tick(&mut self, target_pos: DVec3, forward: DVec3) {
+        if !self.initialized {
+            self.snap(target_pos, forward);
+            return;
+        }
+        let f = DVec3::new(forward.x, 0.0, forward.z)
+            .try_normalize()
+            .unwrap_or(DVec3::UNIT_Z);
+        let desired_eye = target_pos - f.scale(self.distance) + DVec3::UNIT_Y.scale(self.height);
+        let desired_target =
+            target_pos + f.scale(self.look_ahead) + DVec3::UNIT_Y.scale(self.look_height);
+        self.prev_eye = self.curr_eye;
+        self.prev_target = self.curr_target;
+        let follow = 0.16;
+        self.curr_eye = self.curr_eye + (desired_eye - self.curr_eye).scale(follow);
+        self.curr_target = self.curr_target + (desired_target - self.curr_target).scale(0.28);
+    }
+
+    pub fn camera(&self, alpha: f64, vertical_fov_deg: f32, aspect: f32) -> Camera {
+        let t = alpha.clamp(0.0, 1.0);
+        let eye = self.prev_eye + (self.curr_eye - self.prev_eye).scale(t);
+        let target = self.prev_target + (self.curr_target - self.prev_target).scale(t);
+        Camera::look_at(eye, target, vertical_fov_deg, aspect)
     }
 }
 
@@ -112,6 +318,7 @@ impl Track {
 
 pub struct Controls {
     pub pose: Pose,
+    pub prev_pose: Pose,
     pub tick: u64,
     pub size: [u32; 2],
     pub focused: bool,
@@ -131,6 +338,7 @@ impl Controls {
         let pose = Pose::default();
         Self {
             pose,
+            prev_pose: pose,
             tick: 0,
             size,
             focused: true,
@@ -146,16 +354,24 @@ impl Controls {
             mouse: [0.; 2],
         }
     }
+    pub fn alpha(&self) -> f64 {
+        self.fraction.clamp(0.0, 1.0)
+    }
+    pub fn interpolated_pose(&self) -> Pose {
+        Pose::lerp(self.prev_pose, self.pose, self.alpha())
+    }
     pub fn active(&self) -> bool {
         self.focused && !self.size.contains(&0)
     }
     pub fn focus(&mut self, focus: bool) {
         self.focused = focus;
+        self.prev_pose = self.pose;
         self.fraction = 0.;
         self.mouse = [0.; 2];
     }
     pub fn resize(&mut self, size: [u32; 2]) {
         self.size = size;
+        self.prev_pose = self.pose;
         self.fraction = 0.;
         self.mouse = [0.; 2];
     }
@@ -182,27 +398,35 @@ impl Controls {
         self.paused = false;
         self.cursor = 0;
         self.pose = self.track.start;
+        self.prev_pose = self.track.start;
         self.fraction = 0.;
         self.mouse = [0.; 2];
     }
-    pub fn advance(&mut self, dt: f64, mut input: Input) {
+    pub fn advance(&mut self, dt: f64, input: Input) {
+        let _ = self.advance_steps(dt, input);
+    }
+    pub fn advance_steps(&mut self, dt: f64, mut input: Input) -> u32 {
         if !self.active() || self.paused {
-            return;
+            return 0;
         }
         if self.hud_focus {
             input = Input::default();
             self.mouse = [0.; 2];
         }
-        self.fraction += dt.clamp(0., 0.25) * 60.;
+        self.fraction += dt.clamp(0., 0.25) * SIM_HZ;
+        let mut steps = 0u32;
         while self.fraction + 1e-9 >= 1. {
             self.fraction -= 1.;
             self.tick += 1;
+            steps += 1;
+            self.prev_pose = self.pose;
             if self.playback {
                 self.pose = self.track.samples[self.cursor].pose;
                 self.cursor += 1;
                 if self.cursor == self.track.samples.len() {
                     self.playback = false;
                     self.paused = true;
+                    self.prev_pose = self.pose;
                     self.fraction = 0.;
                     break;
                 }
@@ -220,6 +444,7 @@ impl Controls {
                 }
             }
         }
+        steps
     }
     pub fn hotkey(&mut self, key: char) {
         use DiagnosticChannel::*;
@@ -359,4 +584,73 @@ fn m4_hud_input() {
     assert!(!c.hud_focus && !c.hud);
     c.hotkey('p');
     assert!(c.paused);
+}
+
+#[test]
+fn m15_fixed_clock_120fps_interpolation_and_stall_freeze() {
+    let mut clock = FixedClock::new();
+    let mut steps_120 = Vec::new();
+    let mut alphas_120 = Vec::new();
+    for _ in 0..120 {
+        steps_120.push(clock.consume_steps(1.0 / 120.0, 4));
+        alphas_120.push(clock.alpha());
+    }
+    assert_eq!(clock.tick, 60, "120 FPS must advance physics at 60 Hz");
+    assert_eq!(steps_120.iter().copied().sum::<u32>(), 60);
+    assert!(steps_120[0] == 0 && (alphas_120[0] - 0.5).abs() < 1e-9);
+    assert!(steps_120[1] == 1 && alphas_120[1].abs() < 1e-9);
+    assert_eq!(clock.total_catchup_steps, 0);
+
+    // Pause and missing-collision-chunk stall must freeze both tick and alpha.
+    assert_eq!(clock.consume_steps(1.0 / 120.0, 4), 0);
+    let frozen_alpha = clock.alpha();
+    assert!((frozen_alpha - 0.5).abs() < 1e-9);
+    clock.stalled = true;
+    assert_eq!(clock.consume_steps(0.1, 4), 0);
+    assert_eq!(clock.tick, 60);
+    assert_eq!(clock.alpha(), frozen_alpha);
+    clock.stalled = false;
+    clock.paused = true;
+    assert_eq!(clock.consume_steps(0.1, 4), 0);
+    assert_eq!(clock.tick, 60);
+    assert_eq!(clock.alpha(), frozen_alpha);
+    clock.paused = false;
+
+    // Slow frame catch-up caps at max_substeps and records catch-up count.
+    let catchup = clock.consume_steps(0.1, 4);
+    assert_eq!(catchup, 4);
+    assert_eq!(clock.total_catchup_steps, 3);
+    clock.snap_integer_tick();
+    assert_eq!(clock.alpha(), 1.0);
+
+    // RenderPose interpolation takes shortest quaternion arc even with antipodal -q.
+    let a = RenderPose::new(DVec3::new(0.0, 1.0, 0.0), [0.0, 0.0, 0.0, 1.0]);
+    let q90 = Quat::from_euler_deg(0.0, 90.0, 0.0);
+    let b = RenderPose::new(DVec3::new(10.0, 1.0, 0.0), [-q90.x, -q90.y, -q90.z, -q90.w]);
+    let mid = RenderPose::interpolate(a, b, 0.5);
+    assert!((mid.position.x - 5.0).abs() < 1e-12);
+    let expected = Quat::from_euler_deg(0.0, 45.0, 0.0).rotate_vec3(DVec3::UNIT_X);
+    let actual = Quat::from_xyzw(mid.rotation).rotate_vec3(DVec3::UNIT_X);
+    assert!((actual.x - expected.x).abs() < 1e-12 && (actual.z - expected.z).abs() < 1e-12);
+
+    // Controls::interpolated_pose moves smoothly across 120 FPS frames.
+    let mut ctrl = Controls::new("rev".into(), [1280, 720]);
+    let p0 = ctrl.pose;
+    assert_eq!(
+        ctrl.advance_steps(
+            1.0 / 60.0,
+            Input {
+                forward: 1.0,
+                ..Default::default()
+            }
+        ),
+        1
+    );
+    let p1 = ctrl.pose;
+    assert_ne!(p0.position, p1.position);
+    assert_eq!(ctrl.advance_steps(1.0 / 120.0, Input::default()), 0);
+    let half = ctrl.interpolated_pose();
+    let expected_mid = p0.position + (p1.position - p0.position).scale(0.5);
+    assert!((half.position.x - expected_mid.x).abs() < 1e-9);
+    assert!((half.position.z - expected_mid.z).abs() < 1e-9);
 }

@@ -306,6 +306,7 @@ fn open_replay(folder: &Path, snapshot: &SnapshotManifest) -> Result<ReplayInput
         || input.session.seed != snapshot.seed
         || input.session.weather.at_tick(snapshot.tick) != snapshot.timings_ms.weather
         || input.session.rendering != snapshot.timings_ms.rendering
+        || input.session.physics != snapshot.timings_ms.physics
         || worker_hash()? != f.worker_sha256
     {
         return Err(mismatch(
@@ -393,7 +394,14 @@ pub fn operate(run: &str, req: &CameraCaptureRequest) -> Result<WorkerPayload> {
                 checked(&dir.join("commits.json"), &f.commits_sha256)?;
                 None
             };
-            let report = execute_session_run(run, &input, log.as_deref(), Some(&snapshot))?;
+            let driving_track = super::load_driving_track_from_dir(&dir)?;
+            let report = super::execute_session_run_with_track(
+                run,
+                &input,
+                log.as_deref(),
+                Some(&snapshot),
+                driving_track.as_ref(),
+            )?;
             return Ok(WorkerPayload::SessionRun {
                 report: Box::new(report),
             });
@@ -425,6 +433,8 @@ pub fn operate(run: &str, req: &CameraCaptureRequest) -> Result<WorkerPayload> {
                 manifest: &world,
                 weather: snapshot.timings_ms.weather,
                 entities: &snapshot.entities,
+                rotations: &snapshot.timings_ms.entity_rotations,
+                contacts: &snapshot.timings_ms.physics_contacts,
                 resident_chunks: &snapshot.resident_chunks,
                 snapshot_id: &snapshot.snapshot_id,
                 pack: &pack,

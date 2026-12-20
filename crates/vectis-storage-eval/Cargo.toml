@@ -1,0 +1,27 @@
+[package]
+name = "vectis-storage-eval"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+description = "M17 hardware streaming, DirectStorage 1.4, and 5-way meshlet page IO evaluation harness for Vectis V0.3"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2 = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+vectis-render.workspace = true
+vectis-rhi-dx12.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

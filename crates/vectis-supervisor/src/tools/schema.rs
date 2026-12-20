@@ -143,6 +143,50 @@ fn rendering() -> Value {
         &[],
     )
 }
+fn physics() -> Value {
+    let gravity = json!({"type":"array","minItems":3,"maxItems":3,"items":number(),"default":[0.0,-9.81,0.0]});
+    object(
+        json!({
+            "enabled": flag(false),
+            "backend": def(one(&["disabled","jolt"]), json!("disabled")),
+            "fixed_dt_hz": def(int(1, 1000), json!(60)),
+            "gravity": gravity,
+            "substeps": def(int(1, 32), json!(1)),
+            "large_world_mode": def(one(&["auto","world_f64","local_origin"]), json!("auto"))
+        }),
+        &[],
+    )
+}
+fn physics_input_track() -> Value {
+    let segment = object(
+        json!({
+            "name": {"type":"string"},
+            "start_tick": int(0, u64::MAX),
+            "end_tick": int(0, u64::MAX),
+            "throttle": {"type":"number","minimum":-1.0,"maximum":1.0,"default":0.0},
+            "brake": {"type":"number","minimum":0.0,"maximum":1.0,"default":0.0},
+            "steer": {"type":"number","minimum":-1.0,"maximum":1.0,"default":0.0},
+            "handbrake": {"type":"number","minimum":0.0,"maximum":1.0,"default":0.0}
+        }),
+        &["start_tick", "end_tick"],
+    );
+    let inline_track = object(
+        json!({
+            "schema_version": def(int(1, 1), json!(1)),
+            "world": {"type":"string"},
+            "description": {"type":"string"},
+            "vehicle_entity_id": string(),
+            "fixed_dt_hz": def(int(1, 1000), json!(60)),
+            "total_ticks": int(0, u64::MAX),
+            "segments": list(segment, 0)
+        }),
+        &["vehicle_entity_id", "segments"],
+    );
+    json!({
+        "oneOf": [string(), inline_track],
+        "description": "Optional recorded 60 Hz vehicle driving track (file path to JSON track or inline track object)."
+    })
+}
 fn stream() -> Value {
     let sample = json!({"type":"array","minItems":3,"maxItems":3,"items":number()});
     object(
@@ -189,6 +233,8 @@ fn contract() -> Vec<Value> {
             "load_chunks":list(chunk(),0),"allow_backfill":flag(false),"shader_dir":string(),
             "views":def(list(view(),0),json!([])),"spatial_query":query(false),"weather":weather(),
             "rendering":rendering(),
+            "physics":physics(),
+            "physics_input_track":physics_input_track(),
             "hold_before_publish_ms":def(int(0,u64::MAX),json!(0)),"hold_before_publish_ready_file":string()
         }),
         &["build_dir", "snapshot_root"],

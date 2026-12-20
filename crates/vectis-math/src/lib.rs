@@ -2,9 +2,13 @@
 //! exact f64 AABBs, and Reversed-Z camera projection for DirectX 12.
 
 pub mod camera;
+pub mod obb;
+pub mod quat;
 pub use camera::{Camera, Frustum, Projection};
+pub use obb::{Obb64, RayObbHit};
+pub use quat::{Quat, Quat32};
 use std::fmt;
-use std::ops::{Add, Sub};
+use std::ops::{Add, Mul, Neg, Sub};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,17 +29,111 @@ impl DVec3 {
         y: 0.0,
         z: 0.0,
     };
+    pub const UNIT_X: Self = Self {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const UNIT_Y: Self = Self {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    pub const UNIT_Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
 
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
+    }
+
+    pub const fn from_array(v: [f64; 3]) -> Self {
+        Self {
+            x: v[0],
+            y: v[1],
+            z: v[2],
+        }
+    }
+
+    pub const fn to_array(self) -> [f64; 3] {
+        [self.x, self.y, self.z]
     }
 
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 
+    pub fn dot(self, rhs: Self) -> f64 {
+        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+    }
+
+    pub fn cross(self, rhs: Self) -> Self {
+        Self::new(
+            self.y * rhs.z - self.z * rhs.y,
+            self.z * rhs.x - self.x * rhs.z,
+            self.x * rhs.y - self.y * rhs.x,
+        )
+    }
+
+    pub fn length_squared(self) -> f64 {
+        self.dot(self)
+    }
+
+    pub fn length(self) -> f64 {
+        self.length_squared().sqrt()
+    }
+
+    pub fn try_normalize(self) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
+        let len = self.length();
+        if !len.is_finite() || len < 1e-12 {
+            return None;
+        }
+        Some(self.scale(1.0 / len))
+    }
+
+    pub fn normalize(self) -> Self {
+        self.try_normalize().unwrap_or(Self::ZERO)
+    }
+
+    pub fn scale(self, s: f64) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    pub fn abs(self) -> Self {
+        Self::new(self.x.abs(), self.y.abs(), self.z.abs())
+    }
+
+    pub fn min(self, rhs: Self) -> Self {
+        Self::new(self.x.min(rhs.x), self.y.min(rhs.y), self.z.min(rhs.z))
+    }
+
+    pub fn max(self, rhs: Self) -> Self {
+        Self::new(self.x.max(rhs.x), self.y.max(rhs.y), self.z.max(rhs.z))
+    }
+
     pub fn to_f32_array(self) -> [f32; 3] {
         [self.x as f32, self.y as f32, self.z as f32]
+    }
+}
+
+impl Mul<f64> for DVec3 {
+    type Output = Self;
+
+    fn mul(self, rhs: f64) -> Self::Output {
+        self.scale(rhs)
+    }
+}
+
+impl Neg for DVec3 {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        Self::new(-self.x, -self.y, -self.z)
     }
 }
 
@@ -216,6 +314,36 @@ impl Aabb64 {
         }
         chunks.sort();
         chunks
+    }
+
+    /// Closed-box point containment test.
+    pub fn contains_point(&self, p: DVec3) -> bool {
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y
+            && p.y <= self.max.y
+            && p.z >= self.min.z
+            && p.z <= self.max.z
+    }
+
+    /// Closed-box containment test: returns `true` if `other` lies completely inside `self`.
+    pub fn contains_aabb(&self, other: &Self) -> bool {
+        other.min.x >= self.min.x
+            && other.min.y >= self.min.y
+            && other.min.z >= self.min.z
+            && other.max.x <= self.max.x
+            && other.max.y <= self.max.y
+            && other.max.z <= self.max.z
+    }
+
+    /// Ray-box intersection returning distance `t`, world point, and outward face normal.
+    pub fn intersect_ray_with_normal(
+        &self,
+        origin: DVec3,
+        dir: DVec3,
+        max_t: f64,
+    ) -> Option<RayObbHit> {
+        Obb64::from_aabb(self).intersect_ray(origin, dir, max_t)
     }
 
     /// Ray-box intersection (`origin + t * dir`, `t >= 0`, up to `max_t`).

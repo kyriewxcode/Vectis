@@ -21,7 +21,7 @@ use crate::device::{set_d3d_name, Dx12Context};
 mod lighting;
 mod mesh;
 mod raytracing;
-pub use mesh::MeshStats;
+pub use mesh::{MeshPageBatch, MeshPageLoaded, MeshPageRequest, MeshPageSource, MeshStats};
 pub use raytracing::DxrStats;
 mod occlusion;
 use lighting::Lighting;
@@ -211,6 +211,8 @@ pub struct Renderer {
     dxc: DxcToolInfo,
     pipelines: Pipelines,
     storage: Storage,
+    mesh_source: Option<Box<dyn MeshPageSource>>,
+    debug_wireframe_overlay: bool,
     targets: Option<Targets>,
     free: Vec<Slot>,
     pending: VecDeque<Slot>,
@@ -292,6 +294,8 @@ impl Renderer {
             dxc,
             pipelines,
             storage,
+            mesh_source: None,
+            debug_wireframe_overlay: false,
             targets: None,
             free,
             frequency,
@@ -361,9 +365,89 @@ impl Renderer {
         self.collect_mesh();
         Ok(())
     }
+    pub fn update_with_rotations(
+        &mut self,
+        entities: &[SnapshotEntityRecord],
+        rotations: &BTreeMap<String, [f64; 4]>,
+        resident: &[ChunkCoord],
+        sources: &Sources<'_>,
+    ) -> Result<()> {
+        self.storage.update_with_rotations(
+            &self.ctx.device,
+            self.completed(),
+            entities.iter(),
+            Some(rotations),
+            resident,
+            sources,
+        )?;
+        self.storage.entities.extend_from_slice(entities);
+        self.invalidate_dxr();
+        self.collect_mesh();
+        Ok(())
+    }
+    /// Fast M15 dynamic-body transform update/upsert without rescanning static instances.
+    /// Returns `true` if any GPU instance slot changed.
+    pub fn update_dynamic_instances(
+        &mut self,
+        entities: &[SnapshotEntityRecord],
+        rotations: Option<&BTreeMap<String, [f64; 4]>>,
+    ) -> Result<bool> {
+        let changed = self.storage.update_dynamic_instances(
+            &self.ctx.device,
+            self.completed(),
+            entities,
+            rotations,
+        )?;
+        if changed {
+            self.invalidate_dxr();
+        }
+        Ok(changed)
+    }
+    /// Fast M15/M16 dynamic-body add/update/remove path (e.g. `driver_01` capsule <->
+    /// 7 ragdoll limbs or vehicle chassis + 4 wheels) without full scene reload or
+    /// touching static instances. Returns `true` if any GPU instance slot changed.
+    pub fn sync_dynamic_instances(
+        &mut self,
+        upserts: &[SnapshotEntityRecord],
+        remove_ids: &[&str],
+        rotations: Option<&BTreeMap<String, [f64; 4]>>,
+        sources: &Sources<'_>,
+    ) -> Result<bool> {
+        let changed = self.storage.sync_dynamic_instances(
+            &self.ctx.device,
+            self.completed(),
+            upserts,
+            remove_ids,
+            rotations,
+            sources,
+        )?;
+        if changed {
+            self.invalidate_dxr();
+        }
+        Ok(changed)
+    }
+    /// Remove dynamic entities by ID without rescanning static instances.
+    /// Returns `true` if any resident entity was removed.
+    pub fn remove_dynamic_instances(&mut self, remove_ids: &[&str]) -> Result<bool> {
+        self.sync_dynamic_instances(&[], remove_ids, None, &Sources::default())
+    }
     pub fn update_streaming(
         &mut self,
         chunks: &BTreeMap<ChunkCoord, vectis_streaming::io::LoadedChunk>,
+    ) -> Result<()> {
+        self.update_streaming_inner(chunks, None)
+    }
+    pub fn update_streaming_with_rotations(
+        &mut self,
+        chunks: &BTreeMap<ChunkCoord, vectis_streaming::io::LoadedChunk>,
+        rotations: &BTreeMap<String, [f64; 4]>,
+    ) -> Result<()> {
+        self.update_streaming_inner(chunks, Some(rotations))
+    }
+    fn update_streaming_inner(
+        &mut self,
+        chunks: &BTreeMap<ChunkCoord, vectis_streaming::io::LoadedChunk>,
+        rotations: Option<&BTreeMap<String, [f64; 4]>>,
     ) -> Result<()> {
         let cells: Vec<_> = chunks.keys().copied().collect();
         // Borrow the immutable CPU data for this call only. A cross-cell record
@@ -374,10 +458,11 @@ impl Renderer {
             .flat_map(|c| &c.entities)
             .filter(|e| seen.insert(e.entity_id.as_str()))
             .collect();
-        self.storage.update(
+        self.storage.update_with_rotations(
             &self.ctx.device,
             self.completed(),
             records.iter().copied(),
+            rotations,
             &cells,
             &Sources::from_chunks(chunks),
         )?;
@@ -395,6 +480,30 @@ impl Renderer {
         );
         self.storage.entities = entities;
         Ok(())
+    }
+    pub fn set_debug_entities_with_rotations(
+        &mut self,
+        entities: Vec<SnapshotEntityRecord>,
+        rotations: BTreeMap<String, [f64; 4]>,
+    ) -> Result<()> {
+        self.set_debug_entities(entities)?;
+        self.storage.rotations = rotations;
+        Ok(())
+    }
+    pub fn set_collision_debug(&mut self, data: vectis_render::diagnostics::CollisionDebugData) {
+        self.storage.collision_debug = data;
+    }
+    pub fn clear_collision_debug(&mut self) {
+        self.storage.collision_debug.clear();
+    }
+    /// Opt-in interactive RGB collision wireframe overlay (`LINELIST` over final `Rgb`).
+    /// Disabled by default (0 ms and 0 bytes overhead when off). Leaves
+    /// `EntityId`, `Depth`, `Normal`, and `Albedo` attachments untouched.
+    pub fn set_debug_wireframe_overlay(&mut self, enabled: bool) {
+        self.debug_wireframe_overlay = enabled;
+    }
+    pub fn debug_wireframe_overlay(&self) -> bool {
+        self.debug_wireframe_overlay
     }
     pub fn collect(&mut self) {
         self.storage.collect(&self.ctx.device, self.completed());
@@ -467,8 +576,14 @@ impl Renderer {
     }
     fn prepare_effective(&mut self, v: &View) -> Result<()> {
         v.validate()?;
-        if !self.targets.as_ref().is_some_and(|t| t.matches(v)) {
+        let required_commands = self.storage.records.len() as u32;
+        if !self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.matches(v, required_commands))
+        {
             self.flush()?;
+            self.evict_all_mesh_pages()?;
             self.targets = None;
             let mask = self.pipelines.prepare(&self.ctx.device, &self.dxc, v)?;
             self.pipelines
@@ -476,12 +591,20 @@ impl Renderer {
             if Occlusion::enabled(v) {
                 self.pipelines.prepare_hiz(&self.ctx.device, &self.dxc)?;
             }
+            let max_commands = (self
+                .storage
+                .library
+                .ids
+                .len()
+                .max(self.storage.records.len())
+                + 64)
+                .max(64) as u32;
             self.targets = Some(Targets::new(
                 &self.ctx.device,
                 &self.storage,
                 v,
                 mask,
-                self.storage.library.ids.len().max(1) as u32,
+                max_commands,
             )?);
         }
         Ok(())
@@ -515,14 +638,27 @@ impl Renderer {
     ) -> Result<u64> {
         let v = &self.effective_view(v);
         self.prepare_effective(v)?;
+        if self.debug_wireframe_overlay && v.channels.contains(&Channel::Rgb) {
+            self.pipelines.prepare_wire(&self.ctx.device, &self.dxc)?;
+        }
         if self.free.is_empty() {
             self.resolve_oldest()?;
         }
+        let completed = self.completed();
         let t = self.targets.as_ref().unwrap();
         let mut slot = self.free.pop().context("no available frame slot")?;
         slot.frame = frame;
         let recorded = (|| -> Result<ID3D12CommandList> {
-            slot.record(&self.ctx.device, &self.pipelines, &self.storage, t, v)?;
+            slot.record(
+                &self.ctx.device,
+                &self.pipelines,
+                &self.storage,
+                t,
+                v,
+                self.mesh_source.as_deref_mut(),
+                completed,
+                self.debug_wireframe_overlay,
+            )?;
             if let Some(draw) = display.as_mut() {
                 slot.begin("present_copy");
                 draw(&slot.list, &t.resources)?;
@@ -547,12 +683,22 @@ impl Renderer {
         };
         let fence = self.ctx.fence_value + 1;
         unsafe {
+            if let Some((storage_fence, value)) = slot.mesh_storage_fence() {
+                self.ctx
+                    .queue
+                    .Wait(storage_fence, value)
+                    .map_err(|e| self.ctx.classify_dx12_error("wait mesh storage fence", e))?;
+                if let Some(cache) = self.targets.as_ref().and_then(|t| t.mesh.as_ref()) {
+                    cache.clear_storage_wait();
+                }
+            }
             self.ctx.queue.ExecuteCommandLists(&[Some(base)]);
             self.ctx
                 .queue
                 .Signal(&self.ctx.fence, fence)
                 .map_err(|e| self.ctx.classify_dx12_error("signal city frame", e))?;
         }
+        slot.mark_mesh_submitted(fence);
         let targets = self.targets.as_mut().unwrap();
         if let Some(rays) = &slot.rays {
             rays.publish(&mut targets.rays);
@@ -577,6 +723,7 @@ impl Drop for Renderer {
         if self.ctx.fence_value > 0 {
             let _ = self.ctx.wait_until(self.ctx.fence_value, 30000);
         }
+        let _ = self.evict_all_mesh_pages();
     }
 }
 

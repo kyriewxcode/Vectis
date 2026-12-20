@@ -1,0 +1,29 @@
+// Vectis V0.3 Drivable Street-Scene Sample: driving_city
+// 4-chunk (2x2) downtown corridor covering X in [0, 512), Z in [0, 512):
+//   - Chunks: (0, 0), (1, 0), (0, 1), (1, 1) with chunk_size = 256.0 m
+//   - Avenue centerlines aligned to procedural SkyPS roads at X = 256.0 m and Z = 256.0 m
+//   - Per-chunk static ground colliders (top y = 0.0 m), physical curbs (|d| = 6.34 m, h = 0.15 m),
+//     beveled speed bump (h = 0.11 m), seamless 8-degree ramp + elevated deck, 90-degree intersection
+//     crossing X = 256 m & Z = 256 m, braking zone, and M16 2-step curb/stair plaza.
+// Physics defaults to OFF so M18 can benchmark physics-off vs physics-on on the exact same world.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=38.0 elevation=52.0
+}
+
+physics {
+    enabled #false
+    backend "jolt"
+    fixed_dt_hz 60
+    gravity x=0.0 y=-9.81 z=0.0
+}
+
+layers {
+    layer "roads_and_obstacles" path="layers/roads_and_obstacles.vlayer"
+    layer "buildings" path="layers/buildings.vlayer"
+    layer "vehicles" path="layers/vehicles.vlayer"
+    layer "vehicle_override" path="layers/vehicle_override.vlayer"
+}

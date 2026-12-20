@@ -15,3 +15,7 @@
 Thumbs.db
 *.pdb
 *.log
+
+# Python
+__pycache__/
+*.py[cod]

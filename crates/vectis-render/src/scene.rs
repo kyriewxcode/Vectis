@@ -4,12 +4,12 @@ use anyhow::{ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use vectis_math::{Camera, ChunkCoord, Frustum};
-use vectis_protocol::SnapshotEntityRecord;
+use vectis_math::{Camera, ChunkCoord, Frustum, Quat};
+use vectis_protocol::{SnapshotEntityRecord, SnapshotManifest, IDENTITY_ROTATION_XYZW};
 use vectis_streaming::io::{LoadedChunk, Resource};
 use vectis_world::{
-    load_asset_catalog, AssetCatalogManifest, GeometryAsset, LoadedTextureAsset, MaterialAsset,
-    WorldManifest,
+    load_asset_catalog, AssetCatalogManifest, ChunkStaticInstance, GeometryAsset,
+    LoadedTextureAsset, MaterialAsset, WorldManifest,
 };
 
 #[repr(C)]
@@ -41,7 +41,7 @@ pub struct Draw {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Instance {
     pub position: [f32; 3],
     pub chunk: u32,
@@ -54,6 +54,45 @@ pub struct Instance {
     pub tint: [f32; 3],
     pub pad: u32,
     pub draws: [Draw; 2],
+    /// Unit orientation quaternion `[x, y, z, w]` (offset 112, total stride 128 B).
+    pub rotation: [f32; 4],
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            chunk: 0,
+            scale: [0.0; 3],
+            short_id: 0,
+            center: [0.0; 3],
+            material_offset: 0,
+            extent: [0.0; 3],
+            has_far: 0,
+            tint: [0.0; 3],
+            pad: 0,
+            draws: [Draw::default(); 2],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Validate and canonicalize a 64-bit `[x, y, z, w]` unit quaternion for GPU upload.
+/// Preserves exact `[0.0, 0.0, 0.0, 1.0]` for identity and rejects non-finite or zero-length inputs.
+pub fn normalize_rotation_f32(rotation: [f64; 4]) -> Result<[f32; 4]> {
+    let q = Quat::from_xyzw(rotation)
+        .try_normalize()
+        .context("non-finite or degenerate instance quaternion")?;
+    if q.is_identity() {
+        return Ok([0.0, 0.0, 0.0, 1.0]);
+    }
+    let c = q.canonicalize();
+    let out = [c.x as f32, c.y as f32, c.z as f32, c.w as f32];
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "non-finite f32 instance quaternion"
+    );
+    Ok(out)
 }
 
 /// Two root constants followed immediately by D3D12_DRAW_INDEXED_ARGUMENTS.
@@ -194,9 +233,72 @@ impl Library {
             })
             .collect()
     }
+    /// Ensure `entity_id` has a persistent non-zero short ID, allocating the next
+    /// available ID for runtime-spawned dynamic entities (e.g. wheels, ragdoll limbs)
+    /// while preserving all static entity IDs unchanged.
+    pub fn register_dynamic_id(&mut self, entity_id: &str) -> Result<u32> {
+        if let Some(&id) = self.ids.get(entity_id) {
+            return Ok(id);
+        }
+        let next = self
+            .ids
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("too many IDs")?;
+        ensure!(next < u32::MAX, "too many IDs");
+        self.ids.insert(entity_id.to_owned(), next);
+        Ok(next)
+    }
     pub fn instance(
         &self,
         e: &SnapshotEntityRecord,
+        material_offset: u32,
+        detail: Draw,
+        far: Option<Draw>,
+    ) -> Result<Instance> {
+        self.instance_with_rotation(e, IDENTITY_ROTATION_XYZW, material_offset, detail, far)
+    }
+
+    pub fn instance_from_snapshot(
+        &self,
+        snapshot: &SnapshotManifest,
+        e: &SnapshotEntityRecord,
+        material_offset: u32,
+        detail: Draw,
+        far: Option<Draw>,
+    ) -> Result<Instance> {
+        self.instance_with_rotation(
+            e,
+            snapshot.entity_rotation(&e.entity_id),
+            material_offset,
+            detail,
+            far,
+        )
+    }
+
+    pub fn instance_from_static(
+        &self,
+        inst: &ChunkStaticInstance,
+        material_offset: u32,
+        detail: Draw,
+        far: Option<Draw>,
+    ) -> Result<Instance> {
+        self.instance_with_rotation(
+            &inst.to_snapshot_record(),
+            inst.rotation,
+            material_offset,
+            detail,
+            far,
+        )
+    }
+
+    pub fn instance_with_rotation(
+        &self,
+        e: &SnapshotEntityRecord,
+        rotation: [f64; 4],
         material_offset: u32,
         detail: Draw,
         far: Option<Draw>,
@@ -212,6 +314,8 @@ impl Library {
             "mesh mismatch for {}",
             e.entity_id
         );
+        let rotation = normalize_rotation_f32(rotation)
+            .with_context(|| format!("invalid instance rotation {}", e.entity_id))?;
         let data = Instance {
             position: (e.position - origin).to_f32_array(),
             chunk: self
@@ -228,6 +332,7 @@ impl Library {
             tint: e.color,
             pad: 0,
             draws: [detail, far.unwrap_or(detail)],
+            rotation,
         };
         ensure!(
             [
@@ -240,6 +345,7 @@ impl Library {
             .into_iter()
             .flatten()
             .all(f32::is_finite)
+                && data.rotation.iter().all(|x| x.is_finite())
                 && data.scale.iter().all(|&x| x > 0.),
             "invalid instance transform {}",
             e.entity_id
@@ -318,12 +424,14 @@ pub fn mesh_data(g: &GeometryAsset) -> Result<(Vec<Vertex>, Vec<u32>)> {
 #[test]
 fn m3_scene_layout() {
     use std::mem::{offset_of, size_of};
-    assert_eq!(size_of::<Instance>(), 112);
+    assert_eq!(size_of::<Instance>(), 128);
     assert_eq!(offset_of!(Instance, chunk), 12);
     assert_eq!(offset_of!(Instance, short_id), 28);
     assert_eq!(offset_of!(Instance, center), 32);
     assert_eq!(offset_of!(Instance, extent), 48);
     assert_eq!(offset_of!(Instance, draws), 80);
+    assert_eq!(offset_of!(Instance, rotation), 112);
+    assert_eq!(Instance::default().rotation, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(size_of::<Vertex>(), 36);
     assert_eq!(offset_of!(Vertex, primitive), 32);
     assert_eq!(size_of::<Material>(), 32);
@@ -333,4 +441,27 @@ fn m3_scene_layout() {
     assert_eq!(offset_of!(Command, base), 20);
     assert_eq!(size_of::<ViewData>(), 256);
     assert_eq!(offset_of!(ViewData, counts), 192);
+}
+
+#[test]
+fn m13_instance_rotation_validation() {
+    assert_eq!(
+        normalize_rotation_f32(IDENTITY_ROTATION_XYZW).unwrap(),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        normalize_rotation_f32([0.0, 0.0, 0.0, -1.0]).unwrap(),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    let q = Quat::from_euler_deg(15.0, 45.0, -30.0);
+    let pos = normalize_rotation_f32(q.to_xyzw()).unwrap();
+    let neg = normalize_rotation_f32([-q.x, -q.y, -q.z, -q.w]).unwrap();
+    assert_eq!(pos, neg);
+    let scaled = normalize_rotation_f32([q.x * 3.0, q.y * 3.0, q.z * 3.0, q.w * 3.0]).unwrap();
+    for (a, b) in pos.into_iter().zip(scaled) {
+        assert!((a - b).abs() < 1e-6);
+    }
+    assert!(normalize_rotation_f32([0.0, 0.0, 0.0, 0.0]).is_err());
+    assert!(normalize_rotation_f32([f64::NAN, 0.0, 0.0, 1.0]).is_err());
+    assert!(normalize_rotation_f32([f64::INFINITY, 0.0, 0.0, 1.0]).is_err());
 }

@@ -1,0 +1,65 @@
+// First-class authored dynamic entities for M15 driving, M16 character/ragdoll, and M18 Agent
+// pixel -> source provenance -> edit -> replay -> undo verification.
+// Suspension parameters on `sedan_01` match `VehicleDesc::default_sedan` in `vectis-physics-jolt`.
+schema_version 1
+
+entity "sedan_01" {
+    asset "builtin:box"
+    position x=48.0 y=0.85 z=256.0
+    half_extents x=0.92 y=0.35 z=2.15
+    rotation yaw=90.0
+    color r=0.86 g=0.18 b=0.16
+    physics {
+        body "dynamic"
+        collider "box" x=0.92 y=0.35 z=2.15
+        mass 1400.0
+        restitution 0.0
+        friction 0.5
+        linear_damping 0.02
+        angular_damping 0.05
+        collision_group 2
+        suspension {
+            rest_length 0.33
+            max_travel 0.33
+            stiffness 2.2
+            damping 0.55
+            wheel_radius 0.35
+            wheel_width 0.24
+            max_steer_deg 32.0
+            max_drive_torque 550.0
+            max_brake_torque 2600.0
+        }
+    }
+}
+
+entity "driver_01" {
+    asset "builtin:box"
+    position x=45.0 y=0.88 z=252.5
+    half_extents x=0.30 y=0.88 z=0.30
+    rotation yaw=90.0
+    color r=0.18 g=0.52 b=0.88
+    physics {
+        body "kinematic"
+        collider "capsule" radius=0.30 half_height=0.58
+        mass 75.0
+        restitution 0.0
+        friction 0.8
+        lock_rotation #true
+        collision_group 3
+    }
+}
+
+entity "impact_prop_01" {
+    asset "builtin:box"
+    position x=260.8 y=0.55 z=206.0
+    half_extents x=0.55 y=0.55 z=0.55
+    color r=0.95 g=0.52 b=0.10
+    physics {
+        body "dynamic"
+        collider "box" x=0.55 y=0.55 z=0.55
+        mass 600.0
+        restitution 0.1
+        friction 0.6
+        collision_group 1
+    }
+}

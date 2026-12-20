@@ -18,8 +18,9 @@ pub mod offscreen;
 pub use adapter::{enumerate_adapters, probe_adapter_capabilities, select_adapter};
 #[cfg(windows)]
 pub use box_mrt::{
-    render_m1_mrt_views, render_m1_mrt_views_with_dxil, MrtBatchOutput, MrtRenderScene,
-    MrtViewOutput, MrtViewSpec,
+    render_m1_mrt_views, render_m1_mrt_views_with_dxil,
+    render_m1_mrt_views_with_dxil_and_rotations, render_m1_mrt_views_with_rotations,
+    MrtBatchOutput, MrtRenderScene, MrtViewOutput, MrtViewSpec,
 };
 #[cfg(windows)]
 pub use dxc::{compile_hlsl, discover_dxc, resolve_m0_shader_dir};

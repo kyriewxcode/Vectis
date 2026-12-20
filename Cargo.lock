@@ -2255,6 +2255,7 @@ dependencies = [
  "tempfile",
  "vectis-baker",
  "vectis-math",
+ "vectis-physics-jolt",
  "vectis-protocol",
  "vectis-render",
  "vectis-rhi-dx12",
@@ -2304,6 +2305,7 @@ dependencies = [
  "vectis-baker",
  "vectis-city",
  "vectis-math",
+ "vectis-physics-jolt",
  "vectis-protocol",
  "vectis-render",
  "vectis-rhi-dx12",
@@ -2340,6 +2342,15 @@ dependencies = [
  "vectis-protocol",
  "vectis-supervisor",
  "vectis-world",
+]
+
+[[package]]
+name = "vectis-physics-jolt"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2398,6 +2409,21 @@ dependencies = [
  "serde",
  "vectis-math",
  "vectis-protocol",
+]
+
+[[package]]
+name = "vectis-storage-eval"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "vectis-render",
+ "vectis-rhi-dx12",
+ "windows",
 ]
 
 [[package]]

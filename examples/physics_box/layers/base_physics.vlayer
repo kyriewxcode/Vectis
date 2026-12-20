@@ -1,0 +1,32 @@
+// Base layer declaring explicit static floor and locked-rotation dynamic box in chunk (0, 0).
+// - static_floor: center=(32.0, -0.5, 32.0), half_extents=(16.0, 0.5, 16.0) -> top surface y=0.0 m
+// - falling_box:  center=(32.0, 2.5, 32.0),  half_extents=(0.5, 0.5, 0.5)   -> bottom at y=2.0 m
+schema_version 1
+
+entity "static_floor" {
+    asset "builtin:box"
+    position x=32.0 y=-0.5 z=32.0
+    half_extents x=16.0 y=0.5 z=16.0
+    color r=0.35 g=0.38 b=0.42
+    physics {
+        body "static"
+        collider "box" x=16.0 y=0.5 z=16.0
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+entity "falling_box" {
+    asset "builtin:box"
+    position x=32.0 y=2.5 z=32.0
+    half_extents x=0.5 y=0.5 z=0.5
+    color r=0.91 g=0.36 b=0.16
+    physics {
+        body "dynamic"
+        collider "box" x=0.5 y=0.5 z=0.5
+        mass 10.0
+        restitution 0.0
+        friction 0.6
+        lock_rotation #true
+    }
+}

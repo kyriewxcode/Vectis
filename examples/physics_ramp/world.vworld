@@ -1,0 +1,26 @@
+// Vectis M13 Acceptance World: physics_ramp
+// Single-chunk (0, 0) deterministic rotation, ramp tumble, and OBB raycast verification sample:
+// - static_floor:   top surface at y = 0.0 m (y in [-1.0, 0.0], x/z in [8.0, 56.0])
+// - tilted_ramp:    30-degree pitch ramp meeting y = 0.0 m seamlessly at its lower top edge
+// - tumbling_box:   non-equilateral dynamic box (1.8 x 0.8 x 1.2 m) dropped onto the upper ramp
+// - rotated_marker: 45-degree yaw static cube for OBB-vs-outer-AABB negative raycast testing
+// Physics is OFF by default; enable explicitly in SessionRunRequest.physics.
+schema_version 1
+chunk_size 256.0
+units "meters"
+
+lighting {
+    sun_angle azimuth=35.0 elevation=55.0
+}
+
+physics {
+    enabled #false
+    backend "jolt"
+    fixed_dt_hz 60
+    gravity x=0.0 y=-9.81 z=0.0
+}
+
+layers {
+    layer "base_ramp" path="layers/base_ramp.vlayer"
+    layer "ramp_override" path="layers/ramp_override.vlayer"
+}

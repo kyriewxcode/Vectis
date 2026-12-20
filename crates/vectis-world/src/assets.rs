@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vectis_math::{Aabb64, ChunkCoord, DVec3};
+use vectis_math::{Aabb64, ChunkCoord, DVec3, Obb64, Quat};
 use vectis_protocol::{ErrorCode, ProtocolError};
 
 use crate::format::{SharedMeshAsset, CHUNK_FORMAT_VERSION};
@@ -57,6 +57,38 @@ pub fn transform_local_bounds_to_world(
             position.z + local_bounds.max.z * half_extents.z,
         ),
     }
+}
+
+/// Transform asset-local bounds `[min, max]` into world space using KDL entity `position`,
+/// positive per-axis scale `half_extents`, and unit orientation quaternion `rotation`:
+///
+/// `v_world = position + rotation.rotate_vec3(v_local * half_extents)`
+///
+/// When `rotation.is_identity()`, delegates directly to [`transform_local_bounds_to_world`]
+/// to guarantee bit-for-bit V0.1/V0.2 compatibility.
+pub fn transform_local_bounds_to_world_rotated(
+    local_bounds: Aabb64,
+    position: DVec3,
+    half_extents: DVec3,
+    rotation: Quat,
+) -> Aabb64 {
+    if rotation.is_identity() {
+        return transform_local_bounds_to_world(local_bounds, position, half_extents);
+    }
+    let lc = local_bounds.center();
+    let le = local_bounds.half_extents();
+    let scaled_center = DVec3::new(
+        lc.x * half_extents.x,
+        lc.y * half_extents.y,
+        lc.z * half_extents.z,
+    );
+    let scaled_extents = DVec3::new(
+        le.x * half_extents.x,
+        le.y * half_extents.y,
+        le.z * half_extents.z,
+    );
+    let world_center = position + rotation.rotate_vec3(scaled_center);
+    Obb64::new(world_center, scaled_extents, rotation).world_aabb()
 }
 
 /// Compute the deterministic primary (`home_chunk`) owning a world-space AABB, guaranteeing

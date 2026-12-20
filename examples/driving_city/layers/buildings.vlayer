@@ -1,0 +1,445 @@
+// High-density street-canyon buildings, storefront podiums, and streetlights across all 4 chunks:
+//   (0, 0), (1, 0), (0, 1), (1, 1) around the central (256, 256) downtown intersection.
+// Every building is set back >= 11.5 m from avenue centerlines (X=256, Z=256), leaving the
+// 12.2 m carriageway (|d| <= 6.10 m), 0.36 m curbs (|d| = 6.34 m), and wide sidewalks clear.
+schema_version 1
+
+// ============================================================================
+// West Avenue South Facade (Chunk 0, 0: Z < 244.5 m, X = 32..232 m)
+// ============================================================================
+
+entity "bldg_w_s_01" {
+    asset "builtin:box"
+    position x=44.0 y=14.0 z=236.0
+    half_extents x=11.0 y=14.0 z=8.0
+    color r=0.46 g=0.49 b=0.55
+    physics {
+        body "static"
+        collider "box" x=11.0 y=14.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_s_02" {
+    asset "builtin:box"
+    position x=72.0 y=22.0 z=235.0
+    half_extents x=12.0 y=22.0 z=9.0
+    color r=0.58 g=0.52 b=0.46
+    physics {
+        body "static"
+        collider "box" x=12.0 y=22.0 z=9.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_s_03" {
+    asset "builtin:box"
+    position x=102.0 y=16.0 z=236.0
+    half_extents x=13.0 y=16.0 z=8.0
+    color r=0.42 g=0.48 b=0.56
+    physics {
+        body "static"
+        collider "box" x=13.0 y=16.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_s_04" {
+    asset "builtin:box"
+    position x=134.0 y=28.0 z=234.5
+    half_extents x=13.0 y=28.0 z=9.5
+    color r=0.38 g=0.44 b=0.52
+    physics {
+        body "static"
+        collider "box" x=13.0 y=28.0 z=9.5
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_s_05" {
+    asset "builtin:box"
+    position x=166.0 y=19.0 z=236.0
+    half_extents x=13.0 y=19.0 z=8.0
+    color r=0.62 g=0.56 b=0.50
+    physics {
+        body "static"
+        collider "box" x=13.0 y=19.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_s_06" {
+    asset "builtin:box"
+    position x=198.0 y=32.0 z=234.0
+    half_extents x=13.0 y=32.0 z=10.0
+    color r=0.34 g=0.42 b=0.54
+    physics {
+        body "static"
+        collider "box" x=13.0 y=32.0 z=10.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_corner_sw" {
+    asset "builtin:box"
+    position x=230.0 y=36.0 z=231.0
+    half_extents x=12.0 y=36.0 z=12.0
+    color r=0.28 g=0.38 b=0.48
+    physics {
+        body "static"
+        collider "box" x=12.0 y=36.0 z=12.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+// ============================================================================
+// West Avenue North Facade (Chunk 0, 1: Z > 267.5 m, X = 32..232 m)
+// ============================================================================
+
+entity "bldg_w_n_01" {
+    asset "builtin:box"
+    position x=44.0 y=18.0 z=276.0
+    half_extents x=11.0 y=18.0 z=8.0
+    color r=0.54 g=0.50 b=0.46
+    physics {
+        body "static"
+        collider "box" x=11.0 y=18.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_n_02" {
+    asset "builtin:box"
+    position x=74.0 y=26.0 z=277.0
+    half_extents x=13.0 y=26.0 z=9.0
+    color r=0.38 g=0.45 b=0.54
+    physics {
+        body "static"
+        collider "box" x=13.0 y=26.0 z=9.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_n_03" {
+    asset "builtin:box"
+    position x=106.0 y=15.0 z=276.0
+    half_extents x=13.0 y=15.0 z=8.0
+    color r=0.64 g=0.58 b=0.52
+    physics {
+        body "static"
+        collider "box" x=13.0 y=15.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_n_04" {
+    asset "builtin:box"
+    position x=138.0 y=30.0 z=277.5
+    half_extents x=13.0 y=30.0 z=9.5
+    color r=0.36 g=0.44 b=0.56
+    physics {
+        body "static"
+        collider "box" x=13.0 y=30.0 z=9.5
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_n_05" {
+    asset "builtin:box"
+    position x=170.0 y=21.0 z=276.0
+    half_extents x=13.0 y=21.0 z=8.0
+    color r=0.50 g=0.48 b=0.52
+    physics {
+        body "static"
+        collider "box" x=13.0 y=21.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_w_n_06" {
+    asset "builtin:box"
+    position x=200.0 y=27.0 z=277.0
+    half_extents x=12.0 y=27.0 z=9.0
+    color r=0.44 g=0.50 b=0.58
+    physics {
+        body "static"
+        collider "box" x=12.0 y=27.0 z=9.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_corner_nw" {
+    asset "builtin:box"
+    position x=230.0 y=40.0 z=281.0
+    half_extents x=12.0 y=40.0 z=12.0
+    color r=0.30 g=0.40 b=0.52
+    physics {
+        body "static"
+        collider "box" x=12.0 y=40.0 z=12.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+// ============================================================================
+// East Avenue Facades (Chunks 1, 0 & 1, 1: X = 282..378 m)
+// ============================================================================
+
+entity "bldg_corner_se" {
+    asset "builtin:box"
+    position x=282.0 y=38.0 z=231.0
+    half_extents x=12.0 y=38.0 z=12.0
+    color r=0.32 g=0.42 b=0.50
+    physics {
+        body "static"
+        collider "box" x=12.0 y=38.0 z=12.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_e_s_01" {
+    asset "builtin:box"
+    position x=314.0 y=24.0 z=235.0
+    half_extents x=13.0 y=24.0 z=9.0
+    color r=0.56 g=0.50 b=0.46
+    physics {
+        body "static"
+        collider "box" x=13.0 y=24.0 z=9.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_e_s_02" {
+    asset "builtin:box"
+    position x=346.0 y=20.0 z=236.0
+    half_extents x=13.0 y=20.0 z=8.0
+    color r=0.44 g=0.49 b=0.54
+    physics {
+        body "static"
+        collider "box" x=13.0 y=20.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_corner_ne" {
+    asset "builtin:box"
+    position x=282.0 y=44.0 z=281.0
+    half_extents x=12.0 y=44.0 z=12.0
+    color r=0.26 g=0.36 b=0.48
+    physics {
+        body "static"
+        collider "box" x=12.0 y=44.0 z=12.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_e_n_01" {
+    asset "builtin:box"
+    position x=314.0 y=29.0 z=277.0
+    half_extents x=13.0 y=29.0 z=9.0
+    color r=0.40 g=0.46 b=0.56
+    physics {
+        body "static"
+        collider "box" x=13.0 y=29.0 z=9.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_e_n_02" {
+    asset "builtin:box"
+    position x=346.0 y=17.0 z=276.0
+    half_extents x=13.0 y=17.0 z=8.0
+    color r=0.60 g=0.54 b=0.48
+    physics {
+        body "static"
+        collider "box" x=13.0 y=17.0 z=8.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+// ============================================================================
+// South Avenue Facades (Chunks 0, 0 & 1, 0: Z = 136..204 m, framing braking & M16 plaza)
+// ============================================================================
+
+entity "bldg_s_w_01" {
+    asset "builtin:box"
+    position x=235.0 y=25.0 z=200.0
+    half_extents x=9.0 y=25.0 z=13.0
+    color r=0.48 g=0.52 b=0.58
+    physics {
+        body "static"
+        collider "box" x=9.0 y=25.0 z=13.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_s_w_02" {
+    asset "builtin:box"
+    position x=235.0 y=19.0 z=168.0
+    half_extents x=9.0 y=19.0 z=13.0
+    color r=0.60 g=0.52 b=0.46
+    physics {
+        body "static"
+        collider "box" x=9.0 y=19.0 z=13.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_s_e_plaza_backdrop" {
+    asset "builtin:box"
+    position x=280.0 y=26.0 z=200.0
+    half_extents x=9.0 y=26.0 z=13.0
+    color r=0.38 g=0.46 b=0.56
+    physics {
+        body "static"
+        collider "box" x=9.0 y=26.0 z=13.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_s_e_02" {
+    asset "builtin:box"
+    position x=278.0 y=21.0 z=168.0
+    half_extents x=9.0 y=21.0 z=13.0
+    color r=0.52 g=0.50 b=0.54
+    physics {
+        body "static"
+        collider "box" x=9.0 y=21.0 z=13.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+// ============================================================================
+// North Avenue Facades (Chunks 0, 1 & 1, 1: Z = 312..344 m)
+// ============================================================================
+
+entity "bldg_n_w_01" {
+    asset "builtin:box"
+    position x=235.0 y=31.0 z=314.0
+    half_extents x=9.0 y=31.0 z=13.0
+    color r=0.40 g=0.46 b=0.54
+    physics {
+        body "static"
+        collider "box" x=9.0 y=31.0 z=13.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+entity "bldg_n_e_01" {
+    asset "builtin:box"
+    position x=278.0 y=34.0 z=314.0
+    half_extents x=9.0 y=34.0 z=13.0
+    color r=0.35 g=0.44 b=0.54
+    physics {
+        body "static"
+        collider "box" x=9.0 y=34.0 z=13.0
+        restitution 0.0
+        friction 0.8
+    }
+}
+
+// ============================================================================
+// Streetlights along Sidewalks (|d| = 7.4 m, safely behind 6.52 m curb edge)
+// ============================================================================
+
+entity "lamp_w_s_01" {
+    asset "builtin:box"
+    position x=64.0 y=3.2 z=248.6
+    half_extents x=0.14 y=3.2 z=0.14
+    color r=0.25 g=0.27 b=0.30
+    physics {
+        body "static"
+        collider "box" x=0.14 y=3.2 z=0.14
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+entity "lamp_w_n_01" {
+    asset "builtin:box"
+    position x=104.0 y=3.2 z=263.4
+    half_extents x=0.14 y=3.2 z=0.14
+    color r=0.25 g=0.27 b=0.30
+    physics {
+        body "static"
+        collider "box" x=0.14 y=3.2 z=0.14
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+entity "lamp_w_s_02" {
+    asset "builtin:box"
+    position x=176.0 y=3.2 z=248.6
+    half_extents x=0.14 y=3.2 z=0.14
+    color r=0.25 g=0.27 b=0.30
+    physics {
+        body "static"
+        collider "box" x=0.14 y=3.2 z=0.14
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+entity "lamp_w_n_02" {
+    asset "builtin:box"
+    position x=224.0 y=3.2 z=263.4
+    half_extents x=0.14 y=3.2 z=0.14
+    color r=0.25 g=0.27 b=0.30
+    physics {
+        body "static"
+        collider "box" x=0.14 y=3.2 z=0.14
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+entity "lamp_e_s_01" {
+    asset "builtin:box"
+    position x=292.0 y=3.2 z=248.6
+    half_extents x=0.14 y=3.2 z=0.14
+    color r=0.25 g=0.27 b=0.30
+    physics {
+        body "static"
+        collider "box" x=0.14 y=3.2 z=0.14
+        restitution 0.0
+        friction 0.6
+    }
+}
+
+entity "lamp_s_w_01" {
+    asset "builtin:box"
+    position x=248.6 y=3.2 z=212.0
+    half_extents x=0.14 y=3.2 z=0.14
+    color r=0.25 g=0.27 b=0.30
+    physics {
+        body "static"
+        collider "box" x=0.14 y=3.2 z=0.14
+        restitution 0.0
+        friction 0.6
+    }
+}

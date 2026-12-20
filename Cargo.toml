@@ -6,11 +6,13 @@ members = [
     "crates/vectis-protocol",
     "crates/vectis-world",
     "crates/vectis-spatial",
+    "crates/vectis-physics-jolt",
     "crates/vectis-baker",
     "crates/vectis-city",
     "crates/vectis-dxc",
     "crates/vectis-streaming",
     "crates/vectis-rhi-dx12",
+    "crates/vectis-storage-eval",
     "crates/vectis-supervisor",
     "crates/vectis-app",
     "crates/vectis-cli",
@@ -45,6 +47,7 @@ vectis-city = { path = "crates/vectis-city" }
 vectis-dxc = { path = "crates/vectis-dxc" }
 vectis-streaming = { path = "crates/vectis-streaming" }
 vectis-math = { path = "crates/vectis-math" }
+vectis-physics-jolt = { path = "crates/vectis-physics-jolt" }
 vectis-protocol = { path = "crates/vectis-protocol" }
 vectis-rhi-dx12 = { path = "crates/vectis-rhi-dx12" }
 vectis-spatial = { path = "crates/vectis-spatial" }

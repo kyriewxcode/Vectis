@@ -137,8 +137,10 @@ impl Capture {
             })
             .collect();
         let wire = if v.channels.contains(&Channel::WireframeBounds) {
-            Some(vectis_render::diagnostics::bounds(
+            Some(vectis_render::diagnostics::bounds_with_debug(
                 &s.entities,
+                (!s.rotations.is_empty()).then_some(&s.rotations),
+                (!s.collision_debug.is_empty()).then_some(&s.collision_debug),
                 &s.resident,
                 s.library.chunk_size,
                 v.camera,
@@ -232,12 +234,22 @@ const MAX_STAMPS: u32 = 48;
 const HIZ_OFFSET: usize = size_of::<ViewData>() + size_of::<lighting::LightFrame>();
 const WEATHER_OFFSET: usize = HIZ_OFFSET + size_of::<occlusion::HistoryFrame>();
 const _: () = assert!(HIZ_OFFSET == 384 && WEATHER_OFFSET == 480 && WEATHER_OFFSET + 16 <= 512);
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WireVertex {
+    position: [f32; 3],
+    color: u32,
+}
+const _: () = assert!(size_of::<WireVertex>() == 16);
+
 pub(super) struct Slot {
     mesh: Option<mesh::Flight>,
     allocator: ID3D12CommandAllocator,
     pub list: ID3D12GraphicsCommandList,
     view: ID3D12Resource,
     origins: ID3D12Resource,
+    wire_buf: Option<(ID3D12Resource, usize)>,
     stats: ID3D12Resource,
     query: ID3D12QueryHeap,
     stamps: ID3D12Resource,
@@ -272,6 +284,7 @@ impl Slot {
             list,
             view: create_upload_buffer(d, &[0; 512], "view constants")?,
             origins: create_upload_buffer(d, &vec![0; 16 * chunks.max(1)], "chunk origins")?,
+            wire_buf: None,
             mesh: None,
             stats: readback(d, 64, "stats.readback")?,
             query: query.context("timestamp query heap")?,
@@ -311,6 +324,17 @@ impl Slot {
             self.list.EndEvent();
         }
     }
+    pub fn mesh_storage_fence(&self) -> Option<(&ID3D12Fence, u64)> {
+        self.mesh
+            .as_ref()
+            .and_then(|f| f.storage_fence.as_ref().map(|(fence, v)| (fence, *v)))
+    }
+    pub fn mark_mesh_submitted(&self, graphics_fence: u64) {
+        if let Some(flight) = &self.mesh {
+            flight.mark_submitted(graphics_fence);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         d: &ID3D12Device,
@@ -318,6 +342,9 @@ impl Slot {
         s: &Storage,
         t: &Targets,
         v: &View,
+        mesh_source: Option<&mut (dyn MeshPageSource + 'static)>,
+        completed_fence: u64,
+        wire_overlay: bool,
     ) -> Result<()> {
         let f = v.validate()?;
         self.total = u32::try_from(s.records.len())?;
@@ -352,7 +379,7 @@ impl Slot {
         self.mesh = t
             .mesh
             .as_ref()
-            .map(|cache| cache.prepare(d, s, v, &origins))
+            .map(|cache| cache.prepare(d, s, v, &origins, mesh_source, completed_fence))
             .transpose()?;
         let reference = v.reference.then(|| s.commands(&origins, &f));
         self.capture = if v.capture {
@@ -380,6 +407,49 @@ impl Slot {
             bytemuck::bytes_of(&v.weather.gpu_constants(pos)),
         )?;
         write(&self.origins, 0, bytemuck::cast_slice(&origins))?;
+        let wire_verts = if !wire_overlay {
+            // Release per-slot upload buffer when overlay is disabled (0 bytes overhead).
+            self.wire_buf = None;
+            0
+        } else if v.channels.contains(&Channel::Rgb) && !s.collision_debug.is_empty() {
+            let mut segs = Vec::new();
+            vectis_render::diagnostics::emit_collision_segments(
+                &s.collision_debug,
+                v.camera.position,
+                &mut segs,
+            );
+            if segs.is_empty() {
+                0
+            } else {
+                let mut verts = Vec::with_capacity(segs.len() * 2);
+                for (a, b, rgba) in segs {
+                    let color = u32::from_le_bytes(rgba);
+                    verts.push(WireVertex { position: a, color });
+                    verts.push(WireVertex { position: b, color });
+                }
+                let bytes: &[u8] = bytemuck::cast_slice(&verts);
+                let needs_alloc = self
+                    .wire_buf
+                    .as_ref()
+                    .is_none_or(|(_, cap)| *cap < bytes.len());
+                if needs_alloc {
+                    let cap = bytes.len().next_power_of_two().max(4096);
+                    let buf = allocate(
+                        d,
+                        &buffer_desc(cap as u64),
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        "wireframe overlay vertices",
+                    )?;
+                    self.wire_buf = Some((buf, cap));
+                }
+                let (buf, _) = self.wire_buf.as_ref().unwrap();
+                write(buf, 0, bytes)?;
+                u32::try_from(verts.len())?
+            }
+        } else {
+            0
+        };
         self.passes.clear();
         unsafe {
             self.allocator.Reset()?;
@@ -441,7 +511,13 @@ impl Slot {
                     "hiz_reset" | "hiz_first" | "hiz_depth" | "hiz_reduce" | "hiz_retest" => {
                         t.occlusion_pass(name, list, p)?
                     }
-                    "opaque" => t.opaque(list, p, reference.as_deref(), v.environment)?,
+                    "opaque" => {
+                        t.opaque(list, p, reference.as_deref(), v.environment)?;
+                        if wire_verts > 0 {
+                            let (buf, _) = self.wire_buf.as_ref().unwrap();
+                            t.wireframe_overlay(list, p, buf, wire_verts)?;
+                        }
+                    }
                     "clear_heat" => {
                         list.SetComputeRootUnorderedAccessView(10, addr(&t.resources["fragments"]));
                         list.SetPipelineState(p.clear_heat.as_ref().expect("clear_heat PSO"));

@@ -1,7 +1,9 @@
 use super::*;
 use vectis_render::graph::{Access::*, Graph, Name, Plan, State::*};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 
 pub(super) struct Targets {
     pub plan: Plan,
@@ -24,7 +26,7 @@ pub(super) struct Targets {
 }
 
 impl Targets {
-    pub fn matches(&self, v: &View) -> bool {
+    pub fn matches(&self, v: &View, required_commands: u32) -> bool {
         self.width == v.width
             && (self.mask & (1 << 8) != 0) == v.dxr
             && self.mesh.is_some() == v.mesh_shaders
@@ -35,6 +37,7 @@ impl Targets {
             && self.capture == v.capture
             && self.lighting == Lighting::from_view(v)
             && self.hiz.is_some() == Occlusion::enabled(v)
+            && self.max_commands >= required_commands
     }
     pub fn new(
         d: &ID3D12Device,
@@ -73,7 +76,7 @@ impl Targets {
             outputs.push(Read("tlas", Acceleration));
         }
         let lighting = Lighting::from_view(view);
-        lighting.allocate(d, scene, &dsv, [w, h], &mut resources)?;
+        lighting.allocate(d, scene, &dsv, [w, h], max_commands, &mut resources)?;
         lighting.declare(&mut graph, &mut outputs);
         let mut copy = vec![Read("stats", Source)];
         let hiz = if Occlusion::enabled(view) {
@@ -242,6 +245,44 @@ impl Targets {
             self.draw_stream(list, p, "late_draws", "late_count");
         } else {
             self.draw(list, p, reference);
+        }
+        Ok(())
+    }
+    /// Draw opt-in collision debug line segments onto RT0 (`Rgb`) only, using
+    /// read-only Reversed-Z depth testing so `EntityId`/`Albedo`/`Normal`/`Depth`
+    /// remain bit-exact untouched.
+    pub fn wireframe_overlay(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        vertices: &ID3D12Resource,
+        vertex_count: u32,
+    ) -> Result<()> {
+        if vertex_count == 0 || !self.channels.contains(&Channel::Rgb) {
+            return Ok(());
+        }
+        let (occluded, visible) = p
+            .wire
+            .as_ref()
+            .context("wireframe overlay pipeline missing")?;
+        let rgb = self.rtv.at(0);
+        let dsv = self.dsv.at(0);
+        let occluded_alpha = [0.28_f32.to_bits(), 0u32];
+        let visible_alpha = [1.0_f32.to_bits(), 0u32];
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&rgb), true, Some(&dsv));
+            list.SetGraphicsRootShaderResourceView(20, addr(vertices));
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+
+            list.SetPipelineState(occluded);
+            list.SetGraphicsRoot32BitConstants(0, 2, occluded_alpha.as_ptr().cast(), 0);
+            list.DrawInstanced(vertex_count, 1, 0, 0);
+
+            list.SetPipelineState(visible);
+            list.SetGraphicsRoot32BitConstants(0, 2, visible_alpha.as_ptr().cast(), 0);
+            list.DrawInstanced(vertex_count, 1, 0, 0);
+
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         Ok(())
     }
