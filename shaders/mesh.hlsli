@@ -1,5 +1,4 @@
-// GPU-generated ExecuteIndirect packets: slot, selected LOD, DispatchMesh(x,y,z).
-// u2 is scratch for this compute pass only, separate from overdraw fragments.
+// Expand instance draws to compute jobs. u2 is private to the packet builder.
 StructuredBuffer<Command> meshDraws : register(t9);
 ByteAddressBuffer drawCount : register(t10);
 static const uint CLUSTER_BATCH = 32;
@@ -29,6 +28,46 @@ uint packedWord(uint base, uint word) {
     ByteAddressBuffer detail = ResourceDescriptorHeap[NonUniformResourceIndex(packedPageBase + page)];
     return detail.Load(4u * ((base & 16383u) + word));
 }
+bool lodFits(Instance inst, uint node, float floorError);
+#include "cluster_traversal.hlsli"
+#include "cones.hlsli"
+#endif
+
+// One persistent list of 32-wide batches per instance stream. Reuse it for
+// the diagnostic depth and colour draws. Dispatches never depend on CPU readback.
+ByteAddressBuffer jobs : register(t11);
+RWByteAddressBuffer visible : register(u11); // hardware count, tile tasks, then uint2 records
+RWByteAddressBuffer indirectArgs : register(u12);
+static const uint ROW = 512;
+static const uint MESH_LIMIT = 65535u;
+uint3 grid(uint n) { return uint3(min(n, ROW), (n + ROW - 1u) / ROW, 1u); }
+
+[numthreads(1,1,1)]
+void ResetJobs() { fragments.Store(0, 0); }
+
+[numthreads(1,1,1)]
+void BeginClusters() {
+    visible.Store4(0, 0);
+    indirectArgs.Store3(0, grid(jobs.Load(0)));
+}
+
+// Emit exact 1D ranges. No padded workgroup can reach a page-table read.
+// The first DWORD is the ExecuteIndirect count, even for an empty stream.
+[numthreads(1,1,1)]
+void PrepareMesh() {
+    uint n = visible.Load(0);
+    uint packets = min(drawSlot, (n + MESH_LIMIT - 1u) / MESH_LIMIT);
+    indirectArgs.Store(0, packets);
+    for (uint i = 0u; i < packets; ++i) {
+        uint start = i * MESH_LIMIT;
+        uint count = min(n-start, MESH_LIMIT);
+        indirectArgs.Store2(4u + 20u*i, uint2(start, count));
+        indirectArgs.Store3(12u + 20u*i, uint3(count, 1u, 1u));
+    }
+}
+
+#ifdef VECTIS_MICRO
+#include "micro.hlsli"
 #endif
 
 [numthreads(64,1,1)]
@@ -39,26 +78,26 @@ void BuildClusterArgs(uint3 id : SV_DispatchThreadID) {
     uint key = cmd.lod == 0 ? inst.nearMesh.reserved : inst.farMesh.reserved;
     uint n = pageTable[meshTableEntry(cmd.slot, key) + 1];
 #ifdef VECTIS_PACKED_SCENE
-    n = packedCut(key, n).x;
+    uint2 limit = packedCut(key, n);
+    n = limit.x;
+    [branch] if (packedAux.x != 0u) {
+        uint lanes = traversalWork(inst, key, limit);
+        if (lanes != 0u && lanes * 2u <= n) {
+            // The packed draw's low bit remains the LOD selector. Carry
+            // exact work size to the last compute group without another search.
+            cmd.lod |= lanes << 1u;
+            n = lanes;
+        }
+    }
 #endif
     uint groups = (n + CLUSTER_BATCH - 1) / CLUSTER_BATCH;
-    // ARG_STRIDE in city/mesh.rs. Each command independently covers one instance.
-    uint offset = id.x * 20;
-    fragments.Store2(offset, uint2(cmd.slot, cmd.lod));
-    fragments.Store3(offset + 8, uint3(groups, 1, 1));
+    uint start;
+    fragments.InterlockedAdd(0, groups, start);
+    for (uint i=0u; i<groups; ++i)
+        fragments.Store3(4u + (start+i)*12u, uint3(cmd.slot,cmd.lod,i*CLUSTER_BATCH));
 }
 
-struct ClusterPayload {
-    uint slot;
-    uint firstPage;
-    uint clusters[CLUSTER_BATCH];
-};
-groupshared ClusterPayload payload;
-groupshared uint liveMask;
-groupshared uint hiddenMask;
-groupshared uint lodMask;
 #ifdef VECTIS_PACKED_SCENE
-groupshared uint tinyMask;
 
 // Reflection in Y preserves the half-integer sample grid, including odd
 // viewports. Expand by four raster steps for snapping and projection error.
@@ -73,7 +112,8 @@ bool missesSamples(float2 lo, float2 hi) {
 // p.xy/p.w - c.xy/c.w = (d.xy - (c.xy/c.w)*d.w)/(c.w+d.w).
 // Bound numerator and denominator independently. Never decide near a clip
 // plane. Both the depth-only and the colour pass use the same predicate.
-bool tinyBounds(float3 center, float3 extent) {
+bool tinyBounds(float3 center, float3 extent, out uint tile) {
+    tile = 0xffffffffu;
     float4 q = float4(center, 1);
     float w = dot(rows[3], q);
     float dw = dot(abs(rows[3].xyz), extent);
@@ -83,7 +123,11 @@ bool tinyBounds(float3 center, float3 extent) {
     float2 mid = float2(dot(rows[0], q), dot(rows[1], q)) / w;
     float2 r = float2(dot(abs(rows[0].xyz), extent), dot(abs(rows[1].xyz), extent));
     float2 h = (r + abs(mid) * dw) / (w - dw);
-    return all(abs(mid) + h < 1.0) && missesSamples(mid - h, mid + h);
+    if (!all(abs(mid) + h < 1.0)) return false;
+#ifdef VECTIS_MICRO
+    tile = microTile(mid, h);
+#endif
+    return missesSamples(mid - h, mid + h);
 }
 #endif
 
@@ -123,12 +167,17 @@ uint denseTier(uint firstPage, uint cluster) {
     return (lod != 0u || pageTable[node + 5u] != 0xffffffffu) ? lod + 1u : 0u;
 }
 
-// One lane per meshlet. The masks preserve source order even on devices
-// where the group spans several waves. No history-only occlusion decisions.
+// Each wave reserves a contiguous range of hardware work. There is no
+// per-instance mesh dispatch and no assumption about the native wave size.
 [numthreads(32,1,1)]
-void Amplify(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
-    uint key = drawLod == 0 ? instances[drawSlot].nearMesh.reserved : instances[drawSlot].farMesh.reserved;
-    uint entry = meshTableEntry(drawSlot, key);
+void ClassifyClusters(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
+    uint job = id.y * ROW + id.x;
+    if (job >= jobs.Load(0)) return;
+    uint3 item = jobs.Load3(4u + job * 12u);
+    uint slot = item.x;
+    uint lod = item.y;
+    uint key = (lod & 1u) == 0u ? instances[slot].nearMesh.reserved : instances[slot].farMesh.reserved;
+    uint entry = meshTableEntry(slot, key);
     uint firstPage = pageTable[entry];
     uint count = pageTable[entry + 1];
     float floorError = 0.0;
@@ -137,30 +186,32 @@ void Amplify(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
     count = limit.x;
     floorError = asfloat(limit.y);
     bool sparse = false;
+    uint lanes = lod >> 1u;
+    uint work = lanes != 0u ? lanes : count;
+    uint visited = 0u;
+    uint coneReason = 0u;
 #else
     bool sparse = pageTable[0] == 0xffffffffu;
+    uint work = count;
 #endif
-    uint first = id.x * CLUSTER_BATCH;
+    uint first = item.z;
     uint cluster = first + lane;
-    if (lane == 0) {
-        payload.slot = drawSlot;
-        payload.firstPage = firstPage;
-        liveMask = 0;
-        hiddenMask = 0;
-        lodMask = 0;
-#ifdef VECTIS_PACKED_SCENE
-        tinyMask = 0;
-#endif
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint bit = 1u << lane;
-    Instance inst = instances[drawSlot];
+    bool live = false, hidden = false, tiny = false;
+    uint tile = 0xffffffffu;
+    Instance inst = instances[slot];
     uint nodes = 0;
     if (!sparse) nodes = pageTable[firstPage - 1u];
     bool selected = false;
-    if (cluster < count) {
-        selected = selectedCluster(inst, nodes, cluster, floorError);
-        if (!selected) InterlockedOr(lodMask, bit);
+    if (cluster < work) {
+#ifdef VECTIS_PACKED_SCENE
+        [branch] if (lanes != 0u) {
+            selected = walkCluster(inst, key, nodes, count, floorError, first + lane, cluster, visited);
+        } else
+#endif
+        {
+            selected = selectedCluster(inst, nodes, cluster, floorError);
+        }
+
     }
     if (selected) {
 #ifdef VECTIS_PACKED_SCENE
@@ -206,44 +257,85 @@ void Amplify(uint lane : SV_GroupIndex, uint3 id : SV_GroupID) {
             // transforming an AABB versus each indexed vertex.
             extent += 1e-5 * (1.0 + abs(center) + extent + abs(inst.position));
 #ifdef VECTIS_PACKED_SCENE
-            if (packedSubpixel != 0u && tinyBounds(center, extent)) {
+            coneReason = coneReject(inst, key, cluster, center, extent);
+            rejected = coneReason != 0u;
+            if (!rejected && packedSubpixel != 0u && tinyBounds(center, extent, tile)) {
                 rejected = true;
-                InterlockedOr(tinyMask, bit);
+                tiny = true;
             }
 #endif
 #if defined(VECTIS_CLUSTER_HIZ)
             if (!rejected && occludedBounds(center, extent, false)) {
                 rejected = true;
-                InterlockedOr(hiddenMask, bit);
+                hidden = true;
             }
 #endif
         }
 #endif
-        if (!rejected) InterlockedOr(liveMask, bit);
+        live = !rejected;
     }
-    GroupMemoryBarrierWithGroupSync();
-    uint live = countbits(liveMask);
-    if ((liveMask & bit) != 0)
-        payload.clusters[countbits(liveMask & (bit - 1u))] = cluster;
-    if (lane == 0) {
+    bool hw = live;
+#ifdef VECTIS_MICRO
+    // Low bits are the OR of the material flags across this binding range.
+    if (live && tile != 0xffffffffu && (inst.pad & 5u) == 0u)
+        hw = !binCluster(tile, slot, cluster);
+#endif
+    uint rank = WavePrefixCountBits(hw);
+    uint size = WaveActiveCountBits(hw);
+    uint start = 0u;
+    if (WaveIsFirstLane() && size != 0u) visible.InterlockedAdd(0, size, start);
+    start = WaveReadLaneFirst(start);
+    if (hw) visible.Store2(16u + (start + rank)*8u, uint2(slot,cluster | ((lod & 1u) << 31u)));
+
 #ifndef VECTIS_LOD_DEPTH
-        uint tested = min(CLUSTER_BATCH, count - first) - countbits(lodMask);
-        meshStats.InterlockedAdd(0, tested);
-        meshStats.InterlockedAdd(4, tested - live);
-        meshStats.InterlockedAdd(12, countbits(hiddenMask));
-        if (lodMask != 0) meshStats.InterlockedAdd(40, countbits(lodMask));
+    uint tested = WaveActiveCountBits(selected);
+    uint culled = WaveActiveCountBits(selected && !live);
+    uint occluded = WaveActiveCountBits(hidden);
+    uint skipped = WaveActiveCountBits(first + lane < work && !selected);
 #ifdef VECTIS_PACKED_SCENE
-        if (tinyMask != 0) meshStats.InterlockedAdd(52, countbits(tinyMask));
+    uint smalls = WaveActiveCountBits(tiny);
+    uint visits = WaveActiveSum(visited);
+    uint cones = WaveActiveCountBits(coneReason == 1u);
+    uint excluded = WaveActiveCountBits(coneReason == 2u);
+    if (lane == 0u && first == 0u && lanes != 0u) {
+        meshStats.InterlockedAdd(56, count);
+        meshStats.InterlockedAdd(60, lanes);
+        meshStats.InterlockedAdd(40, count - lanes);
+    }
 #endif
+    if (WaveIsFirstLane()) {
+        if (tested != 0u) meshStats.InterlockedAdd(0, tested);
+        if (culled != 0u) meshStats.InterlockedAdd(4, culled);
+        if (occluded != 0u) meshStats.InterlockedAdd(12, occluded);
+        if (skipped != 0u) meshStats.InterlockedAdd(40, skipped);
+#ifdef VECTIS_PACKED_SCENE
+        if (smalls != 0u) meshStats.InterlockedAdd(52, smalls);
+        if (visits != 0u) meshStats.InterlockedAdd(64, visits);
+        if (cones != 0u) meshStats.InterlockedAdd(68, cones);
+        if (excluded != 0u) meshStats.InterlockedAdd(72, excluded);
 #endif
     }
-    DispatchMesh(live, 1, 1, payload);
+#endif
 }
 
 groupshared float2 clusterNdc[64];
 groupshared uint clusterFlags;
-struct TriangleVisibility { bool reject : SV_CullPrimitive; };
-
+#ifdef VECTIS_VIS_WRITE
+// Visibility only needs interpolants that participate in alpha masking.
+struct HitVertex {
+    float4 clip : SV_Position;
+    float2 uv0 : TEXCOORD0;
+    float2 uv1 : TEXCOORD1;
+    nointerpolation uint mid : MATERIAL;
+    float alpha : COLOR;
+};
+#endif
+struct TriangleVisibility {
+    bool reject : SV_CullPrimitive;
+#ifdef VECTIS_VIS_WRITE
+    nointerpolation uint2 identity : VIS_ID;
+#endif
+};
 // Divide once per vertex. The sentinel keeps any clipped triangle, including
 // near-plane intersections, in the hardware clipper. Use bit tests for NaNs
 // and infinities even when DXC enables fast math.
@@ -278,26 +370,36 @@ uint rejectReason(uint3 indices) {
 [outputtopology("triangle")]
 [numthreads(64,1,1)]
 void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
-                  in payload ClusterPayload data,
-                  out vertices Interpolants verts[64], out indices uint3 tris[64],
+#ifdef VECTIS_VIS_WRITE
+                  out vertices HitVertex verts[64],
+#else
+                  out vertices Interpolants verts[64],
+#endif
+                  out indices uint3 tris[64],
                   out primitives TriangleVisibility visibility[64]) {
-    Instance inst = instances[data.slot];
-    uint cluster = data.clusters[group.x];
+    uint index = group.x;
+    uint2 workItem = visible.Load2(16u + (drawSlot + index)*8u);
+    uint slot = workItem.x;
+    Instance inst = instances[slot];
+    uint cluster = workItem.y & 0x7fffffffu;
+    uint lod = workItem.y >> 31u;
+    uint key = lod == 0u ? inst.nearMesh.reserved : inst.farMesh.reserved;
+    uint firstPage = pageTable[meshTableEntry(slot, key)];
     uint tier;
 #ifdef VECTIS_PACKED_SCENE
-    tier = denseTier(data.firstPage, cluster);
-    uint base = pageTable[data.firstPage + cluster];
+    tier = denseTier(firstPage, cluster);
+    uint base = pageTable[firstPage + cluster];
     uint nv = packedWord(base,3), nt = packedWord(base,7);
 #else
     uint descriptor;
     if (pageTable[0] == 0xffffffffu) {
-        uint record = pageTable[data.firstPage + cluster*2];
-        descriptor = pageTable[data.firstPage + cluster*2+1];
+        uint record = pageTable[firstPage + cluster*2];
+        descriptor = pageTable[firstPage + cluster*2+1];
         cluster = record & 0x00ffffffu;
         tier = record >> 24;
     } else {
-        descriptor = pageTable[data.firstPage + cluster/16];
-        tier = denseTier(data.firstPage, cluster);
+        descriptor = pageTable[firstPage + cluster/16];
+        tier = denseTier(firstPage, cluster);
     }
     ByteAddressBuffer packed = ResourceDescriptorHeap[descriptor];
     uint base = (cluster%16)*4096;
@@ -308,7 +410,7 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
 #endif
     SetMeshOutputCounts(nv, nt);
     uint level = tier != 0u ? tier - 1u : 0u;
-#ifndef VECTIS_LOD_DEPTH
+#if !defined(VECTIS_LOD_DEPTH) || defined(VECTIS_VIS_WRITE)
     if (lane == 0) {
         meshStats.InterlockedAdd(8, nt);
         if (tier != 0u) meshStats.InterlockedAdd(16u + min(level,5u)*4u, 1u);
@@ -316,7 +418,22 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
 #endif
     if (lane < nv) {
 #ifdef VECTIS_PACKED_SCENE
-        Vertex v = fetchVertex((uint)inst.nearMesh.base + packedWord(base,8u + lane));
+        uint vertexId = (uint)inst.nearMesh.base + packedWord(base,8u + lane);
+#ifdef VECTIS_VIS_WRITE
+        // Opaque visibility only needs position and the primitive binding
+        // for face culling. Alpha-tested bindings additionally need UVs and alpha.
+        Vertex v = (Vertex)0;
+        PackedCityVertex raw = packedCityVertices[vertexId];
+        v.position = raw.position;
+        v.primitive = raw.tangentSegment >> 20;
+        [branch] if ((inst.pad & 5u) != 0u) {
+            v.color = raw.rgba;
+            v.uv0 = f16tof32(uint2(raw.tex0, raw.tex0 >> 16));
+            v.uv1 = f16tof32(uint2(raw.tex1, raw.tex1 >> 16));
+        }
+#else
+        Vertex v = fetchVertex(vertexId);
+#endif
 #else
         Vertex v;
         v.color = 0xffffffffu;
@@ -341,11 +458,26 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
 #endif
         Interpolants o = transformVertex(inst, v);
         clusterNdc[lane] = cullNdc(o.clip);
-        if (lane == 0) clusterFlags = materials[o.mid].flags;
+        if (lane == 0) {
+            clusterFlags = materials[o.mid].flags;
+#ifdef VECTIS_PACKED_SCENE
+            if (coneSingleSided(inst, inst.nearMesh.reserved, cluster)) clusterFlags &= ~MAT_FLAG_DOUBLE_SIDED;
+#endif
+        }
+#ifdef VECTIS_VIS_WRITE
+        HitVertex hv;
+        hv.clip = o.clip;
+        hv.uv0 = o.uv0;
+        hv.uv1 = o.uv1;
+        hv.mid = o.mid;
+        hv.alpha = o.tint.a;
+        verts[lane] = hv;
+#else
         // Use the original meshlet index, independent of compacted dispatch order.
         if (viewportMode() == 7u) o.sid = (inst.shortId * 0x9e3779b9u) ^ cluster;
-        if (viewportMode() == 8u) o.sid = tier != 0u ? level + 3u : (inst.hasFar != 0u ? drawLod : 2u);
+        if (viewportMode() == 8u) o.sid = tier != 0u ? level + 3u : (inst.hasFar != 0u ? lod : 2u);
         verts[lane] = o;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     uint reason = 0u;
@@ -359,11 +491,15 @@ void DrawClusters(uint lane : SV_GroupIndex, uint3 group : SV_GroupID,
         uint3 indices = uint3(tri, tri >> 8, tri >> 16) & 255;
         reason = rejectReason(indices);
         TriangleVisibility result;
+#ifdef VECTIS_VIS_WRITE
+        // Slot zero is valid. Reserve the all-zero clear value for the sky.
+        result.identity = uint2((slot + 1u) | (lane << 24u), base);
+#endif
         result.reject = reason != 0u;
         visibility[lane] = result;
         tris[lane] = indices;
     }
-#ifndef VECTIS_LOD_DEPTH
+#if !defined(VECTIS_LOD_DEPTH) || defined(VECTIS_VIS_WRITE)
     uint backs = WaveActiveCountBits(reason == 1u);
     if (WaveIsFirstLane() && backs != 0) meshStats.InterlockedAdd(44, backs);
 #ifdef VECTIS_PACKED_SCENE

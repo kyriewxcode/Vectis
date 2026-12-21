@@ -115,6 +115,10 @@ impl Source {
         self.bytes_before(self.width.max(self.height).ilog2() + 1)
     }
 
+    pub(super) fn expected_tail_bytes(&self) -> usize {
+        (self.bytes() - self.bytes_before(self.tail_mip())) as usize
+    }
+
     /// Check the file against the index before reading its resident tail. This
     /// also works for a raw .bc7 where there is no header to identify the size.
     pub(super) fn tail(&self) -> Result<Vec<u8>> {

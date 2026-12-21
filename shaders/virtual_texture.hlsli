@@ -54,12 +54,11 @@ float4 vtAtlas(SamplerState smp, uint slot, uint srgb, float2 local, float2 axis
 }
 
 float4 sampleVirtual(Texture2D<float4> tail, SamplerState smp, uint texId,
-                     float2 uv, bool feedback) {
+                     float2 uv, bool feedback, float2 dx, float2 dy) {
     ByteAddressBuffer meta = ResourceDescriptorHeap[vtConfig.x];
     uint4 image = meta.Load4(texId * 16u);
     uint tailMip = image.z & 65535u;
     uint srgb = (image.z >> 16) & 1u;
-    float2 dx = ddx(uv), dy = ddy(uv);
     if (image.w == 0u || tailMip == 0u) return tail.SampleGrad(smp, uv, dx, dy);
 
     float2 axis;

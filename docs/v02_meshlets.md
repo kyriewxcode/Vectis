@@ -35,7 +35,7 @@
 1. [层次生成器](../crates/vectis-baker/src/cluster_lod.rs)用 Rust `meshopt 0.7` 的 `build_meshlets` 在各 primitive 内分簇。每簇最多 64 个三角形，VMS2 最多 60 个顶点，带 RGBA8 顶点色的 VMS3 最多 59 个。用 `partition_clusters_with_positions` 将相邻组按约 4 组一批合并。
 2. `simplify_with_attributes_and_locks` 每轮目标约为原三角形的一半，考虑法线、两套 UV 和顶点色。按位置建立邻接，但保留各顶点自己的属性。若子网格中至少 1/8 的顶点是相同位置的额外副本，允许恰好成对且方向相反的接缝两侧同步折叠。按原始顶点 ID 锁定未配对边和非流形边，简化后逐边核对。拒绝退化面和边界变化。通常至少减面 25%，密集接缝的组若同时减少 Meshlet 数量，可放宽到 12.5%。重新分簇，最多做 8 轮。每个替换组共享包围球、累积误差与父组判定，允许同一模型不同区域选不同层。同一几何的所有近远绑定按材质槽取并集。任意绑定使用 MASK 或 BLEND 的槽只分簇，保留原三角形，其余槽仍可简化。如果整份几何都受保护或没有生成替换组，则沿用原始页链。
 3. [派生缓存](../crates/vectis-cli/src/cluster_cache.rs)首次加载在构建目录的 `shared/cluster_lod/` 生成索引，内容页复用 `shared/meshlets/`。不改世界清单。v4 索引按源页链、逐槽保护标记和生成器版本区分，记录同组首簇、页包围盒和记录数。暖启动只校验元数据，读取实际页时再校验内容哈希、长度和局部索引。
-4. 关闭虚拟分页时，GPU 放大着色器逐节点检查自身误差是否达标、父组是否超标。透视下使用包围球最近深度和实例最大缩放，跨近裁面时保留细节。Hi-Z 深度预绘和主绘制使用相同选级，避免用原始轮廓遮挡简化后的空隙。阴影及 DXR 几何仍沿用原有路径。
+4. 关闭虚拟分页时，GPU 计算着色器逐节点检查自身误差是否达标、父组是否超标。透视下使用包围球最近深度和实例最大缩放，跨近裁面时保留细节。Hi-Z 深度预绘和主绘制使用相同选级，避免用原始轮廓遮挡简化后的空隙。阴影及 DXR 几何仍沿用原有路径。
 
 ## Vice City 核心区分组 LOD
 
@@ -47,7 +47,7 @@
 
 先按成对接缝或原顶点索引简化，失败后尝试保留分组外边界、折叠内部属性断点。只有整个不透明材质槽都在组内且仍超过 64 个三角形时才尝试简化独立外轮廓和移除微小连通分量。检查同一网格内跨材质共享的边界和非流形边，拒绝改变约束边或产生退化面的候选。不同网格没有共享拓扑，各自的独立轮廓可能出现接缝。0 px 可回到原始层。
 
-深度和颜色通道在放大着色器中保守投影包围盒，横轴或纵轴范围不含像素中心时整簇跳过。Mesh Shader 对剩余三角形再次判定，使用 `SV_CullPrimitive`。判断区间两端各外扩 1/64 像素，靠近裁剪面或可能覆盖采样点时保留。此判定仅用于单采样。计数和开关见[打包场景工具](../tools/packed_city/README.md#虚拟几何体)。
+深度和颜色通道在计算着色器中保守投影包围盒，横轴或纵轴范围不含像素中心时整簇跳过。硬件路径的 Mesh Shader 对剩余三角形再次判定，使用 `SV_CullPrimitive`。判断区间两端各外扩 1/64 像素，靠近裁剪面或可能覆盖采样点时保留。此判定仅用于单采样。计数和开关见[打包场景工具](../tools/packed_city/README.md#虚拟几何体)。
 
 ### 2026-12-20 核心区实测
 
@@ -111,7 +111,7 @@ Get-FileHash out/mesh-reference/entity_id.u32, out/mesh-paged/entity_id.u32
 (Get-Content out/mesh-paged/report.json -Raw | ConvertFrom-Json).draws.mesh
 ```
 
-- `--mesh-shaders` 尝试在主视图用放大着色器和网格着色器绘制。常驻集合中的模型同时加载近、远两档 Meshlet。
+- `--mesh-shaders` 尝试在主视图用计算着色器剔除簇，再用网格着色器绘制。常驻集合中的模型同时加载近、远两档 Meshlet。
 - `--mesh-shaders --hi-z` 在实例剔除后，对每个 Meshlet 额外测试当帧深度。实例的两阶段 Hi-Z 和簇剔除共用一份深度金字塔。
 - `--virtual-geometry` 包含上述开关，并按投影尺寸请求细节页。`--mesh-budget` 指定这些页及粗层级页的总预算，单位为字节，默认 16 MiB。
 - `--reference` 使用 CPU 可见集和索引绘制。设备缺少 Mesh Shader 支持、旧版世界没有 Meshlet，或请求仅含线框和过度绘制时，查看 `report.json` 的 `path` 了解实际路径和回退原因。
@@ -125,9 +125,9 @@ Get-FileHash out/mesh-reference/entity_id.u32, out/mesh-paged/entity_id.u32
 
 ## GPU 驱动的簇剔除
 
-1. 实例剔除和 LOD 选择仍生成索引命令，供深度预绘、诊断和参考路径使用。`mesh_args` 计算通道从可见命令生成独立的 20 字节间接命令，包含实例槽、选中的 LOD 和三个调度维度。启用 Hi-Z 时分别消费首轮命令和当帧复测恢复的命令。
-2. [DX12 后端](../crates/vectis-rhi-dx12/src/city/mesh.rs)通过 `ExecuteIndirect` 按 GPU 计数调用 `DispatchMesh`。每个放大着色器工作组处理 32 个簇。每个 LOD 的调度上限为 65,535 组，实际可用数量仍受页预算和描述符堆容量限制。
-3. [放大着色器](../shaders/mesh.hlsli)先将各簇的局部包围盒按实例旋转和缩放变换，测试视锥。开启 Hi-Z 后，再用保守扩展的世界轴对齐包围盒查询当帧深度金字塔。部分越出视口时只检查屏内矩形，跨近远裁面或深度不足时保留该簇。用 32 位掩码按原序压实可见簇，只有存活的簇启动网格着色器。
+1. 实例剔除和 LOD 选择生成索引命令。启用 Hi-Z 时分别消费首轮命令和当帧复测恢复的命令。`mesh_args` 将每个实例拆成 32 个簇或下行路径一批的任务，记录实例槽、选级参数与起始序号。
+2. [ClassifyClusters](../shaders/mesh.hlsli) 在 Compute Shader 中完成选级、视锥和亚像素测试。诊断绘制还可以用当帧的 Hi-Z 做簇级剔除。每个 wave 对通过的簇压实，硬件和软件候选分别从共享队列的首尾写入。
+3. [DX12 调度](../crates/vectis-rhi-dx12/src/city/mesh/queues.rs)使用 GPU 生成的计数和 20 字节命令通过 `ExecuteIndirect` 直接启动 Mesh Shader，每条命令最多 65,535 个工作组，每组对应一个簇。可选的[软件路径](packed_visibility.md)将适合的小簇按屏幕 Tile 分桶，在 Compute Shader 中光栅化。这两条路径都不使用放大着色器。
 4. [太阳阴影](../shaders/shadows.hlsli)仍采用索引绘制。沿阴影方向检验投影能否触及视锥侧面以内的接收点，保留屏外投影物。外层级联跳过完全落在前一级非混合区域内的重复绘制，预留法线偏移和 PCF / PCSS 滤波范围。
 
 ## 按需流送与自顶向下遍历
@@ -155,7 +155,7 @@ Get-FileHash out/mesh-reference/entity_id.u32, out/mesh-paged/entity_id.u32
 | 指标 | 含义 |
 | --- | --- |
 | `meshlets`、`culled`、`triangles` | 完成实例和簇层次选择后的候选簇数、剔除总数和主视图提交的三角形数（背面剔除前）。实际网格工作组数为 `meshlets - culled` |
-| `occluded_meshlets` | `culled` 中被当帧 Hi-Z 剔除的簇数。视锥剔除数为 `culled - occluded_meshlets`。视口 HUD 的 `Rejected` 行分别显示两项 |
+| `occluded_meshlets` | `culled` 中被当帧 Hi-Z 剔除的簇数。视锥剔除数为 `culled - occluded_meshlets - subpixel_meshlets - cone_culled - blend_meshlets`。核心区 RGB 在写入可见性时统计，详见[核心区可见性](packed_visibility.md) |
 | `lod_histogram`、`lod_skipped` | 已通过视锥和遮挡测试的层次簇数（L0 至 L4、L5 以上，排除只有单档的独立根簇），以及本次选级跳过的节点数 |
 | `lod_changes` | 仅在按需流送的 9 号视图统计。按实例槽和父组比较连续帧实际提交的选择，分别计变细和变粗的组数。进入或离开视锥不计，场景实例集合更新时重置。统计点在 GPU Hi-Z 前，包含页到达或回退导致的切换 |
 | `backfaces` | 网格着色器提前剔除的确定背向三角形数，临界和跨屏情况另由像素着色器按材质处理 |

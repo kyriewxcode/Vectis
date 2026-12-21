@@ -473,7 +473,7 @@ impl App<'_> {
             &self.flight.renderer,
             None,
             &mut self.hud.mesh,
-            !smoke,
+            false,
         )?;
         if let Some(row) = self.replay_frames.last_mut() {
             row.present_ms = present.elapsed().as_secs_f64() * 1000.;

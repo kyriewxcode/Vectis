@@ -28,6 +28,7 @@ OUTPUTS = (
     "materials.bin", "priority.bin", "geometry.json",
 )
 ATTRIBUTES = {"POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "TEXCOORD_1", "COLOR_0"}
+IGNORED_ATTRIBUTES = {f"TEXCOORD_{i}" for i in range(2, 8)}
 TYPES = {5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 
 
@@ -149,7 +150,8 @@ def pack_primitive(reader, primitive, segment, uv1_required, uv0_scale):
     attrs = primitive["attributes"]
     check(primitive.get("mode", 4) == 4 and not primitive.get("targets")
           and not primitive.get("extensions"), "expected static indexed triangles")
-    check(set(attrs) <= ATTRIBUTES, f"unsupported attributes: {set(attrs) - ATTRIBUTES}")
+    extra = {a for a in attrs if a not in ATTRIBUTES and a not in IGNORED_ATTRIBUTES and not a.startswith("_")}
+    check(not extra, f"unsupported attributes: {extra}")
     p = reader.read(attrs["POSITION"], "VEC3")
     ids = reader.read(primitive["indices"], "SCALAR", (5121, 5123, 5125))
     check(ids.size % 3 == 0 and ids.max() < len(p), "invalid triangle indices")
@@ -209,9 +211,20 @@ def pack_materials(doc, output):
             flags = {"OPAQUE": 0, "MASK": 1, "BLEND": 4}[m.get("alphaMode", "OPAQUE")]
             if m.get("doubleSided"):
                 flags |= 2
+            emissive_strength = (
+                m.get("extensions", {})
+                .get("KHR_materials_emissive_strength", {})
+                .get("emissiveStrength", 1.0)
+            )
+            check(
+                isinstance(emissive_strength, (int, float))
+                and math.isfinite(emissive_strength)
+                and emissive_strength >= 0,
+                "invalid emissiveStrength",
+            )
             factors = [
                 *vector(pbr.get("baseColorFactor", [1] * 4), 4, "baseColorFactor"),
-                *vector(m.get("emissiveFactor", [0] * 3), 3, "emissiveFactor"),
+                *(vector(m.get("emissiveFactor", [0] * 3), 3, "emissiveFactor") * emissive_strength),
                 m.get("alphaCutoff", 0.5), pbr.get("metallicFactor", 1), pbr.get("roughnessFactor", 1),
                 m.get("normalTexture", {}).get("scale", 1), m.get("occlusionTexture", {}).get("strength", 1),
             ]
@@ -255,7 +268,7 @@ def pack_meshes(doc, reader, usage, output, scales):
 
 def scene_instances(doc):
     check(doc["asset"]["version"] == "2.0", "expected glTF 2.0")
-    for key in ("animations", "skins", "extensionsUsed", "extensionsRequired"):
+    for key in ("animations", "skins", "extensionsRequired"):
         check(not doc.get(key), f"{key} not supported in a packed static scene")
     check(len(doc["scenes"]) == 1 and doc.get("scene", 0) == 0
           and doc["scenes"][0]["nodes"] == [0], "expected one scene rooted at node 0")

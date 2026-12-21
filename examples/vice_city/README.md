@@ -9,6 +9,8 @@
 
 按住鼠标左键拖动转向，WASD 移动，Q/E 下降或上升，Shift 加速，Esc 退出。两套预览均为静态场景，边界外无城市模型。核心区保留了导出数据里的悬空物件和缺水面的河床。
 
+两个预览窗口默认关闭垂直同步，前台渲染不限帧。核心区按 H 隐藏 HUD 后仍会持续绘制。系统支持时允许画面撕裂，窗口失去焦点或最小化后可暂停重绘。
+
 ## 原尺寸虚拟纹理
 
 两个脚本默认开启虚拟纹理（VT）。核心区全部 19,793 张贴图都可以取到导出尺寸的第 0 级 mip。其中 19,550 张按页读取，另外 243 张小图或窄图从原尺寸开始常驻。商业街另有 4,915 张高清贴图。两套预览都复用本地 BC7 文件，保留原图尺寸，BC7 压缩仍有损失。
@@ -145,7 +147,7 @@ RTX 5080 上以 1920 × 1080、固定朝向、2 px 目标误差前进 32 米，�
 
 核心区默认使用 GPU Mesh Shader 分组 LOD 和 Hi-Z。初次运行按材质槽构建 `city/road/cluster-lod.bin`，复用原始静态顶点。默认保留根层级并按需加载细节页，`--resident-lod` 可将整张簇表常驻显存。纹理仍按 VT 页流送。`--indexed` 跳过生成和加载，回到索引渲染。没有 Mesh Shader 支持的设备回退到索引路径。
 
-按 G 查看详细面板。Subpixel meshlets 是读取顶点前剔除的整簇数。Triangles 是剩余簇输出的三角形数。扣除背面和亚像素三角形后得到 Raster input，它只统计主视图 Mesh Shader 路径。按 0 只锁定 LOD 层级。要单独测试亚像素剔除，启动前将 `$env:VECTIS_PACKED_SUBPIXEL='0'` 设为关闭，改为 `'1'` 后重启即可恢复。详见[分簇与实测](../../docs/v02_meshlets.md#vice-city-核心区分组-lod)。
+核心区的 RGB 默认使用[可见性缓冲和 GPU 层次遍历](../../docs/packed_visibility.md)。`G` 可切换面板。`Visited / candidates` 显示层次遍历实际访问的簇数和可用候选数。`Subpixel meshlets` 是读取顶点前剔除的整簇数。`Triangles` 是剩余簇输出的三角形数，扣除背面、未命中采样点和软件处理的三角形后得到 `Hardware triangles`。透明绘制单列为 `Blend draws / tris`。`F7` 显示几何覆盖次数，不能直接换算为 RGB 材质求值次数。按 0 只锁定 LOD 层级。要单独测试亚像素剔除，启动前将 `$env:VECTIS_PACKED_SUBPIXEL='0'` 设为关闭，改为 `'1'` 后重启即可恢复。详见[分簇与实测](../../docs/v02_meshlets.md#vice-city-核心区分组-lod)。
 
 ```powershell
 cargo build --locked --release -p vectis-cli --example core_city

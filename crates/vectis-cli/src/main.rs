@@ -78,7 +78,7 @@ impl WeatherArgs {
 
 #[derive(Debug, Clone, clap::Args, serde::Serialize)]
 struct Appearance {
-    /// Draw visible meshlets with amplification and mesh shaders when available.
+    /// Classify meshlets in compute and dispatch the visible ones directly to mesh shaders.
     #[arg(long)]
     mesh_shaders: bool,
     /// Stream detail pages under a budget. Implies --mesh-shaders.

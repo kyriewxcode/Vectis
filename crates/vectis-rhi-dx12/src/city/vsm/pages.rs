@@ -104,35 +104,60 @@ impl Cache {
         self.owners.fill(None);
     }
 
-    pub(super) fn invalidate_page(&mut self, level: u32, x: i32, y: i32) {
+    pub(super) fn invalidate_page(&mut self, level: u32, x: i32, y: i32) -> bool {
         let Some(&anchor) = self.anchors.get(level as usize) else {
-            return;
+            return false;
         };
         let key = Key { level, x, y };
         let owner = &mut self.owners[level as usize * AREA + key.slot(anchor)];
         if *owner == Some(key) {
             *owner = None;
+            return true;
         }
+        false
     }
 
-    pub(super) fn invalidate_region(&mut self, level: usize, [x, y, right, bottom]: [i32; 4]) {
+    pub(super) fn invalidate_region(
+        &mut self,
+        level: usize,
+        [x, y, right, bottom]: [i32; 4],
+    ) -> u32 {
+        let mut invalidated = 0u32;
         // Keep the cost bounded even for an oversized caster or a very fine clipmap.
         if right.saturating_sub(x) < 16 && bottom.saturating_sub(y) < 16 {
             for py in y..=bottom {
                 for px in x..=right {
-                    self.invalidate_page(level as u32, px, py);
+                    if self.invalidate_page(level as u32, px, py) {
+                        invalidated += 1;
+                    }
                 }
             }
         } else {
             for slot in &mut self.owners[level * AREA..][..AREA] {
                 if slot.is_some_and(|k| (x..=right).contains(&k.x) && (y..=bottom).contains(&k.y)) {
                     *slot = None;
+                    invalidated += 1;
                 }
             }
         }
+        invalidated
     }
 
+    #[cfg(test)]
     pub(super) fn plan(&mut self, origins: [[i32; 2]; LEVELS], wanted: &[bool; TOTAL]) -> Plan {
+        self.plan_budgeted(origins, wanted, usize::MAX)
+    }
+
+    /// Plan VSM page mappings and dirty-rect updates, capping newly rendered
+    /// pages to `max_updates` in priority order (cascade `0 -> 1 -> 2 -> 3`).
+    /// Over-budget dirty pages remain unmapped (`table == 0`) so shaders fall
+    /// back seamlessly to coarser cascades until subsequent frames catch up.
+    pub(super) fn plan_budgeted(
+        &mut self,
+        origins: [[i32; 2]; LEVELS],
+        wanted: &[bool; TOTAL],
+        max_updates: usize,
+    ) -> Plan {
         let mut plan = Plan {
             table: [0; TOTAL],
             rects: Vec::new(),
@@ -149,9 +174,10 @@ impl Cache {
             }
             let owners = &mut self.owners[base..base + AREA];
             // Align a cold start or complete replacement to a single draw.
-            // A sparse request must not discard other still-reusable slots.
+            // A sparse or budgeted request must not discard/desync reusable slots.
             if owners.iter().all(Option::is_none)
-                || (requests.iter().all(|&v| v)
+                || (max_updates == usize::MAX
+                    && requests.iter().all(|&v| v)
                     && !owners.iter().flatten().any(|key| key.inside(origin)))
             {
                 self.anchors[level] = origin;
@@ -171,8 +197,10 @@ impl Cache {
                 let slot = key.slot(self.anchors[level]);
                 let px = level % 2 * SIDE + slot % SIDE;
                 let py = level / 2 * SIDE + slot / SIDE;
-                plan.table[base + i] = 1 + (py * ATLAS + px) as u32;
-                if owners[slot] != Some(key) {
+                if owners[slot] == Some(key) {
+                    plan.table[base + i] = 1 + (py * ATLAS + px) as u32;
+                } else if (plan.updated as usize) < max_updates {
+                    plan.table[base + i] = 1 + (py * ATLAS + px) as u32;
                     plan.evicted += u32::from(owners[slot].is_some());
                     plan.updated += 1;
                     owners[slot] = Some(key);
@@ -344,5 +372,35 @@ mod tests {
         cache.invalidate();
         let reset = checked(&mut cache, origins, &sparse);
         assert_eq!((reset.updated, reset.evicted), (cold.updated, 0));
+    }
+
+    #[test]
+    fn budgeted_plan_prioritizes_fine_cascades_and_converges_without_thrash() {
+        let mut cache = Cache::default();
+        let origins = [[-8, -8]; LEVELS];
+        let wanted = [true; TOTAL];
+        // Frame 1: cap to 20 pages -> all 20 must come from level 0, deferred pages stay unmapped (0).
+        let p1 = cache.plan_budgeted(origins, &wanted, 20);
+        assert_eq!(p1.updated, 20);
+        assert_eq!(p1.resident, 20);
+        assert!(p1.rects.iter().all(|r| r.level == 0));
+        assert_eq!(p1.table[..AREA].iter().filter(|&&s| s != 0).count(), 20);
+        assert!(p1.table[AREA..].iter().all(|&s| s == 0));
+
+        // Run budgeted frames until all 1024 pages converge with zero evictions.
+        let mut total_updated = p1.updated;
+        for _ in 0..60 {
+            let p = cache.plan_budgeted(origins, &wanted, 20);
+            assert!(p.updated <= 20);
+            assert_eq!(p.evicted, 0);
+            total_updated += p.updated;
+            if p.updated == 0 {
+                break;
+            }
+        }
+        assert_eq!(total_updated, TOTAL as u32);
+        let warm = cache.plan_budgeted(origins, &wanted, 20);
+        assert_eq!((warm.updated, warm.resident), (0, TOTAL as u32));
+        assert!(warm.table.iter().all(|&s| s != 0));
     }
 }

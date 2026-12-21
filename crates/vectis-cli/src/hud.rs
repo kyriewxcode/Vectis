@@ -7,12 +7,53 @@ use vectis_render::metrics::Frame;
 use vectis_rhi_dx12::city::surface::{Batch, HudVertex, Overlay};
 use vectis_rhi_dx12::city::DisplayMode;
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct WorldStreamHud {
+    pub tier_cells: [u32; 3],
+    pub resident_cells: u32,
+    pub max_resident_cells: u32,
+    pub pending_io: usize,
+    pub mounted_total: u64,
+    pub unmounted_total: u64,
+    pub active_instances: u32,
+    pub max_active_instances: u32,
+    pub total_world_instances: u64,
+    pub resident_meshes: u32,
+    pub cached_unreferenced_meshes: u32,
+    pub total_world_meshes: u32,
+    pub active_vertices: u32,
+    pub max_vertices: u32,
+    pub active_indices: u32,
+    pub max_indices: u32,
+    pub active_materials: u32,
+    pub max_materials: u32,
+    pub resident_vt_tails: u32,
+    pub total_textures: u32,
+    pub io_mb_per_sec: f64,
+    pub flight_speed_mps: f64,
+    pub camera_xyz: [f64; 3],
+}
+
+#[allow(dead_code)]
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{}K", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
 #[derive(Default)]
 pub struct Panel {
     /// Packed core has camera presets and no streamed geometry cells.
     pub packed: bool,
     pub vt: Option<[usize; 4]>,
     pub lod_error: Option<f32>,
+    #[allow(dead_code)]
+    pub world_stream: Option<WorldStreamHud>,
     pub model: Hud,
     // Frame number, end timestamp, and ticks per second on the direct queue.
     last_completion: Option<(u64, u64, u64)>,
@@ -120,11 +161,13 @@ impl Panel {
         let mesh = f.mesh.as_ref();
         let lod = mesh.filter(|m| m.lod_histogram.iter().any(|&v| v > 0));
         let memory = geometry + if lod.is_some() { 114. } else { 78. };
+        let world_extra = if self.world_stream.is_some() { 66. } else { 0. };
         let bottom = memory
             + 94.
             + if f.vsm.is_some() { 22. } else { 0. }
             + if mesh.is_some() { 22. } else { 0. }
-            + if self.vt.is_some() { 22. } else { 0. };
+            + if self.vt.is_some() { 22. } else { 0. }
+            + world_extra;
         p.rect_filled(
             Rect::from_min_max(pos2(14., 14.), pos2(356., bottom)),
             10.,
@@ -345,6 +388,42 @@ impl Panel {
                 &format!("{} updated   {} / 1024 pg", v.updated, v.resident),
             );
         }
+        if let Some(ws) = &self.world_stream {
+            row += 22.;
+            meter(
+                row,
+                "Inst",
+                u64::from(ws.active_instances / 1000),
+                u64::from(ws.max_active_instances.max(1000) / 1000),
+                mint,
+                "K",
+            );
+            row += 22.;
+            meter(
+                row,
+                "VB",
+                (u64::from(ws.active_vertices) * 32) >> 20,
+                ((u64::from(ws.max_vertices) * 32) >> 20).max(1),
+                gold,
+                "MiB",
+            );
+            row += 22.;
+            label(28., row, 11., mint, "World");
+            right(
+                row,
+                white,
+                &format!(
+                    "T {}/{}/{} M{} Q{} {:.0}MB/s {:.0}m/s",
+                    ws.tier_cells[0],
+                    ws.tier_cells[1],
+                    ws.tier_cells[2],
+                    fmt_count(u64::from(ws.resident_meshes)),
+                    ws.pending_io,
+                    ws.io_mb_per_sec,
+                    ws.flight_speed_mps
+                ),
+            );
+        }
         let pages = mesh.map_or(0, |m| m.missing_pages);
         let status = if self.packed {
             match self.lod_error {
@@ -387,7 +466,9 @@ impl Panel {
             return Ok(());
         }
         let [width, height] = c.size.map(|n| n as f32);
-        let mode = if self.packed {
+        let mode = if self.world_stream.is_some() {
+            "OPEN WORLD"
+        } else if self.packed {
             "CORE"
         } else if c.paused {
             "PAUSED"
@@ -439,7 +520,9 @@ impl Panel {
                                 "{} / {}",
                                 m.culled
                                     .saturating_sub(m.occluded_meshlets)
-                                    .saturating_sub(m.subpixel_meshlets),
+                                    .saturating_sub(m.subpixel_meshlets)
+                                    .saturating_sub(m.cone_culled)
+                                    .saturating_sub(m.blend_meshlets),
                                 m.occluded_meshlets
                             ),
                         ),
@@ -451,11 +534,52 @@ impl Panel {
                             format!("{} / {}", m.backfaces, m.subpixel),
                         ));
                         geometry.push((
-                            "Raster input",
+                            "Hardware triangles",
                             tris.saturating_sub(m.backfaces)
                                 .saturating_sub(m.subpixel)
+                                .saturating_sub(m.micro_triangles)
                                 .to_string(),
                         ));
+                        geometry.push((
+                            "Cone / blend skipped",
+                            format!("{} / {}", m.cone_culled, m.blend_meshlets),
+                        ));
+                        if m.traversal_candidates != 0 {
+                            geometry.push((
+                                "Visited / candidates",
+                                format!("{} / {}", m.traversal_visited, m.traversal_candidates),
+                            ));
+                        }
+                        if m.blend_draws != 0 {
+                            geometry.push((
+                                "Blend draws / tris",
+                                format!("{} / {}", m.blend_draws, m.blend_triangles),
+                            ));
+                        }
+                        if m.visibility_buffer {
+                            geometry.push((
+                                "Visibility buffer",
+                                if m.micro_raster {
+                                    "CS tiles + HW"
+                                } else {
+                                    "CS cull + HW"
+                                }
+                                .to_string(),
+                            ));
+                            if m.micro_raster {
+                                geometry.push((
+                                    "SW clusters / tiles",
+                                    format!("{} / {}", m.micro_clusters, m.micro_tiles),
+                                ));
+                                geometry.push((
+                                    "SW tris / pixels",
+                                    format!("{} / {}", m.micro_triangles, m.micro_pixels),
+                                ));
+                                if m.micro_overflow > 0 {
+                                    geometry.push(("SW fallback", m.micro_overflow.to_string()));
+                                }
+                            }
+                        }
                     } else {
                         geometry.push(("Backfaces", m.backfaces.to_string()));
                     }
@@ -605,6 +729,78 @@ impl Panel {
                     ));
                 }
                 sections.push(("SCENE MEMORY", scene));
+                if let Some(ws) = &self.world_stream {
+                    let vb_used_g =
+                        (u64::from(ws.active_vertices) * 32) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let vb_max_g =
+                        (u64::from(ws.max_vertices) * 32) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let ib_used_g =
+                        (u64::from(ws.active_indices) * 4) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let ib_max_g =
+                        (u64::from(ws.max_indices) * 4) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let stream = vec![
+                        (
+                            "Cells T0/T1/T2",
+                            format!(
+                                "{} / {} / {}  ({}/{})",
+                                ws.tier_cells[0],
+                                ws.tier_cells[1],
+                                ws.tier_cells[2],
+                                ws.resident_cells,
+                                ws.max_resident_cells
+                            ),
+                        ),
+                        (
+                            "Queue / +M -U",
+                            format!(
+                                "{} io   +{} / -{}",
+                                ws.pending_io, ws.mounted_total, ws.unmounted_total
+                            ),
+                        ),
+                        (
+                            "Active inst",
+                            format!(
+                                "{} / {} ({} world)",
+                                fmt_count(u64::from(ws.active_instances)),
+                                fmt_count(u64::from(ws.max_active_instances)),
+                                fmt_count(ws.total_world_instances)
+                            ),
+                        ),
+                        (
+                            "Meshes res/lru",
+                            format!(
+                                "{} / {} ({} world)",
+                                fmt_count(u64::from(ws.resident_meshes)),
+                                fmt_count(u64::from(ws.cached_unreferenced_meshes)),
+                                fmt_count(u64::from(ws.total_world_meshes))
+                            ),
+                        ),
+                        (
+                            "VB / IB pool",
+                            format!(
+                                "{vb_used_g:.2}/{vb_max_g:.2}G  {ib_used_g:.2}/{ib_max_g:.2}G"
+                            ),
+                        ),
+                        (
+                            "Mat / VT tails",
+                            format!(
+                                "{}/{}  {}/{}",
+                                fmt_count(u64::from(ws.active_materials)),
+                                fmt_count(u64::from(ws.max_materials)),
+                                fmt_count(u64::from(ws.resident_vt_tails)),
+                                fmt_count(u64::from(ws.total_textures))
+                            ),
+                        ),
+                        (
+                            "I/O / Speed",
+                            format!(
+                                "{:.1} MB/s   {:.0} m/s",
+                                ws.io_mb_per_sec, ws.flight_speed_mps
+                            ),
+                        ),
+                    ];
+                    sections.push(("WORLD STREAMING", stream));
+                }
                 passes.extend(f.passes.iter());
                 passes.sort_by(|a, b| b.1.total_cmp(a.1));
             }
@@ -633,12 +829,13 @@ impl Panel {
         let right_h = 40. + passes.len() as f32 * 24.;
         let footer = 94. + left_h.max(right_h);
         let bottom = footer + if legend.is_empty() { 80. } else { 102. };
+        let graph_h = 563. + if self.world_stream.is_some() { 66. } else { 0. };
         let zoom = if self.details {
             1.24_f32
                 .min(height / (bottom + 16.))
                 .min(width / (panel_w + 32.))
         } else {
-            1.30_f32.min(height / 563.).min(width / 370.)
+            1.30_f32.min(height / graph_h).min(width / 370.)
         }
         .max(0.1);
         let mut raw = egui::RawInput {
@@ -673,7 +870,10 @@ impl Panel {
             box_at(14.,14.,panel_w,bottom-14.,12.,Color32::from_rgba_unmultiplied(8,16,26,242));
             text(30.,36.,left,13.,mint,&format!("VECTIS   /   {mode}   /   {display:?}"));
             if split{
-                let location = if self.packed {
+                let location = if let Some(ws) = &self.world_stream {
+                    let [x, y, z] = ws.camera_xyz;
+                    format!("XYZ {x:.1} {y:.1} {z:.1}")
+                } else if self.packed {
                     let [x, y, z] = f.position;
                     format!("XYZ {x:.1} {y:.1} {z:.1}")
                 } else {
@@ -718,8 +918,13 @@ impl Panel {
               else {"1 RGB   2 ID   3 Albedo   4 Normal   5 Depth   6 Bounds   7 Heat   9 LOD"};
             if split{
                 text(30.,footer+12.,left,12.,mint,keys);
-                let navigation = if self.packed { "1-6 Cameras   Drag to look   WASD + QE   Shift fast   Esc exit" }
-                    else { "Drag to look   WASD + QE   P pause   R record   L play   Esc exit" };
+                let navigation = if self.world_stream.is_some() {
+                    "1-8 Landmarks   Drag look   WASD+QE   Wheel speed   Shift/Ctrl   Esc exit"
+                } else if self.packed {
+                    "1-6 Cameras   Drag to look   WASD + QE   Shift fast   Esc exit"
+                } else {
+                    "Drag to look   WASD + QE   P pause   R record   L play   Esc exit"
+                };
                 text(30.,footer+34.,left,12.,dim,navigation);
                 text(30.,footer+56.,left,12.,gold,legend);
             }
@@ -866,11 +1071,13 @@ fn hud_uses_same_queue_as_gpu_passes_even_when_cpu_runs_ahead() {
 
 #[test]
 fn packed_camera_panels_toggle_with_vt() -> Result<()> {
-    let mut hud = Panel::default();
-    hud.packed = true;
-    hud.gpu_budget = 6550 << 20;
-    hud.vt = Some([14400, 1408, 1408, 0]);
-    hud.lod_error = Some(2.);
+    let mut hud = Panel {
+        packed: true,
+        gpu_budget: 6550 << 20,
+        vt: Some([14400, 1408, 1408, 0]),
+        lod_error: Some(2.),
+        ..Default::default()
+    };
     hud.push(Frame {
         frame: 1,
         frame_ms: 16.,
@@ -879,6 +1086,9 @@ fn packed_camera_panels_toggle_with_vt() -> Result<()> {
         mesh: Some(vectis_render::metrics::MeshStats {
             streaming: true,
             budget: 1024 << 20,
+            visibility_buffer: true,
+            micro_raster: true,
+            micro_triangles: 128,
             requested_pages: 977,
             resident_bytes: 977 << 16,
             ..Default::default()
@@ -921,6 +1131,71 @@ fn profiler_switches_layouts_across_window_sizes() -> Result<()> {
                 .verts
                 .iter()
                 .all(|v| v.pos.iter().all(|n| n.abs() <= 1.)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn world_stream_hud_renders_cleanly_in_both_modes() -> Result<()> {
+    for lod_error in [Some(2.0), None] {
+        let mut hud = Panel {
+            packed: true,
+            gpu_budget: 11 << 30,
+            vt: Some([14400, 3200, 3200, 0]),
+            lod_error,
+            world_stream: Some(WorldStreamHud {
+                tier_cells: [24, 18, 12],
+                resident_cells: 54,
+                max_resident_cells: 512,
+                pending_io: 3,
+                mounted_total: 120,
+                unmounted_total: 66,
+                active_instances: 312_000,
+                max_active_instances: 524_288,
+                total_world_instances: 8_808_538,
+                resident_meshes: 14_200,
+                cached_unreferenced_meshes: 2_400,
+                total_world_meshes: 121_452,
+                active_vertices: 50_000_000,
+                max_vertices: 100_663_296,
+                active_indices: 150_000_000,
+                max_indices: 322_122_547,
+                active_materials: 48_000,
+                max_materials: 131_072,
+                resident_vt_tails: 12_400,
+                total_textures: 71_400,
+                io_mb_per_sec: 412.5,
+                flight_speed_mps: 120.0,
+                camera_xyz: [1234.5, 45.6, -7890.1],
+            }),
+            ..Default::default()
+        };
+        hud.push(Frame {
+            frame: 1,
+            frame_ms: 6.5,
+            gpu_ms: 5.2,
+            gpu_bytes: 4 << 30,
+            passes: [
+                ("vis_cull".into(), 1.4),
+                ("opaque".into(), 2.1),
+                ("vsm".into(), 0.8),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        for size in [[1920, 1080], [1280, 720]] {
+            let controls = Controls::new("open_world".into(), size);
+            for details in [true, false] {
+                hud.details = details;
+                hud.layout(&controls, 1, DisplayMode::Rgb, lod_error.is_some())?;
+                assert!(!hud.mesh.verts.is_empty());
+                assert!(hud
+                    .mesh
+                    .verts
+                    .iter()
+                    .all(|v| v.pos.iter().all(|n| n.abs() <= 1.01)));
+            }
         }
     }
     Ok(())

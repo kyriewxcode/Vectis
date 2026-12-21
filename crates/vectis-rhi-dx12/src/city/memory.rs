@@ -1,6 +1,79 @@
 use super::*;
 use vectis_render::graph::{Barrier, Name, State};
 
+/// Immutable optional packed-scene metadata, bound through the view heap.
+/// Keep allocation and payload sizes separate in residency/upload telemetry.
+pub(super) struct PackedTable {
+    _buffer: ID3D12Resource,
+    pub bytes: u64,
+    pub payload: u64,
+}
+
+impl PackedTable {
+    pub fn upload(
+        ctx: &mut Dx12Context,
+        words: &[u32],
+        srv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        budget: u64,
+        name: &str,
+    ) -> Result<Option<Self>> {
+        let blob = bytemuck::cast_slice(words);
+        let payload = blob.len() as u64;
+        let d = &ctx.device;
+        let desc = buffer_desc(payload);
+        let bytes = unsafe { d.GetResourceAllocationInfo(0, &[desc]).SizeInBytes };
+        if bytes > budget {
+            eprintln!("[core] Insufficient budget for {name} ({bytes} bytes)");
+            return Ok(None);
+        }
+        let buffer = allocate(
+            d,
+            &desc,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON,
+            name,
+        )?;
+        let upload = create_upload_buffer(d, blob, "packed metadata staging")?;
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: u32::try_from(words.len())?,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe {
+            let pool: ID3D12CommandAllocator =
+                d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &pool, None)?;
+            list.CopyBufferRegion(&buffer, 0, &upload, 0, payload);
+            record_transition(
+                &list,
+                &buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            list.Close()?;
+            ctx.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            let fence = ctx.fence_value + 1;
+            ctx.queue.Signal(&ctx.fence, fence)?;
+            ctx.fence_value = fence;
+            ctx.wait_until(fence, 60_000)?;
+            d.CreateShaderResourceView(&buffer, Some(&view), srv);
+        }
+        Ok(Some(Self {
+            _buffer: buffer,
+            bytes,
+            payload,
+        }))
+    }
+}
+
 pub(super) fn allocate(
     d: &ID3D12Device,
     desc: &D3D12_RESOURCE_DESC,

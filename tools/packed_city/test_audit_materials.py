@@ -38,6 +38,7 @@ class AuditTests(unittest.TestCase):
             mat[16] = 1
             mat.tofile(root / "materials.bin")
             inst = np.zeros((2, 32), "<u4")
+            inst[:, 7] = [10, 20]
             inst[:, 20] = 3
             inst.view("<f4")[:, 31] = 1
             inst.view("<f4")[:, 4:7] = [[1, 1, 1], [2, 2, 2]]
@@ -54,6 +55,9 @@ class AuditTests(unittest.TestCase):
             profile = [dict(material=0, base=0, normal=1)]
             row = audit.report(root, index, profile)["materials"][0]
             self.assertEqual((row["red_m2"], row["uv"], row["area_m2"]), (0, 1, 40))
+            scaled = [dict(material=0, base=0, normal=1, uv0_scale=16)]
+            row = audit.report(root, index, scaled, dict(instances=2, excluded=[20]))["materials"][0]
+            self.assertEqual((row["red_m2"], row["uv"], row["area_m2"]), (0, 0, 8))
             with self.assertRaises(ValueError):
                 audit.report(root, index, [dict(material=0, base=1, normal=0)])
             texture.write_bytes(b"short")

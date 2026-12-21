@@ -30,9 +30,12 @@ pub use raytracing::DxrStats;
 mod occlusion;
 use lighting::Lighting;
 use occlusion::Occlusion;
+mod cones;
 mod dxil_cache;
 mod memory;
 mod mips;
+mod traversal;
+mod visibility;
 mod vsm;
 mod vt;
 mod vt_cache;
@@ -40,10 +43,18 @@ mod vt_source;
 pub use vt::VtStats;
 mod pipeline;
 mod store;
+mod streaming_world;
 use memory::*;
 use pipeline::*;
 use store::Storage;
 pub use store::{MemoryStats, Transfer};
+pub use streaming_world::{
+    read_streaming_vt_tail, StreamingCellInstance, StreamingCellMeshRef, StreamingCellPayload,
+    StreamingMeshPayload, StreamingVtTailPayload, StreamingWorldConfig, StreamingWorldStats,
+    DEFAULT_INDEX_POOL_BYTES, DEFAULT_MAX_STREAMING_BINDINGS, DEFAULT_MAX_STREAMING_CELLS,
+    DEFAULT_MAX_STREAMING_INSTANCES, DEFAULT_MAX_STREAMING_MATERIALS, DEFAULT_VERTEX_POOL_BYTES,
+    MAX_INDEX_POOL_BYTES, MAX_VERTEX_POOL_BYTES,
+};
 
 pub const ALL: [Channel; 7] = [
     Channel::Rgb,
@@ -175,6 +186,9 @@ pub struct View {
     pub soft_shadows: bool,
     /// Cache sunlight in virtual pages for packed scenes with PCF shadows.
     pub virtual_shadows: bool,
+    /// Optional per-frame cap on warm VSM page renders (overrides `capture` when `Some`,
+    /// e.g. `Some(20)` on flythrough keyframe captures; `None` keeps unlimited captures).
+    pub vsm_page_budget: Option<u32>,
     pub sun_angular_radius_deg: f32,
     pub local_shadows: bool,
     pub ibl_mode: IblMode,
@@ -216,6 +230,7 @@ impl View {
             local_lights: Vec::new(),
             soft_shadows: false,
             virtual_shadows: true,
+            vsm_page_budget: None,
             sun_angular_radius_deg: vectis_protocol::DEFAULT_SUN_ANGULAR_RADIUS_DEG as f32,
             local_shadows: false,
             ibl_mode: IblMode::SplitSum,
@@ -585,6 +600,18 @@ impl Renderer {
         budget: u64,
         path: PathBuf,
     ) -> Result<Self> {
+        Self::load_with_shader_and_origins(load, adapter, debug, gbv, budget, path, None)
+    }
+
+    fn load_with_shader_and_origins(
+        load: impl FnOnce() -> Result<Library> + Send,
+        adapter: &AdapterSelection,
+        debug: bool,
+        gbv: bool,
+        budget: u64,
+        path: PathBuf,
+        origins_capacity: Option<usize>,
+    ) -> Result<Self> {
         let (inputs, (ctx, dxc, pipelines)) = if dxil_cache::startup_enabled() {
             std::thread::scope(|scope| -> Result<_> {
                 let scene = scope.spawn(|| store::Inputs::open(load()?));
@@ -603,13 +630,10 @@ impl Renderer {
         };
         let frequency = unsafe { ctx.queue.GetTimestampFrequency() }?;
         ensure!(frequency > 0, "invalid queue timestamp frequency");
+        let chunk_slots = origins_capacity.unwrap_or(inputs.library.chunks.len());
         let mut free = Vec::new();
         for slot_index in 0..3u32 {
-            free.push(Slot::new(
-                &ctx.device,
-                inputs.library.chunks.len(),
-                slot_index,
-            )?);
+            free.push(Slot::new(&ctx.device, chunk_slots, slot_index)?);
         }
         let storage = Storage::new(&ctx.device, dxc.clone(), inputs, budget)?;
         Ok(Self {
@@ -947,7 +971,12 @@ impl Renderer {
             v.channels.insert(Channel::EntityId);
         }
         self.render_path(&v).apply_to(&mut v);
-        v.virtual_shadows &= self.storage.is_packed_scene() && !v.soft_shadows && !v.dxr;
+        let vsm_env = !matches!(
+            std::env::var("VECTIS_VSM").as_deref(),
+            Ok("0" | "off" | "false")
+        );
+        v.virtual_shadows &=
+            vsm_env && self.storage.is_packed_scene() && !v.soft_shadows && !v.dxr;
         v
     }
     pub fn prepare(&mut self, v: &View) -> Result<()> {
@@ -956,39 +985,43 @@ impl Renderer {
     fn prepare_effective(&mut self, v: &View) -> Result<()> {
         v.validate()?;
         // Streaming can introduce BLEND without changing any render target.
-        if v.draws_blend() && !self.storage.blend_instances.is_empty() {
+        if v.draws_blend() && self.storage.has_blend_draws() {
             self.pipelines
                 .prepare_blend(&self.ctx.device, &self.dxc, v)?;
         }
-        let required_commands = self.storage.records.len() as u32;
-        if !self
-            .targets
-            .as_ref()
-            .is_some_and(|t| t.matches(v, required_commands))
-        {
+        let required_commands = self.storage.required_commands();
+        if !self.targets.as_ref().is_some_and(|t| {
+            t.matches(v, required_commands)
+                && t.queues.as_ref().is_none_or(|q| q.matches(&self.storage))
+        }) {
             self.flush()?;
             self.evict_all_mesh_pages()?;
             self.targets = None;
             let _batch = dxil_cache::batch();
-            let mask = self.pipelines.prepare(&self.ctx.device, &self.dxc, v)?;
+            let visibility = visibility::eligible(v, &self.storage);
+            let mask = self
+                .pipelines
+                .prepare(&self.ctx.device, &self.dxc, v, visibility)?;
             if v.mesh_shaders && self.storage.has_mesh_hierarchy() {
                 self.pipelines
                     .prepare_mesh_depth(&self.ctx.device, &self.dxc)?;
             }
             self.pipelines
                 .prepare_lighting(&self.ctx.device, &self.dxc, Lighting::from_view(v))?;
-            self.pipelines.prepare_v05(&self.ctx.device, &self.dxc, v)?;
+
             if Occlusion::enabled(v) {
                 self.pipelines.prepare_hiz(&self.ctx.device, &self.dxc)?;
             }
-            let max_commands = (self
-                .storage
-                .library
-                .ids
-                .len()
-                .max(self.storage.records.len())
-                + 64)
-                .max(64) as u32;
+            if visibility && self.pipelines.visibility.is_none() {
+                self.pipelines.visibility = Some(visibility::Shaders::new(
+                    &self.ctx.device,
+                    &self.dxc,
+                    &self.pipelines,
+                    self.storage.packed_micro.is_some(),
+                )?);
+            }
+            self.pipelines.prepare_v05(&self.ctx.device, &self.dxc, v)?;
+            let max_commands = self.storage.target_max_commands();
             self.targets = Some(Targets::new(
                 &self.ctx.device,
                 &self.storage,
@@ -1026,6 +1059,9 @@ impl Renderer {
         v: &View,
         mut display: Option<&mut DisplayFn<'_>>,
     ) -> Result<u64> {
+        if self.storage.streaming_world_dirty() {
+            self.flush_streaming_world_updates()?;
+        }
         let v = &self.effective_view(v);
         self.prepare_effective(v)?;
         let env_hdri = if let Some(ref hdri_path) = v.hdri_path {
@@ -1086,7 +1122,7 @@ impl Renderer {
                 drop(slot);
                 self.free.push(Slot::new(
                     &self.ctx.device,
-                    self.storage.library.chunks.len(),
+                    self.storage.origins_capacity(),
                     slot_index,
                 )?);
                 // A camera cut can replace most pages while earlier frames

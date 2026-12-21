@@ -2,9 +2,10 @@
 //! Sampled textures use individual DEFAULT resources and transient copy sources.
 use super::*;
 pub(super) mod boot;
+pub(in crate::city) mod packed_blend;
 use bytemuck::Pod;
 #[path = "full_scene.rs"]
-mod full_scene;
+pub(in crate::city) mod full_scene;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use vectis_render::retire::{Fences, Retirement};
@@ -39,16 +40,30 @@ pub struct MemoryStats {
     pub upload_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Range {
-    start: u32,
-    length: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::city) struct Range {
+    pub(in crate::city) start: u32,
+    pub(in crate::city) length: u32,
 }
 
-struct FreeList(BTreeMap<u32, u32>);
+#[derive(Clone)]
+pub(in crate::city) struct FreeList(BTreeMap<u32, u32>);
 impl FreeList {
-    fn new(len: u32) -> Self {
-        Self([(0, len)].into())
+    pub(in crate::city) fn new(len: u32) -> Self {
+        if len == 0 {
+            Self(BTreeMap::new())
+        } else {
+            Self([(0, len)].into())
+        }
+    }
+    pub(in crate::city) fn total_free(&self) -> u32 {
+        self.0
+            .values()
+            .copied()
+            .fold(0u32, u32::saturating_add)
+    }
+    pub(in crate::city) fn can_take(&self, length: u32) -> bool {
+        length == 0 || self.0.values().any(|&n| n >= length)
     }
     /// Keep the same slot order as allocating one element at a time, even
     /// when earlier evictions left only small fragments at the start.
@@ -56,7 +71,7 @@ impl FreeList {
         let (_, &free) = self.0.first_key_value().context("no free fenced range")?;
         Ok(requested.min(free as usize))
     }
-    fn take(&mut self, length: u32) -> Result<Range> {
+    pub(in crate::city) fn take(&mut self, length: u32) -> Result<Range> {
         let (&start, &count) = self
             .0
             .iter()
@@ -68,13 +83,16 @@ impl FreeList {
         }
         Ok(Range { start, length })
     }
-    fn give(
+    pub(in crate::city) fn give(
         &mut self,
         Range {
             mut start,
             mut length,
         }: Range,
     ) {
+        if length == 0 {
+            return;
+        }
         if let Some((&a, &l)) = self.0.range(..start).next_back() {
             if a + l == start {
                 start = a;
@@ -88,15 +106,15 @@ impl FreeList {
         self.0.insert(start, length);
     }
 }
-struct Arena {
-    buf: ID3D12Resource,
-    slots: FreeList,
+pub(in crate::city) struct Arena {
+    pub(in crate::city) buf: ID3D12Resource,
+    pub(in crate::city) slots: FreeList,
     stride: usize,
     mapped: std::ptr::NonNull<u8>,
     bytes: usize,
 }
 impl Arena {
-    fn new<T: Pod>(d: &ID3D12Device, capacity: u64, name: &str) -> Result<Self> {
+    pub(in crate::city) fn new<T: Pod>(d: &ID3D12Device, capacity: u64, name: &str) -> Result<Self> {
         let stride = size_of::<T>();
         let count = u32::try_from(capacity.max(1))?;
         ensure!(count <= i32::MAX as u32, "{name} count exceeds i32::MAX");
@@ -120,7 +138,10 @@ impl Arena {
             bytes: bytes as usize,
         })
     }
-    fn push<T: Pod>(&mut self, data: &[T]) -> Result<Range> {
+    pub(in crate::city) fn capacity(&self) -> u32 {
+        (self.bytes / self.stride) as u32
+    }
+    pub(in crate::city) fn push<T: Pod>(&mut self, data: &[T]) -> Result<Range> {
         ensure!(
             size_of::<T>() == self.stride && !data.is_empty(),
             "invalid arena write"
@@ -143,17 +164,38 @@ impl Arena {
         };
         Ok(r)
     }
+    /// Upload `data` as one contiguous range when available, or split cleanly
+    /// across free runs so fragmented arenas never stall streaming mounts.
+    pub(in crate::city) fn push_fragmented<T: Pod>(&mut self, data: &[T]) -> Result<Vec<Range>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(size_of::<T>() == self.stride, "invalid arena write");
+        let count = u32::try_from(data.len())?;
+        if self.slots.can_take(count) {
+            return Ok(vec![self.push(data)?]);
+        }
+        ensure!(self.slots.total_free() >= count, "no free fenced range");
+        let mut ranges = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let chunk = self.slots.first_run(data.len() - pos)?;
+            ranges.push(self.push(&data[pos..pos + chunk])?);
+            pos += chunk;
+        }
+        Ok(ranges)
+    }
 }
 impl Drop for Arena {
     fn drop(&mut self) {
         unsafe { self.buf.Unmap(0, None) }
     }
 }
-const VERTEX: usize = 0;
-const INDEX: usize = 1;
-const INSTANCE: usize = 2;
-const MATERIAL: usize = 3;
-const BINDING: usize = 4;
+pub(in crate::city) const VERTEX: usize = 0;
+pub(in crate::city) const INDEX: usize = 1;
+pub(in crate::city) const INSTANCE: usize = 2;
+pub(in crate::city) const MATERIAL: usize = 3;
+pub(in crate::city) const BINDING: usize = 4;
 
 struct Image {
     texture: ID3D12Resource,
@@ -161,6 +203,7 @@ struct Image {
 }
 enum Allocation {
     Slots(usize, Range),
+    ChunkSlot(u32),
     Image(Image),
     Staging(ID3D12Resource),
 }
@@ -181,14 +224,28 @@ impl Mesh {
     }
 }
 
-struct TextureCopy {
-    target: ID3D12Resource,
-    levels: Vec<Footprint>,
+pub(in crate::city) struct TextureCopy {
+    pub(in crate::city) target: ID3D12Resource,
+    pub(in crate::city) levels: Vec<Footprint>,
 }
 
-struct Upload {
-    source: ID3D12Resource,
-    copies: Vec<TextureCopy>,
+pub(in crate::city) struct Upload {
+    pub(in crate::city) source: ID3D12Resource,
+    pub(in crate::city) copies: Vec<TextureCopy>,
+}
+
+pub(in crate::city) struct BufferCopy {
+    pub(in crate::city) target_is_index: bool,
+    pub(in crate::city) dst_offset: u64,
+    pub(in crate::city) src_offset: u64,
+    pub(in crate::city) bytes: u64,
+}
+
+pub(in crate::city) struct BufferUpload {
+    pub(in crate::city) source: ID3D12Resource,
+    pub(in crate::city) copies: Vec<BufferCopy>,
+    /// True for one-off staging buffers retired on submit; false for persistent ring slots.
+    pub(in crate::city) transient: bool,
 }
 
 // V0.5 Appendix A.3 reserved slots after view_base + LIGHT_VIEWS:
@@ -198,7 +255,12 @@ struct Upload {
 //   +11..+14 ibl_env_cube / ibl_irradiance / ibl_prefiltered / ibl_brdf_lut SRVs,
 //   +15..+16 local_direct / shadow_mask diagnostic UAVs,
 //   +17..+24 reserved IBL prefilter scratch UAV slots.
-pub(super) const VIEW_EXTRA_SRVS: u32 = 25;
+//   +25..+28 packed hierarchy paths, cone flags, visibility hits, micro hit directory.
+pub(super) const TRAVERSAL_SRV: u32 = 25;
+pub(super) const CONES_SRV: u32 = 26;
+pub(super) const VISIBILITY_SRV: u32 = 27;
+pub(super) const MICRO_SRV: u32 = 28;
+pub(super) const VIEW_EXTRA_SRVS: u32 = MICRO_SRV + 1;
 const SAMPLER_HEAP_CAPACITY: u32 = 128;
 const INCREMENTAL_STAGING_FLUSH_BYTES: u64 = 32 << 20;
 
@@ -216,18 +278,23 @@ pub(super) struct HdriBinding {
 pub(super) struct Storage {
     pub library: Library,
     dxc: DxcToolInfo,
-    arenas: [Arena; 5],
-    packed_geometry: Option<[ID3D12Resource; 2]>,
+    pub(in crate::city) arenas: [Arena; 5],
+    pub(super) packed_cones: Option<PackedTable>,
+    pub(super) packed_traversal: Option<PackedTable>,
+    pub(super) packed_micro: Option<PackedTable>,
+    pub(in crate::city) packed_geometry: Option<[ID3D12Resource; 2]>,
     pub(super) packed_cutouts: BTreeMap<u32, Vec<u32>>,
     /// Static scenes share one immutable index-only hierarchy across all views.
     pub(super) packed_lod: Option<mesh::Flight>,
+    pub(super) packed_capacity: mesh::Capacity,
     pub(super) packed_pages: Option<mesh::packed::Index>,
+    pub(super) streaming_world: Option<streaming_world::StreamingWorldState>,
     pub(super) render_pack: Option<boot::Pack>,
     pub(super) mesh_boot: mesh::boot::Prefetch,
     textures: BTreeMap<String, Image>,
     hd: Option<mips::HdManifest>,
     pub(super) vt: Option<vt::Runtime>,
-    material_anisotropy: u32,
+    pub(in crate::city) material_anisotropy: u32,
     samplers: BTreeMap<TextureSamplerDesc, u32>,
     next_sampler: u32,
     pub fxaa_sampler: u32,
@@ -241,14 +308,15 @@ pub(super) struct Storage {
     pub texture_heap: Heap,
     pub view_base: u32,
     pub sampler_heap: Heap,
-    descriptors: FreeList,
+    pub(in crate::city) descriptors: FreeList,
     meshes: BTreeMap<String, Mesh>,
     materials: BTreeMap<String, Range>,
     material_alpha: HashMap<u32, u32>,
     bindings: BTreeMap<String, Range>,
     // Sparse OR of MASK and BLEND flags across all primitives in each binding.
-    binding_alpha: BTreeMap<u32, u32>,
+    pub(in crate::city) binding_alpha: BTreeMap<u32, u32>,
     pub(super) blend_instances: Vec<(u32, Instance)>,
+    pub(in crate::city) packed_blend: Option<Vec<packed_blend::Candidate>>,
     // A revision fixes the transform of each persistent ID.
     pub records: BTreeMap<String, (u32, Instance)>,
     pub rotations: BTreeMap<String, [f64; 4]>,
@@ -258,11 +326,12 @@ pub(super) struct Storage {
     pub active: ID3D12Resource,
     /// Version of the published active slots, including same-ID replacements.
     pub active_revision: u64,
-    staged: Vec<Upload>,
+    pub(in crate::city) staged: Vec<Upload>,
+    pub(in crate::city) staged_buffers: Vec<BufferUpload>,
     retired: Retirement<Allocation>,
     pub stats: MemoryStats,
     pub events: Vec<Transfer>,
-    budget: u64,
+    pub(in crate::city) budget: u64,
     last: Fences,
 }
 pub(super) struct Inputs {
@@ -382,10 +451,15 @@ impl Storage {
             library,
             dxc,
             arenas,
+            packed_cones: None,
+            packed_traversal: None,
+            packed_micro: None,
             packed_geometry: None,
             packed_cutouts: BTreeMap::new(),
             packed_lod: None,
+            packed_capacity: mesh::Capacity::default(),
             packed_pages: None,
+            streaming_world: None,
             render_pack: pack,
             mesh_boot: Default::default(),
             textures: BTreeMap::new(),
@@ -424,6 +498,7 @@ impl Storage {
             bindings: BTreeMap::new(),
             binding_alpha: BTreeMap::new(),
             blend_instances: Vec::new(),
+            packed_blend: None,
             records: BTreeMap::new(),
             rotations: BTreeMap::new(),
             collision_debug: Default::default(),
@@ -432,6 +507,7 @@ impl Storage {
             active,
             active_revision: 0,
             staged: Vec::new(),
+            staged_buffers: Vec::new(),
             retired: Retirement::default(),
             stats: MemoryStats {
                 bytes,
@@ -539,6 +615,53 @@ impl Storage {
     pub(super) fn is_packed_scene(&self) -> bool {
         self.packed_geometry.is_some()
     }
+    pub(super) fn is_streaming_world(&self) -> bool {
+        self.streaming_world.is_some()
+    }
+    pub(super) fn streaming_world_dirty(&self) -> bool {
+        self.streaming_world
+            .as_ref()
+            .is_some_and(|sw| sw.dirty || !sw.pending_vt_tail_copies.is_empty())
+    }
+    pub(super) fn instance_slot_capacity(&self) -> u32 {
+        self.arenas[INSTANCE].capacity()
+    }
+    pub(super) fn active_instance_count(&self) -> usize {
+        if let Some(sw) = &self.streaming_world {
+            sw.stats.active_instances as usize
+        } else {
+            self.records.len()
+        }
+    }
+    pub(super) fn origins_capacity(&self) -> usize {
+        if let Some(sw) = &self.streaming_world {
+            sw.max_resident_cells as usize
+        } else {
+            self.library.chunks.len()
+        }
+    }
+    pub(super) fn origins(&self, camera: &Camera) -> Vec<[f32; 4]> {
+        if let Some(sw) = &self.streaming_world {
+            sw.origins(camera)
+        } else {
+            self.library.origins(camera)
+        }
+    }
+    pub(super) fn target_max_commands(&self) -> u32 {
+        if let Some(sw) = &self.streaming_world {
+            sw.stats.max_active_instances.max(1)
+        } else {
+            (self.library.ids.len().max(self.records.len()) + 64).max(64) as u32
+        }
+    }
+    pub(super) fn required_commands(&self) -> u32 {
+        self.active_instance_count() as u32
+    }
+    pub(super) fn has_blend_draws(&self) -> bool {
+        !self.blend_instances.is_empty()
+            || self.packed_blend.as_ref().is_some_and(|b| !b.is_empty())
+            || self.streaming_world.is_some()
+    }
     pub(super) fn has_mesh_hierarchy(&self) -> bool {
         self.packed_lod.is_some()
             || self
@@ -548,18 +671,22 @@ impl Storage {
                 .any(|nodes| !nodes.is_empty())
     }
     pub fn vt_stats(&self, d: &ID3D12Device) -> Option<vt::VtStats> {
+        let (extra_count, extra_bytes) = self.streaming_world.as_ref().map_or((0, 0), |sw| {
+            (sw.stats.resident_vt_tails as usize, sw.lazy_vt_tail_bytes)
+        });
         self.vt.as_ref().map(|vt| {
             vt.stats(
                 d,
-                self.textures.len(),
+                self.textures.len() + extra_count,
                 self.textures
                     .values()
                     .map(|i| i.upload.allocation_bytes)
-                    .sum(),
+                    .sum::<u64>()
+                    + extra_bytes,
             )
         })
     }
-    fn reserve(&mut self, n: u64) -> Result<()> {
+    pub(in crate::city) fn reserve(&mut self, n: u64) -> Result<()> {
         ensure!(
             n <= self.budget - self.stats.bytes,
             "GPU scene budget exhausted ({} + {n} > {})",
@@ -570,7 +697,7 @@ impl Storage {
         self.stats.peak = self.stats.peak.max(self.stats.bytes);
         Ok(())
     }
-    fn sampler(&mut self, d: &ID3D12Device, key: TextureSamplerDesc) -> Result<u32> {
+    pub(in crate::city) fn sampler(&mut self, d: &ID3D12Device, key: TextureSamplerDesc) -> Result<u32> {
         if let Some(&id) = self.samplers.get(&key) {
             return Ok(id);
         }
@@ -787,7 +914,7 @@ impl Storage {
 
     /// Execute staged texture copies immediately and reclaim staging buffers so
     /// giant multi-gigabyte worlds (e.g. Bistro 405 textures) stay within budget.
-    fn flush_staged_immediate(&mut self, ctx: &mut Dx12Context) -> Result<()> {
+    pub(in crate::city) fn flush_staged_immediate(&mut self, ctx: &mut Dx12Context) -> Result<()> {
         if self.staged.is_empty() {
             return Ok(());
         }
@@ -1149,6 +1276,58 @@ impl Storage {
 }
 
 impl Storage {
+    pub(in crate::city) fn next_submit_fence(&self) -> u64 {
+        self.last.direct.saturating_add(1)
+    }
+    pub(in crate::city) fn retire_fence_for_streaming(&self) -> Fences {
+        if !self.staged_buffers.is_empty() || !self.staged.is_empty() {
+            Fences::direct(self.last.direct.saturating_add(1))
+        } else {
+            self.last
+        }
+    }
+    pub(in crate::city) fn retire_slot_at(&mut self, index: usize, r: Range, fence: Fences) {
+        if r.length == 0 {
+            return;
+        }
+        let n = self.arenas[index].stride as u64 * r.length as u64;
+        self.retired.enqueue(fence, n, Allocation::Slots(index, r));
+        self.stats.pending = self.retired.bytes();
+    }
+    pub(in crate::city) fn retire_streaming_slot(&mut self, index: usize, r: Range) {
+        let fence = self.retire_fence_for_streaming();
+        self.retire_slot_at(index, r, fence);
+    }
+    pub(in crate::city) fn retire_chunk_slot(&mut self, slot: u32) {
+        let fence = self.retire_fence_for_streaming();
+        self.retired.enqueue(fence, 16, Allocation::ChunkSlot(slot));
+        self.stats.pending = self.retired.bytes();
+    }
+    pub(in crate::city) fn rebuild_streaming_active_slots(
+        &mut self,
+        d: &ID3D12Device,
+        ids: &[u32],
+    ) -> Result<()> {
+        let active = create_upload_buffer(
+            d,
+            if ids.is_empty() {
+                &[0; 4]
+            } else {
+                bytemuck::cast_slice(ids)
+            },
+            "active slots",
+        )?;
+        self.reserve(size(d, &active))?;
+        let old = std::mem::replace(&mut self.active, active);
+        self.active_revision = self.active_revision.wrapping_add(1);
+        let bytes = size(d, &old);
+        self.stats.uploading += bytes;
+        self.retired
+            .enqueue(self.last, bytes, Allocation::Staging(old));
+        self.stats.upload_bytes += (ids.len() * 4) as u64;
+        self.stats.pending = self.retired.bytes();
+        Ok(())
+    }
     fn retire_slot(&mut self, index: usize, r: Range) {
         let n = self.arenas[index].stride as u64 * r.length as u64;
         self.retired
@@ -1194,6 +1373,15 @@ impl Storage {
             let bytes = match item {
                 Allocation::Slots(index, r) => {
                     self.arenas[index].slots.give(r);
+                    0
+                }
+                Allocation::ChunkSlot(slot) => {
+                    if let Some(sw) = &mut self.streaming_world {
+                        sw.free_chunk_slots.give(Range {
+                            start: slot,
+                            length: 1,
+                        });
+                    }
                     0
                 }
                 Allocation::Image(img) => {
@@ -1394,6 +1582,23 @@ impl Storage {
         let completed_now = unsafe { ctx.fence.GetCompletedValue() };
         self.collect(&d, completed_now);
         Ok(())
+    }
+
+    pub(super) fn blend_commands(
+        &self,
+        origins: &[[f32; 4]],
+        frustum: &vectis_math::Frustum,
+        fallback: Option<&BTreeSet<u32>>,
+    ) -> Vec<Command> {
+        match &self.packed_blend {
+            Some(queue) => packed_blend::commands(queue, origins, frustum),
+            None => vectis_render::scene::blend_commands(
+                &self.blend_instances,
+                origins,
+                frustum,
+                fallback,
+            ),
+        }
     }
 
     // Track just the candidates when slots change, so each frame only has to
@@ -1624,9 +1829,59 @@ impl Storage {
                 );
             }
         }
+        if !self.staged_buffers.is_empty() {
+            if let Some([vb, ib]) = &self.packed_geometry {
+                let mut has_vb = false;
+                let mut has_ib = false;
+                for u in &self.staged_buffers {
+                    for c in &u.copies {
+                        if c.target_is_index {
+                            has_ib = true;
+                        } else {
+                            has_vb = true;
+                        }
+                    }
+                }
+                let vb_srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                if has_vb {
+                    record_transition(list, vb, vb_srv, D3D12_RESOURCE_STATE_COPY_DEST);
+                }
+                if has_ib {
+                    record_transition(
+                        list,
+                        ib,
+                        D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    );
+                }
+                for u in &self.staged_buffers {
+                    for c in &u.copies {
+                        let dst = if c.target_is_index { ib } else { vb };
+                        unsafe {
+                            list.CopyBufferRegion(dst, c.dst_offset, &u.source, c.src_offset, c.bytes);
+                        }
+                    }
+                }
+                if has_vb {
+                    record_transition(list, vb, D3D12_RESOURCE_STATE_COPY_DEST, vb_srv);
+                }
+                if has_ib {
+                    record_transition(
+                        list,
+                        ib,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                    );
+                }
+            }
+        }
     }
     pub fn submitted(&mut self, d: &ID3D12Device, fence: u64) {
         self.last = Fences::direct(fence);
+        if let Some(sw) = &mut self.streaming_world {
+            sw.mark_rings_submitted(fence);
+        }
         if !self.staged.is_empty() {
             for t in self.textures.values_mut().filter(|t| t.upload.fence == 0) {
                 t.upload.fence = fence;
@@ -1637,25 +1892,55 @@ impl Storage {
             self.retired
                 .enqueue(self.last, size(d, &u.source), Allocation::Staging(u.source));
         }
+        for u in self.staged_buffers.drain(..) {
+            if u.transient {
+                self.retired
+                    .enqueue(self.last, size(d, &u.source), Allocation::Staging(u.source));
+            }
+        }
         self.stats.pending = self.retired.bytes();
     }
     pub fn mapping(&self) -> BTreeMap<u32, String> {
-        self.records
-            .iter()
-            .map(|(k, (_, inst))| (inst.short_id, k.clone()))
-            .collect()
+        if let Some(sw) = &self.streaming_world {
+            sw.cells
+                .values()
+                .flat_map(|cell| cell.instances.iter())
+                .map(|inst| (inst.short_id, format!("n{}", inst.short_id)))
+                .collect()
+        } else {
+            self.records
+                .iter()
+                .map(|(k, (_, inst))| (inst.short_id, k.clone()))
+                .collect()
+        }
     }
     pub fn commands(&self, origins: &[[f32; 4]], frustum: &vectis_math::Frustum) -> Vec<Command> {
-        self.records
-            .values()
-            .filter_map(|(slot, i)| i.reference(*slot, origins, frustum))
-            .collect()
+        if let Some(sw) = &self.streaming_world {
+            sw.cells
+                .values()
+                .flat_map(|cell| cell.iter_slot_instances())
+                .filter_map(|(slot, i)| i.reference(slot, origins, frustum))
+                .collect()
+        } else {
+            self.records
+                .values()
+                .filter_map(|(slot, i)| i.reference(*slot, origins, frustum))
+                .collect()
+        }
     }
     pub fn slot_table(&self) -> BTreeMap<u32, (String, Instance)> {
-        self.records
-            .iter()
-            .map(|(id, (slot, i))| (*slot, (id.clone(), *i)))
-            .collect()
+        if let Some(sw) = &self.streaming_world {
+            sw.cells
+                .values()
+                .flat_map(|cell| cell.iter_slot_instances())
+                .map(|(slot, i)| (slot, (format!("n{}", i.short_id), *i)))
+                .collect()
+        } else {
+            self.records
+                .iter()
+                .map(|(id, (slot, i))| (*slot, (id.clone(), *i)))
+                .collect()
+        }
     }
 }
 impl Storage {

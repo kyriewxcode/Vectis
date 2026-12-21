@@ -437,7 +437,7 @@ impl Slot {
         env_hdri: Option<store::HdriBinding>,
     ) -> Result<()> {
         let f = v.validate()?;
-        self.total = u32::try_from(s.records.len())?;
+        self.total = u32::try_from(s.active_instance_count())?;
         let [az, el] = v.sun.unwrap_or(s.library.sun);
         let [x, y, z] = sun_direction_from_angles(az, el);
         let pos = v.camera.position;
@@ -466,7 +466,7 @@ impl Slot {
             right: ray(f.rows[0], v.ibl_intensity),
             up: ray(f.rows[1], v.rtao_radius.unwrap_or_default()),
         };
-        let origins = s.library.origins(&v.camera);
+        let origins = s.origins(&v.camera);
         self.mesh = t
             .mesh
             .as_ref()
@@ -474,15 +474,39 @@ impl Slot {
             .transpose()?;
         let reference = v.reference.then(|| s.commands(&origins, &f));
         let transparent = if v.draws_blend() {
-            blend_commands(
-                &s.blend_instances,
-                &origins,
-                &f,
-                self.mesh.as_ref().map(|m| &m.fallback),
-            )
+            s.blend_commands(&origins, &f, self.mesh.as_ref().map(|m| &m.fallback))
         } else {
             Vec::new()
         };
+        let vb = t
+            .visibility
+            .as_ref()
+            .filter(|_| v.draws_blend() && !v.lod_colors);
+        if let Some(flight) = self.mesh.as_mut() {
+            flight.stats.blend_draws = transparent.len() as u32;
+            flight.stats.blend_triangles = transparent
+                .iter()
+                .map(|c| u64::from(c.count / 3) * u64::from(c.instances))
+                .sum();
+            flight.stats.visibility_buffer = vb.is_some();
+            flight.stats.micro_raster = vb.is_some_and(|b| b.micro.is_some());
+        }
+        let aux = s.view_base + lighting::LIGHT_VIEWS;
+        write(
+            &self.view,
+            vsm::PACKED_AUX,
+            bytemuck::bytes_of(&[
+                s.packed_traversal
+                    .as_ref()
+                    .map_or(0, |_| aux + store::TRAVERSAL_SRV),
+                s.packed_cones
+                    .as_ref()
+                    .map_or(0, |_| aux + store::CONES_SRV),
+                vb.map_or(0, |_| aux + store::VISIBILITY_SRV),
+                vb.and_then(|b| b.micro.as_ref())
+                    .map_or(0, |_| aux + store::MICRO_SRV),
+            ]),
+        )?;
         self.capture = if v.capture {
             Some(Capture::new(d, t, s, v, &origins, self.mesh.as_ref())?)
         } else {
@@ -513,7 +537,11 @@ impl Slot {
             self.sun_upload.stage(d)?;
             Some(flight)
         } else {
-            write(&self.view, vsm::OFFSET, &[0; 16])?;
+            write(
+                &self.view,
+                vsm::OFFSET,
+                bytemuck::bytes_of(&[0u32, 0, 0, s.instance_slot_capacity()]),
+            )?;
             None
         };
         write(
@@ -818,14 +846,28 @@ impl Slot {
                     | "light_cull" => {
                         t.local_light_pass(name, list, p, self.spot_mats_buf.as_ref())?
                     }
-                    "hiz_reset" | "hiz_first" | "hiz_depth" | "hiz_reduce" | "hiz_retest" => {
-                        t.occlusion_pass(name, list, p)?
+                    "hiz_depth" => match vb {
+                        Some(buffer) => buffer.draw(t, list, p, true)?,
+                        None => t.occlusion_pass(name, list, p, None)?,
+                    },
+                    "hiz_reset" | "hiz_first" | "hiz_reduce" | "hiz_retest" => {
+                        t.occlusion_pass(name, list, p, vb)?
                     }
                     "mesh_args_early" => t.build_mesh_args(list, p, true)?,
                     "mesh_args" => t.build_mesh_args(list, p, false)?,
                     "clear_diag" => t.clear_diag(list, p)?,
-                    "diag_depth" => t.diag_depth(list, p, reference.as_deref())?,
-                    "opaque" => t.opaque(list, p, reference.as_deref(), v, &transparent)?,
+                    "diag_depth" => match vb {
+                        Some(buffer) => buffer.draw(t, list, p, false)?,
+                        None => t.diag_depth(list, p, reference.as_deref())?,
+                    },
+                    "opaque" => {
+                        t.opaque(list, p, reference.as_deref(), v, vb)?;
+                        if !transparent.is_empty() {
+                            self.end();
+                            self.begin("blend");
+                            t.blend_pass(&self.list, p, v, &transparent);
+                        }
+                    }
                     "tonemap" => {
                         if v.display != Some(DisplayMode::Overdraw) {
                             t.tonemap(list, p)?;
@@ -990,12 +1032,29 @@ impl Slot {
                 bytemuck::pod_read_unaligned(&counts[48..64]);
             let [backfaces, subpixel, subpixel_meshlets]: [u32; 3] =
                 bytemuck::pod_read_unaligned(&counts[92..104]);
+            let [traversal_candidates, traversal_lanes, traversal_visited, cone_culled, blend_meshlets,
+                micro_triangles, micro_pixels, micro_overflow, micro_clusters, micro_tiles]: [u32; 10] =
+                bytemuck::pod_read_unaligned(&counts[104..144]);
+            ensure!(
+                traversal_lanes <= traversal_candidates
+                    && traversal_visited <= traversal_candidates
+                    && cone_culled <= culled
+                    && blend_meshlets <= culled - cone_culled
+                    && u64::from(micro_pixels) <= u64::from(micro_triangles) * 16
+                    && micro_tiles <= micro_clusters
+                    && micro_clusters.saturating_add(micro_overflow)
+                        <= meshlets.saturating_sub(culled)
+                    && (flight.stats.micro_raster
+                        || (micro_triangles | micro_overflow | micro_clusters) == 0),
+                "inconsistent packed visibility counters"
+            );
             ensure!(
                 occluded_meshlets <= culled
                     && subpixel_meshlets <= culled - occluded_meshlets
                     && culled <= meshlets
                     && backfaces <= submitted
                     && subpixel <= submitted - backfaces
+                    && micro_triangles <= submitted - backfaces - subpixel
                     && submitted <= occlusion.as_ref().map_or(triangles, |o| o.triangles)
                     && (occlusion.is_some() || occluded_meshlets == 0)
                     && (meshlets - culled..=(meshlets - culled).saturating_mul(64))
@@ -1018,6 +1077,16 @@ impl Slot {
                 subpixel,
                 subpixel_meshlets,
                 triangles: submitted,
+                traversal_candidates,
+                traversal_lanes,
+                traversal_visited,
+                cone_culled,
+                blend_meshlets,
+                micro_triangles,
+                micro_pixels,
+                micro_overflow,
+                micro_clusters,
+                micro_tiles,
                 ..flight.stats
             })
         } else {

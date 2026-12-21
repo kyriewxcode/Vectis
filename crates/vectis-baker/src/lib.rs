@@ -24,12 +24,12 @@ use vectis_protocol::{
 };
 use vectis_world::{
     build_submesh_material_sources, chunk_key, compute_bake_format_versions_hash,
-    compute_import_config_hash, compute_shared_mesh_hash, encode_geometry_binary,
-    encode_shared_mesh_binary, load_and_validate_shared_mesh, load_provenance_index,
-    load_world_manifest, parse_and_merge_kdl_world, sha256_hex, shared_mesh_path,
-    validate_baked_chunk_header, validation_report_to_error, BakedChunk, ChunkStaticInstance,
-    CrossChunkRef, DependencyEntry, LatestRevisionPointer, MergedWorld, ProvenanceIndex,
-    SharedMeshAsset, SubmeshMaterialSourceInfo, WorldManifest, CHUNK_FORMAT_VERSION,
+    compute_import_config_hash, encode_geometry_binary, encode_shared_mesh_binary,
+    load_and_validate_shared_mesh, load_provenance_index, load_world_manifest,
+    parse_and_merge_kdl_world, sha256_hex, shared_mesh_path, validate_baked_chunk_header,
+    validation_report_to_error, BakedChunk, ChunkStaticInstance, CrossChunkRef, DependencyEntry,
+    LatestRevisionPointer, MergedWorld, ProvenanceIndex, SharedMeshAsset,
+    SubmeshMaterialSourceInfo, WorldManifest, CHUNK_FORMAT_VERSION,
 };
 
 pub use vectis_world::{
@@ -102,56 +102,7 @@ pub struct BakedGltfArtifactsReport {
 /// Build the canonical unit box mesh `[-1, 1]^3` (scaled per instance by `half_extents`)
 /// with outward face normals for simple directional shading.
 pub fn build_unit_box_mesh(asset_id: &str) -> SharedMeshAsset {
-    #[rustfmt::skip]
-    let vertices: Vec<[f32; 6]> = vec![
-        // +Y (top roof)
-        [-1.0,  1.0, -1.0,  0.0,  1.0,  0.0],
-        [ 1.0,  1.0, -1.0,  0.0,  1.0,  0.0],
-        [ 1.0,  1.0,  1.0,  0.0,  1.0,  0.0],
-        [-1.0,  1.0,  1.0,  0.0,  1.0,  0.0],
-        // -Y (bottom)
-        [-1.0, -1.0,  1.0,  0.0, -1.0,  0.0],
-        [ 1.0, -1.0,  1.0,  0.0, -1.0,  0.0],
-        [ 1.0, -1.0, -1.0,  0.0, -1.0,  0.0],
-        [-1.0, -1.0, -1.0,  0.0, -1.0,  0.0],
-        // +X
-        [ 1.0, -1.0, -1.0,  1.0,  0.0,  0.0],
-        [ 1.0, -1.0,  1.0,  1.0,  0.0,  0.0],
-        [ 1.0,  1.0,  1.0,  1.0,  0.0,  0.0],
-        [ 1.0,  1.0, -1.0,  1.0,  0.0,  0.0],
-        // -X
-        [-1.0, -1.0,  1.0, -1.0,  0.0,  0.0],
-        [-1.0, -1.0, -1.0, -1.0,  0.0,  0.0],
-        [-1.0,  1.0, -1.0, -1.0,  0.0,  0.0],
-        [-1.0,  1.0,  1.0, -1.0,  0.0,  0.0],
-        // +Z
-        [-1.0, -1.0,  1.0,  0.0,  0.0,  1.0],
-        [ 1.0, -1.0,  1.0,  0.0,  0.0,  1.0],
-        [ 1.0,  1.0,  1.0,  0.0,  0.0,  1.0],
-        [-1.0,  1.0,  1.0,  0.0,  0.0,  1.0],
-        // -Z
-        [ 1.0, -1.0, -1.0,  0.0,  0.0, -1.0],
-        [-1.0, -1.0, -1.0,  0.0,  0.0, -1.0],
-        [-1.0,  1.0, -1.0,  0.0,  0.0, -1.0],
-        [ 1.0,  1.0, -1.0,  0.0,  0.0, -1.0],
-    ];
-
-    let mut indices = Vec::with_capacity(36);
-    for face in 0..6u32 {
-        let base = face * 4;
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-
-    let mesh_hash = compute_shared_mesh_hash(&vertices, &indices);
-
-    SharedMeshAsset {
-        mesh_hash,
-        asset_id: asset_id.to_string(),
-        vertex_count: vertices.len() as u32,
-        index_count: indices.len() as u32,
-        vertices,
-        indices,
-    }
+    GeometryAsset::unit_box(&Default::default()).to_shared_mesh_asset(asset_id)
 }
 
 /// Write `bytes` to a unique sibling temporary file, flush & sync it to disk, and
@@ -1081,7 +1032,7 @@ pub fn build_with_publish_guard(
             Ok(WorldAssetKind::BuiltinBox) => {
                 let geom = GeometryAsset::unit_box(&opts.import_settings);
                 let geometry_hash = geom.geometry_hash.clone();
-                let mesh = build_unit_box_mesh("builtin:box");
+                let mesh = geom.to_shared_mesh_asset("builtin:box");
                 let shared_mesh_hash = mesh.mesh_hash.clone();
                 let mat = MaterialAsset::default_opaque();
                 let mat_hash = mat.material_hash.clone();
@@ -1121,7 +1072,7 @@ pub fn build_with_publish_guard(
             Ok(WorldAssetKind::LegacyProxyBox) => {
                 let geom = GeometryAsset::unit_box(&opts.import_settings);
                 let geometry_hash = geom.geometry_hash.clone();
-                let mesh = build_unit_box_mesh("builtin:box");
+                let mesh = geom.to_shared_mesh_asset("builtin:box");
                 let shared_mesh_hash = mesh.mesh_hash.clone();
                 let mat = MaterialAsset::default_opaque();
                 let mat_hash = mat.material_hash.clone();
@@ -1855,6 +1806,20 @@ pub fn build_with_publish_guard(
 mod tests {
     use super::*;
     use vectis_world::load_baked_chunk;
+
+    #[test]
+    fn builtin_box_winding_matches_all_six_outward_normals() {
+        let mesh = build_unit_box_mesh("builtin:box");
+        for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+            let [p, q, r] = [a, b, c].map(|id| mesh.vertices[id as usize]);
+            let [x, y, z] = [0, 1, 2].map(|i| {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                (q[j] - p[j]) * (r[k] - p[k]) - (q[k] - p[k]) * (r[j] - p[j])
+            });
+            assert_eq!([x, y, z], [p[3] * 4., p[4] * 4., p[5] * 4.]);
+        }
+    }
 
     #[test]
     fn incremental_cross_chunk_move_matches_full_rebake_and_preserves_prev_on_error() {

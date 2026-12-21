@@ -5,9 +5,11 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 
 #[path = "full_scene/detail_uv.rs"]
-mod detail_uv;
+pub(in crate::city) mod detail_uv;
+#[path = "full_scene/exclude.rs"]
+mod exclude;
 #[path = "full_scene/shadow_lod.rs"]
-mod shadow_lod;
+pub(in crate::city) mod shadow_lod;
 
 #[derive(serde::Deserialize)]
 struct Counts {
@@ -19,8 +21,8 @@ struct Counts {
     textures: u32,
 }
 
-const BLOCK: usize = 32 << 20;
-fn load_records<T: Pod>(dir: &Path, name: &str, count: u32) -> Result<Vec<T>> {
+pub(in crate::city) const BLOCK: usize = 32 << 20;
+pub(in crate::city) fn load_records<T: Pod>(dir: &Path, name: &str, count: u32) -> Result<Vec<T>> {
     let mut file = File::open(dir.join(name))?;
     ensure!(
         file.metadata()?.len() == u64::from(count) * size_of::<T>() as u64,
@@ -31,32 +33,34 @@ fn load_records<T: Pod>(dir: &Path, name: &str, count: u32) -> Result<Vec<T>> {
     Ok(rows)
 }
 
-fn upload_static(
+pub(in crate::city) fn upload_static(
     ctx: &mut Dx12Context,
     path: &Path,
     bytes: u64,
     state: D3D12_RESOURCE_STATES,
 ) -> Result<ID3D12Resource> {
-    upload_with_tail(ctx, path, bytes, state, &[])
+    upload_with_tail(ctx, path, bytes, state, &[], &[])
 }
 
-fn upload_with_tail(
+pub(in crate::city) fn upload_with_tail(
     ctx: &mut Dx12Context,
     path: &Path,
     file_bytes: u64,
     state: D3D12_RESOURCE_STATES,
-    tail: &[u8],
+    shadows: &[u8],
+    blend: &[u8],
 ) -> Result<ID3D12Resource> {
     let file = File::open(path)?;
     let bytes = file_bytes
-        .checked_add(tail.len() as u64)
+        .checked_add(shadows.len() as u64)
+        .and_then(|n| n.checked_add(blend.len() as u64))
         .context("buffer length overflow")?;
     ensure!(
         file_bytes > 0 && bytes <= u32::MAX as u64 && file.metadata()?.len() == file_bytes,
         "invalid static buffer {}",
         path.display()
     );
-    let mut file = file.chain(tail);
+    let mut file = file.chain(shadows).chain(blend);
     let d = ctx.device.clone();
     let dst = match allocate(
         &d,
@@ -65,9 +69,9 @@ fn upload_with_tail(
         D3D12_RESOURCE_STATE_COMMON,
         "packed city geometry",
     ) {
-        Err(e) if !tail.is_empty() => {
+        Err(e) if !shadows.is_empty() => {
             eprintln!("[core] Shadow index allocation unavailable, using original geometry: {e:#}");
-            return upload_static(ctx, path, file_bytes, state);
+            return upload_with_tail(ctx, path, file_bytes, state, &[], blend);
         }
         result => result?,
     };
@@ -116,7 +120,7 @@ fn upload_with_tail(
 
 // The dense mesh directory has one pair of u32s per binding. Only the first
 // binding of a mesh is a key. Validate the referenced ranges before DispatchMesh.
-fn validate_lod_directory(
+pub(in crate::city) fn validate_lod_directory(
     directory: &[[u32; 2]],
     words: u64,
     instances: &[Instance],
@@ -143,8 +147,8 @@ impl Storage {
         ctx: &mut Dx12Context,
         path: &Path,
         bindings: u32,
-        instances: &[Instance],
-    ) -> Result<()> {
+        instances: &mut [Instance],
+    ) -> Result<Vec<[u32; 2]>> {
         let mut file = File::open(path)?;
         let bytes = file.metadata()?.len();
         ensure!(
@@ -161,12 +165,7 @@ impl Storage {
         if let Some(index) = &mut self.packed_pages {
             index.validate(&directory, instances)?;
         }
-        let table = upload_static(
-            ctx,
-            path,
-            bytes,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        )?;
+        let table = upload_static(ctx, path, bytes, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)?;
         let allocation = size(&ctx.device, &table);
         self.reserve(allocation)?;
         self.stats.upload_bytes += bytes;
@@ -177,10 +176,38 @@ impl Storage {
             "all clusters"
         };
         eprintln!("[core] Resident LOD data ({kind}) {} MiB", allocation >> 20);
-        Ok(())
+        self.packed_capacity = mesh::Capacity::from_counts(
+            instances
+                .iter()
+                .map(|inst| u64::from(directory[inst.material_offset as usize][1])),
+        );
+        let micro = if visibility::micro_supported(&ctx.device) {
+            visibility::micro_directory(&directory, instances).unwrap_or_else(|| {
+                eprintln!("[core] Micro hit directory exceeds 32-bit IDs, retaining hardware rasterization");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        // The micro directory uses the high 20 bits. Preserve alpha flags
+        // even in hardware-only mode so visibility can skip opaque UV loads.
+        for inst in instances {
+            inst.pad = (inst.pad & 0xffff_f000)
+                | self
+                    .binding_alpha
+                    .get(&inst.material_offset)
+                    .copied()
+                    .unwrap_or(0);
+        }
+        Ok(micro)
     }
 
-    fn read_city_textures(&mut self, ctx: &mut Dx12Context, dir: &Path, count: u32) -> Result<()> {
+    pub(in crate::city) fn read_city_textures(
+        &mut self,
+        ctx: &mut Dx12Context,
+        dir: &Path,
+        count: u32,
+    ) -> Result<()> {
         let d = ctx.device.clone();
         let mut file = if self.vt.is_none() {
             Some(BufReader::with_capacity(
@@ -321,14 +348,24 @@ impl Storage {
     ) -> Result<()> {
         let d = ctx.device.clone();
         let mut mats = load_records::<Material>(dir, "materials.bin", c.materials)?;
-        if let Some(path) = std::env::var_os("VECTIS_PACKED_DETAIL_UV") {
+        if let Some(path) = std::env::var_os("VECTIS_PACKED_DETAIL_UV").filter(|p| !p.is_empty()) {
             detail_uv::apply(
                 &mut mats,
                 File::open(&path).with_context(|| format!("opening {path:?}"))?,
             )?;
         }
+        let excluded = if let Some(path) =
+            std::env::var_os("VECTIS_PACKED_EXCLUDE").filter(|p| !p.is_empty())
+        {
+            exclude::load(
+                File::open(&path).with_context(|| format!("opening {path:?}"))?,
+                c.instances,
+            )?
+        } else {
+            BTreeSet::new()
+        };
         let ids = load_records::<u32>(dir, "bindings.bin", c.bindings)?;
-        let mut instances = load_records::<Instance>(dir, "instances.bin", c.instances)?;
+        let mut all_instances = load_records::<Instance>(dir, "instances.bin", c.instances)?;
         self.material_anisotropy = 16;
         let sampler = self.sampler(&d, TextureSamplerDesc::default())?;
         ensure!(ids.iter().all(|&x| x < c.materials), "invalid binding");
@@ -353,7 +390,11 @@ impl Storage {
         }
         let mut offsets = BTreeSet::new();
         offsets.insert(ids.len() as u32);
-        for (slot, inst) in instances.iter_mut().enumerate() {
+        let mut seen_ids = BTreeSet::new();
+        let mut active_instances =
+            Vec::with_capacity(all_instances.len().saturating_sub(excluded.len()));
+        let mut excluded_hits = 0usize;
+        for (raw_slot, inst) in all_instances.iter_mut().enumerate() {
             // The packed format has no authored far draw. Only a successfully
             // uploaded shadow range may populate this slot.
             inst.draws[1] = Draw::default();
@@ -368,14 +409,32 @@ impl Storage {
                     && draw.base >= 0
                     && (draw.base as u64) < c.vertices
                     && u64::from(draw.first) + u64::from(draw.count) <= c.triangles * 3,
-                "invalid city draw {slot}"
+                "invalid city draw {raw_slot}"
             );
             offsets.insert(inst.material_offset);
-            ensure!(
-                self.records
-                    .insert(format!("n{}", inst.short_id), (slot as u32, *inst))
-                    .is_none(),
-                "duplicate instance id"
+            ensure!(seen_ids.insert(inst.short_id), "duplicate instance id");
+            if excluded.contains(&inst.short_id) {
+                excluded_hits += 1;
+                continue;
+            }
+            let slot = active_instances.len() as u32;
+            active_instances.push(*inst);
+            self.records
+                .insert(format!("n{}", inst.short_id), (slot, *inst));
+        }
+        ensure!(
+            excluded_hits == excluded.len(),
+            "exclude profile lists {} unknown instance IDs",
+            excluded.len() - excluded_hits
+        );
+        ensure!(
+            !active_instances.is_empty(),
+            "exclude profile removed every instance"
+        );
+        if excluded_hits != 0 {
+            eprintln!(
+                "[core] Excluded {} / {} overlapping or proxy instances",
+                excluded_hits, c.instances
             );
         }
         let offsets: Vec<_> = offsets.into_iter().collect();
@@ -426,14 +485,23 @@ impl Storage {
             d.GetResourceAllocationInfo(0, &[buffer_desc(bytes)])
                 .SizeInBytes
         };
-        let original_ib = allocation(ib_size);
-        self.reserve(size(&d, &vb) + original_ib)?;
-        if let Some(path) = lod {
-            self.load_packed_lod(ctx, path, c.bindings, &instances)?;
-        }
+        let blend = packed_blend::prepare(dir, &all_instances, &ids, &mats)?;
+        let blend_bytes = bytemuck::cast_slice(&blend.indices);
+        let required = ib_size + blend_bytes.len() as u64;
+        ensure!(
+            required <= u32::MAX as u64,
+            "packed BLEND indices exceed DX12 index view"
+        );
+        let mandatory_ib = allocation(required);
+        self.reserve(size(&d, &vb) + mandatory_ib)?;
+        let micro = if let Some(path) = lod {
+            self.load_packed_lod(ctx, path, c.bindings, &mut active_instances)?
+        } else {
+            Vec::new()
+        };
         self.arenas[MATERIAL].push(&mats)?;
         self.arenas[BINDING].push(&ids)?;
-        self.stats.instance_uploads = c.instances as u64;
+        self.stats.instance_uploads = active_instances.len() as u64;
         self.stats.material_uploads = c.materials as u64;
         self.rebuild_active_slots(&d)?;
         self.resident = self.library.chunks.clone();
@@ -444,34 +512,85 @@ impl Storage {
             "[core] Textures ready in {:.3}s including reads",
             texture_time.as_secs_f64()
         );
-        let spare = self.budget - self.stats.bytes;
-        let shadows = shadow_lod::prepare(lod, c, &instances, spare);
+        let spare = (self.budget - self.stats.bytes).min(u32::MAX as u64 - required);
+        let shadows = shadow_lod::prepare(lod, c, &all_instances, spare);
         let tail = bytemuck::cast_slice(&shadows.indices);
-        let expanded = ib_size + tail.len() as u64;
-        let fits = allocation(expanded) <= original_ib + spare;
+        let expanded = required + tail.len() as u64;
+        let fits = allocation(expanded) <= mandatory_ib + spare;
         let ib = upload_with_tail(
             ctx,
             &dir.join("indices.bin"),
             ib_size,
             D3D12_RESOURCE_STATE_INDEX_BUFFER,
             if fits { tail } else { &[] },
+            blend_bytes,
         )?;
         let uploaded = unsafe { ib.GetDesc().Width };
-        if uploaded > ib_size {
-            self.reserve(size(&d, &ib) - original_ib)?;
-            shadows.apply(&mut instances);
+        if uploaded > required {
+            self.reserve(size(&d, &ib) - mandatory_ib)?;
+            shadows.apply(&mut active_instances);
             for (slot, record) in self.records.values_mut() {
-                record.draws[1] = instances[*slot as usize].draws[1];
+                record.draws[1] = active_instances[*slot as usize].draws[1];
             }
         }
-        self.arenas[INSTANCE].push(&instances)?;
+        if let Some(path) = lod {
+            let base = self.view_base + lighting::LIGHT_VIEWS;
+            if let Some(data) = traversal::load(
+                ctx,
+                path,
+                c.bindings,
+                &all_instances,
+                self.texture_heap.at(base + TRAVERSAL_SRV),
+                self.budget - self.stats.bytes,
+            )? {
+                self.reserve(data.bytes)?;
+                self.stats.upload_bytes += data.payload;
+                self.packed_traversal = Some(data);
+            }
+            if let Some(data) = cones::load(
+                ctx,
+                dir,
+                path,
+                &all_instances,
+                &mats,
+                &ids,
+                self.texture_heap.at(base + CONES_SRV),
+                self.budget - self.stats.bytes,
+            )? {
+                self.reserve(data.bytes)?;
+                self.stats.upload_bytes += data.payload;
+                self.packed_cones = Some(data);
+            }
+        }
+        // The optional directory must not displace geometry, shadows or textures.
+        if !micro.is_empty() {
+            let base = self.view_base + lighting::LIGHT_VIEWS;
+            if let Some(table) = PackedTable::upload(
+                ctx,
+                micro.as_flattened(),
+                self.texture_heap.at(base + MICRO_SRV),
+                self.budget - self.stats.bytes,
+                "micro triangle IDs",
+            )? {
+                self.reserve(table.bytes)?;
+                self.stats.upload_bytes += table.payload;
+                eprintln!("[core] Micro hit directory {} KiB", table.bytes >> 10);
+                self.packed_micro = Some(table);
+            }
+        }
+        // Compact BLEND ranges follow the optional shadow indices. Their base
+        // must use the actual allocation after a possible shadow fallback.
+        let blend_first = ((uploaded - blend_bytes.len() as u64) / 4) as u32;
+        self.packed_blend = Some(blend.queue(&self.blend_instances, blend_first)?);
+        self.arenas[INSTANCE].push(&active_instances)?;
         self.packed_geometry = Some([vb, ib]);
         self.stats.geometry_uploads = 1;
         self.stats.upload_bytes += vb_size + uploaded;
         eprintln!(
-            "[core] Geometry uploaded in {:.3}s, {} KiB shadow indices",
+            "[core] Geometry uploaded in {:.3}s, {} KiB shadow and {} KiB extra BLEND indices",
             (geometry.elapsed() - texture_time).as_secs_f64(),
-            (uploaded - ib_size) >> 10
+            (uploaded - required) >> 10,
+            blend_bytes.len() >> 10,
         );
         eprintln!(
             "Ready: {} instances, {} MiB scene allocations",
@@ -603,7 +722,7 @@ impl Renderer {
 }
 
 #[test]
-fn packed_lod_directory_uses_binding_offsets_and_limits_amplification() {
+fn packed_lod_directory_uses_binding_offsets_and_limits_batches() {
     let mut directory = [[7, 2], [0, 0], [121, 4]];
     let mut instances = [Instance::default(); 3];
     instances[1].material_offset = 2;

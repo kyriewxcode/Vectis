@@ -5,9 +5,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 
-// ByteAddressBuffer in Reset, Amplify and DrawClusters. The final two
-// words count subpixel triangles and whole meshlets, respectively.
-pub(super) const MESH_STATS_BYTES: u64 = 56;
+// ByteAddressBuffer in Reset, ClassifyClusters, RasterTiles and DrawClusters.
+pub(super) const MESH_STATS_BYTES: u64 = 96;
 
 pub(super) struct Targets {
     pub plan: Plan,
@@ -18,7 +17,9 @@ pub(super) struct Targets {
     pub height: u32,
     pub mask: u64,
     pub mesh: Option<mesh::Cache>,
+    pub queues: Option<mesh::Queues>,
     pub hierarchy: bool,
+    pub visibility: Option<visibility::Buffer>,
     pub packed_subpixel: bool,
     mesh_budget: u64,
     virtual_geometry: bool,
@@ -77,8 +78,8 @@ impl Targets {
         max_commands: u32,
     ) -> Result<Self> {
         let (w, h) = (view.width, view.height);
-        // Up to 8 opaque RTVs + final rgb + optional pre-FXAA tonemap_rgb = 10 RTV slots.
-        let rtv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 10, false, "view RTV")?;
+        // Up to 8 opaque RTVs + final rgb + optional pre-FXAA tonemap_rgb = 10 RTV slots. Slot 10 is reserved for visibility.
+        let rtv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 11, false, "view RTV")?;
         // 5 DSV slots: 0=depth, 1=sun_atlas, 2=occluder_depth, 3=depth_ro, 4=local_shadow_atlas.
         let dsv = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 5, false, "view DSV")?;
         let mut graph = Graph::default();
@@ -137,22 +138,29 @@ impl Targets {
         if view.capture {
             copy.push(Read("commands", Source));
         }
-        if view.mesh_shaders {
+        let queues = if view.mesh_shaders {
+            Some(mesh::Queues::new(
+                d,
+                scene,
+                view,
+                mask & MASK_VISIBILITY != 0 && scene.packed_micro.is_some(),
+            )?)
+        } else {
+            None
+        };
+        if let Some(q) = &queues {
             // Preserve the original indexed stream for diagnostics and Hi-Z depth.
             let mut inputs = Vec::new();
             for &(draws, count, args) in mesh::streams(hiz.is_some()) {
                 outputs.retain(|a| *a != Read(draws, Indirect));
-                resources.insert(
-                    args,
-                    uav(d, u64::from(max_commands) * mesh::ARG_STRIDE as u64, args)?,
-                );
+                resources.insert(args, uav(d, q.job_bytes(), args)?);
                 let uses = [Read(draws, Shader), Read(count, Shader), Write(args, Uav)];
                 if hierarchy && args == "mesh_early" {
                     graph.pass("mesh_args_early", uses);
                 } else {
                     inputs.extend(uses);
                 }
-                outputs.push(Read(args, Indirect));
+                outputs.push(Read(args, Shader));
             }
             graph.pass("mesh_args", inputs);
             if hiz.is_some() {
@@ -275,6 +283,9 @@ impl Targets {
         let want_local_direct = view.extra_channels.contains(&ExtraChannel::LocalDirect);
         let want_shadow_mask = view.extra_channels.contains(&ExtraChannel::ShadowMask);
         let wants_diag_uav = want_local_direct || want_shadow_mask;
+        let depth_prepass = wants_diag_uav
+            || mask & MASK_VISIBILITY != 0
+            || (vt::enabled() && opaque_rtv_count > 0);
         let mut local_direct_uav = u32::MAX;
         let mut shadow_mask_uav = u32::MAX;
         if wants_diag_uav {
@@ -363,24 +374,22 @@ impl Targets {
                 d.CreateDepthStencilView(&depth, Some(&ro_dsv), dsv.at(3));
             }
             resources.insert("depth", depth);
-            if wants_diag_uav || (vt::enabled() && opaque_rtv_count > 0) {
+            if depth_prepass {
                 let mut depth_access = Vec::new();
+                if hiz.is_some() {
+                    // The first Hi-Z phase used the exact same early draws,
+                    // depth shader, alpha mask and viewport. Only late draws remain.
+                    depth_access.push(Read("occluder_depth", Source));
+                }
                 if hierarchy {
-                    if hiz.is_some() {
-                        // The first Hi-Z phase used this very mesh cut, depth
-                        // shader, mask and viewport. Only late draws remain.
-                        depth_access.push(Read("occluder_depth", Source));
-                    }
                     for &(_, count, args) in mesh::streams(hiz.is_some()) {
                         if args == "mesh_early" {
                             continue;
                         }
-                        depth_access.extend([Read(count, Indirect), Read(args, Indirect)]);
+                        depth_access.extend([Read(count, Indirect), Read(args, Shader)]);
                     }
                 } else if hiz.is_some() {
                     depth_access.extend([
-                        Read("early_count", Indirect),
-                        Read("early_draws", Indirect),
                         Read("late_count", Indirect),
                         Read("late_draws", Indirect),
                     ]);
@@ -465,7 +474,13 @@ impl Targets {
         let plan = graph.compile()?;
         Ok(Self {
             mesh: view.mesh_shaders.then(mesh::Cache::default),
+            queues,
             hierarchy,
+            visibility: if mask & MASK_VISIBILITY != 0 {
+                Some(visibility::Buffer::new(d, scene, view, rtv.at(10))?)
+            } else {
+                None
+            },
             packed_subpixel: view.mesh_shaders
                 && scene.is_packed_scene()
                 && !matches!(
@@ -490,7 +505,7 @@ impl Targets {
             shading_mode: view.shading_mode,
             hdr_srv,
             fxaa_src_srv,
-            wants_diag_uav: wants_diag_uav || (vt::enabled() && opaque_rtv_count > 0),
+            wants_diag_uav: depth_prepass,
             local_direct_uav,
             shadow_mask_uav,
             core_targets,
@@ -557,7 +572,7 @@ impl Targets {
         let pso = p.diag_depth.as_ref().context("diag_depth pipeline")?;
         unsafe {
             let ds = self.dsv.at(0);
-            if self.hierarchy && self.hiz.is_some() {
+            if self.hiz.is_some() {
                 let depth = &self.resources["depth"];
                 let write = D3D12_RESOURCE_STATE_DEPTH_WRITE;
                 let dst = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -573,7 +588,6 @@ impl Targets {
         if self.hierarchy {
             self.mesh_depth(list, p, false)?;
         } else if self.hiz.is_some() {
-            self.draw_stream(list, p, "early_draws", "early_count");
             self.draw_stream(list, p, "late_draws", "late_count");
         } else {
             self.draw(list, p, reference);
@@ -590,7 +604,7 @@ impl Targets {
         p: &Pipelines,
         reference: Option<&[Command]>,
         view: &View,
-        transparent: &[Command],
+        visibility: Option<&visibility::Buffer>,
     ) -> Result<()> {
         if view.display == Some(DisplayMode::Overdraw) {
             return self.count_visible(list, p, reference);
@@ -612,6 +626,9 @@ impl Targets {
                 });
                 list.DrawInstanced(3, 1, 0, 0);
             }
+            if let Some(vb) = visibility {
+                return vb.resolve(self, list, p, start);
+            }
             let dsv_handle = if self.wants_diag_uav {
                 self.dsv.at(3)
             } else {
@@ -631,7 +648,16 @@ impl Targets {
             }
             list.SetPipelineState(&p.opaque[&self.mask]);
         }
-        self.draw_visible(list, p, reference)?;
+        self.draw_visible(list, p, reference, &p.opaque[&self.mask])
+    }
+
+    pub fn blend_pass(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pipelines,
+        view: &View,
+        transparent: &[Command],
+    ) {
         if !transparent.is_empty() {
             // Rebind just HDR, leaving all diagnostic attachments untouched.
             // Meshlet and Hi-Z streams have no ordering guarantee, so use
@@ -643,7 +669,6 @@ impl Targets {
             }
             self.draw(list, p, Some(transparent));
         }
-        Ok(())
     }
 
     fn draw_visible(
@@ -651,9 +676,10 @@ impl Targets {
         list: &ID3D12GraphicsCommandList,
         p: &Pipelines,
         reference: Option<&[Command]>,
+        draw: &ID3D12PipelineState,
     ) -> Result<()> {
         if self.mesh.is_some() {
-            self.dispatch_mesh(list, p)?;
+            self.dispatch_streams(list, p, None, draw, None)?;
         } else if self.hiz.is_some() {
             self.draw_stream(list, p, "early_draws", "early_count");
             self.draw_stream(list, p, "late_draws", "late_count");
@@ -787,7 +813,7 @@ impl Targets {
         }
         .context("missing live overdraw pipeline")?;
         self.bind_count(list, count);
-        self.draw_visible(list, p, reference)
+        self.draw_visible(list, p, reference, count)
     }
 
     fn bind_count(&self, list: &ID3D12GraphicsCommandList, count: &ID3D12PipelineState) {

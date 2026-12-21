@@ -4,12 +4,39 @@ use super::*;
 use bytemuck::{Pod, Zeroable};
 use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{BOOL, HWND, RECT},
     Graphics::{Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Dxgi::*},
 };
 
 const BUFFERS: u32 = 3;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+// Windowed flip chains must opt in at creation and keep the flag on resize.
+fn swap_chain_flags(factory: &IDXGIFactory4) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut supported = BOOL::default();
+    let result = factory.cast::<IDXGIFactory5>().and_then(|factory| unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            std::ptr::from_mut(&mut supported).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    });
+    if result.is_ok() && supported.as_bool() {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+fn present_params(vsync: bool, flags: DXGI_SWAP_CHAIN_FLAG) -> (u32, DXGI_PRESENT) {
+    if vsync {
+        (1, DXGI_PRESENT(0))
+    } else if flags.contains(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) {
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    } else {
+        (0, DXGI_PRESENT(0))
+    }
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -55,6 +82,7 @@ impl PresentSlot {
 
 pub struct Surface {
     swap: IDXGISwapChain3,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
     fence: ID3D12Fence,
     serial: u64,
     slots: Vec<PresentSlot>,
@@ -72,6 +100,8 @@ impl Surface {
     pub fn new(renderer: &Renderer, hwnd: HWND, width: u32, height: u32) -> Result<Self> {
         ensure!(width > 0 && height > 0, "zero swapchain size");
         let d = renderer.device();
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
+        let swap_flags = swap_chain_flags(&factory);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -85,9 +115,9 @@ impl Surface {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: swap_flags.0 as u32,
             ..Default::default()
         };
-        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
         let swap: IDXGISwapChain3 = unsafe {
             let swap = factory.CreateSwapChainForHwnd(renderer.queue(), hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
@@ -116,6 +146,7 @@ impl Surface {
         )?;
         let mut surface = Self {
             swap,
+            swap_flags,
             fence: unsafe { d.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?,
             serial: 0,
             slots: (0..BUFFERS)
@@ -175,7 +206,7 @@ impl Surface {
         self.buffers.clear();
         unsafe {
             self.swap
-                .ResizeBuffers(BUFFERS, w, h, FORMAT, DXGI_SWAP_CHAIN_FLAG(0))
+                .ResizeBuffers(BUFFERS, w, h, FORMAT, self.swap_flags)
         }?;
         self.width = w;
         self.height = h;
@@ -309,7 +340,8 @@ impl Surface {
         unsafe {
             list.Close()?;
             r.queue().ExecuteCommandLists(&[Some(list.cast()?)]);
-            let status = self.swap.Present(u32::from(vsync), DXGI_PRESENT(0));
+            let (interval, flags) = present_params(vsync, self.swap_flags);
+            let status = self.swap.Present(interval, flags);
             let next = self.serial + 1;
             r.queue()
                 .Signal(&self.fence, next)
@@ -341,4 +373,18 @@ impl Drop for Surface {
     fn drop(&mut self) {
         let _ = self.drain();
     }
+}
+
+#[test]
+fn uncapped_present_keeps_interval_zero_even_without_tearing_support() {
+    let tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    assert_eq!(
+        present_params(false, tearing),
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    );
+    assert_eq!(
+        present_params(false, DXGI_SWAP_CHAIN_FLAG(0)),
+        (0, DXGI_PRESENT(0))
+    );
+    assert_eq!(present_params(true, tearing), (1, DXGI_PRESENT(0)));
 }

@@ -74,6 +74,7 @@ pub struct Material {
     pub emissive_tex: u32,
     pub emissive_smp: u32,
     /// Packed 2-bit UV set selectors: bits 0..1 base, 2..3 mr, 4..5 normal, 6..7 occ, 8..9 emissive.
+    /// Bits 16..31 optionally hold a Q12.4 UV0 tiling multiplier (0 means 1.0).
     pub uv_sets: u32,
     /// Bitmask of `MAT_FLAG_*` constants.
     pub flags: u32,

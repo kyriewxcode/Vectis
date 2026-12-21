@@ -11,7 +11,7 @@ const MAX_MESH_BYTES: u64 = 64 << 20;
 const MAX_TAIL_BYTES: u64 = 96 << 20;
 
 #[derive(Default)]
-pub(super) struct Shadows {
+pub(in crate::city) struct Shadows {
     pub indices: Vec<u32>,
     draws: BTreeMap<u32, Draw>,
 }
@@ -21,7 +21,11 @@ fn max_scale(inst: &Instance) -> f32 {
 }
 
 impl Shadows {
-    pub fn apply(&self, instances: &mut [Instance]) {
+    pub(in crate::city) fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+
+    pub(in crate::city) fn apply(&self, instances: &mut [Instance]) {
         for inst in instances {
             if let Some(&draw) = self.draws.get(&inst.material_offset) {
                 let error = f32::from_bits(draw.reserved) * max_scale(inst);
@@ -34,6 +38,25 @@ impl Shadows {
             }
         }
     }
+}
+
+pub(in crate::city) fn prepare_streaming(
+    lod: Option<&Path>,
+    vertices: u64,
+    triangles: u64,
+    bindings: u32,
+    unique_instances: &[Instance],
+    spare: u64,
+) -> Shadows {
+    let c = Counts {
+        vertices,
+        triangles,
+        instances: unique_instances.len() as u32,
+        materials: 0,
+        bindings,
+        textures: 0,
+    };
+    prepare(lod, &c, unique_instances, spare)
 }
 
 pub(super) fn prepare(

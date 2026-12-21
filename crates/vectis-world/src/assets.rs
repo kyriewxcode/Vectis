@@ -779,7 +779,14 @@ impl GeometryAsset {
         let mut indices = Vec::with_capacity(36);
         for face in 0..6u32 {
             let base = face * 4;
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            // The UV order winds inward on the Y and X faces. Keep the
+            // original diagonal and make all six faces agree with their normals.
+            let order = if face < 4 {
+                [0, 2, 1, 0, 3, 2]
+            } else {
+                [0, 1, 2, 0, 2, 3]
+            };
+            indices.extend(order.map(|i| base + i));
         }
         let submeshes = vec![GeometrySubmesh {
             first_index: 0,

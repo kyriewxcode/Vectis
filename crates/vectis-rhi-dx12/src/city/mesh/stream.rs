@@ -1,5 +1,5 @@
 //! Per-instance top-down LOD selection. Only selected meshlets reach
-//! amplification. Frustum and current-frame Hi-Z rejection still run on GPU.
+//! compute classification. Frustum and current-frame Hi-Z rejection still run on GPU.
 use super::*;
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -510,10 +510,7 @@ impl Plan {
                 i = v.next;
             }
             let count = (table.len() - start) / 2;
-            ensure!(
-                count <= 65535 * 32,
-                "cluster cut exceeds amplification limit"
-            );
+            ensure!(count <= 65535 * 32, "cluster cut exceeds batch limit");
             table[1 + d.slot * 2] = u32::try_from(start)?;
             table[2 + d.slot * 2] = count as u32;
         }

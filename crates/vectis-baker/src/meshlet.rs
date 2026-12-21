@@ -297,6 +297,14 @@ mod tests {
     #[test]
     fn colored_clusters_roundtrip_59_vertices_without_changing_vms2() {
         let mut g = GeometryAsset::unit_box(&Default::default());
+        // Preserve the original VMS2 fixture, including its pre-fix winding.
+        // The canonical box now uses outward winding on all six faces.
+        g.indices = (0..6)
+            .flat_map(|face| {
+                let i = face * 4;
+                [i, i + 1, i + 2, i, i + 2, i + 3]
+            })
+            .collect();
         let legacy = encode(&g).unwrap();
         assert_eq!(
             sha256_hex(&legacy[0]),

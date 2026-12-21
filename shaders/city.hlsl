@@ -84,6 +84,7 @@ cbuffer View : register(b0) {
     float4 vsmOrigin[4] : packoffset(c44);  // relative east/min, north/max, absolute eye sun Z
     uint4 vsmTable[256] : packoffset(c48);  // four 16x16 levels, four page IDs per vector
     uint4 vsmRects[1024] : packoffset(c304); // level, virtual XY, physical XY, extent in pages
+    uint4 packedAux : packoffset(c1328); // traversal, cone, visibility and micro directory SRVs
 #endif
 };
 // High byte reserved for interactive DisplayMode. Zero for all native captures.
@@ -113,6 +114,9 @@ RWStructuredBuffer<Command> lateDraws : register(u8);
 #if defined(VECTIS_MESH)
 StructuredBuffer<uint> pageTable : register(t8);
 RWByteAddressBuffer meshStats : register(u9);
+#ifdef VECTIS_MICRO
+RWByteAddressBuffer microBuffer : register(u10);
+#endif
 #endif
 
 [numthreads(1,1,1)]
@@ -123,7 +127,9 @@ void Reset() {
     meshStats.Store4(0,0);
     meshStats.Store4(16,0);
     meshStats.Store4(32,0);
-    meshStats.Store2(48,0);
+    meshStats.Store4(48,0);
+    meshStats.Store4(64,0);
+    meshStats.Store4(80,0);
     #endif
 }
 [numthreads(8,8,1)]
@@ -202,7 +208,13 @@ void HizReduce(uint3 id:SV_DispatchThreadID) {
         [unroll] for(uint y=0;y<4;++y)
         [unroll] for(uint x=0;x<4;++x) {
             uint2 pos=min(id.xy*4+uint2(x,y),counts.zw-1);
-            depth=min(depth,source.Load(int3(pos,0)));
+            float z = source.Load(int3(pos,0));
+#ifdef VECTIS_MICRO
+            // Combine both rasterizers per sample BEFORE the reversed-Z
+            // minimum. An uncovered sample must keep the tile open.
+            z = max(z, asfloat(microBuffer.Load((pos.y*counts.z+pos.x)*8u + 4u)));
+#endif
+            depth = min(depth, z);
         }
     } else {
         uint offset=tileOffset(level-1);
@@ -311,22 +323,40 @@ float3x3 quatToMat3(float4 q) {
     );
 }
 
+float uv0Scale(uint uvSets) {
+    uint q = uvSets >> 16u;
+    return q != 0u ? float(q) * (1.0 / 16.0) : 1.0;
+}
+
 float2 selectUv(uint uvSets, uint slotIndex, float2 uv0, float2 uv1) {
     uint sel = (uvSets >> (slotIndex * 2u)) & 3u;
-    return sel == 1u ? uv1 : uv0;
+    return sel == 1u ? uv1 : uv0 * uv0Scale(uvSets);
 }
 
 #ifdef VECTIS_VT
 #include "virtual_texture.hlsli"
 #endif
 
-float4 sampleMaterial(uint texId, uint samplerId, float2 uv, bool feedback) {
+#ifdef VECTIS_VIS_RESOLVE
+static float4 visDx, visDy;
+#endif
+float4 sampleMaterial(uint texId, uint samplerId, float2 uv, bool feedback, bool useUv1 = false, float uvScale = 1.0) {
     Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(texId)];
     SamplerState smp = SamplerDescriptorHeap[NonUniformResourceIndex(samplerId)];
-#ifdef VECTIS_VT
-    if (vtConfig.x != 0u) return sampleVirtual(image, smp, texId, uv, feedback);
+#ifdef VECTIS_VIS_RESOLVE
+    float2 dx = useUv1 ? visDx.zw : visDx.xy * uvScale;
+    float2 dy = useUv1 ? visDy.zw : visDy.xy * uvScale;
+#else
+    float2 dx = ddx(uv), dy = ddy(uv);
 #endif
+#ifdef VECTIS_VT
+    if (vtConfig.x != 0u) return sampleVirtual(image, smp, texId, uv, feedback, dx, dy);
+#endif
+#ifdef VECTIS_VIS_RESOLVE
+    return image.SampleGrad(smp, uv, dx, dy);
+#else
     return image.Sample(smp, uv);
+#endif
 }
 
 float3 fallbackTangent(float3 n) {
@@ -352,7 +382,7 @@ void alphaMaskDiscard(Material m, float2 uv0, float2 uv1, float vertexAlpha, boo
                 alpha *= tail.Sample(smp, uv).a;
             } else
 #endif
-            alpha *= sampleMaterial(m.baseTex, m.baseSmp, uv, false).a;
+            alpha *= sampleMaterial(m.baseTex, m.baseSmp, uv, false, ((m.uvSets >> 0u) & 3u) == 1u, uv0Scale(m.uvSets)).a;
         }
         if (alpha < m.emissiveAndCutoff.w) {
             discard;
@@ -411,6 +441,9 @@ bool cullBackFace(uint flags, bool isFrontFace) {
 
 #if defined(VECTIS_MESH)
 #include "mesh.hlsli"
+#if defined(VECTIS_VIS_WRITE) || defined(VECTIS_VIS_RESOLVE)
+#include "visibility.hlsli"
+#endif
 #endif
 
 // Hi-Z occluders and depth-only captures must match the main camera's coverage.
@@ -696,6 +729,24 @@ ShadeTerms shade(
         }
         diffuseEnv *= rightRay.w;
         reflected *= rightRay.w;
+    } else if (lighting.y != 0xffffffff) {
+        // Analytical physical-sky specular reflection when physical sky is active without HDRI IBL:
+        // soft-cap sky radiance to match hemiAmbient energy and attenuate strongly on rough
+        // dielectrics so smooth glass/water/metals reflect crisp sky while rough asphalt stays matte.
+        float3 rDir = reflect(-v, n);
+        float3 rawSky = skyLookup(float3(rDir.x, max(rDir.y, 0.02), rDir.z));
+        float3 skyRefl = rawSky / (1.0 + rawSky * 0.85);
+        float3 groundRefl = hemiAmbient * 0.55;
+        float upMask = smoothstep(-0.12, 0.18, rDir.y);
+        float3 envRefl = lerp(groundRefl, skyRefl, upMask);
+        float smoothness = saturate(1.0 - roughness);
+        float specWeight = smoothness * smoothness;
+        float3 roughAvg = lerp(groundRefl, hemiAmbient * 0.95, 0.55);
+        envRefl = lerp(roughAvg, envRefl, specWeight);
+        float3 f90 = max(float3(specWeight, specWeight, specWeight), f0);
+        float3 fresnel = f0 + (f90 - f0) * pow(1.0 - nv, 5.0);
+        float envAtten = lerp(0.28, 0.85, specWeight);
+        reflected = envRefl * fresnel * envAtten;
     } else {
         reflected = hemiAmbient * f0 * 0.45;
     }
@@ -762,7 +813,16 @@ struct Output {
 [earlydepthstencil]
 #endif
 #ifdef VECTIS_HAS_RTV
+#ifdef VECTIS_VIS_RESOLVE
+Output PS(float4 screen : SV_Position, out float depth : SV_Depth) {
+    bool isFrontFace;
+    uint2 hitID;
+    Interpolants i = visibleSample(screen.xy, isFrontFace, hitID);
+    depth = i.clip.z;
+    if (hitID.x == 0u) { discard; return (Output)0; }
+#else
 Output PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
+#endif
     Output o = (Output)0;
 #else
 void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
@@ -775,17 +835,18 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
 #else
     if ((m.flags & MAT_FLAG_ALPHA_BLEND) != 0u) discard;
 #endif
+    float s0 = uv0Scale(m.uvSets);
     float3 base = m.baseColorFactor.rgb * i.tint.rgb;
     float alpha = m.baseColorFactor.a * i.tint.a;
     if (m.baseTex != 0xffffffff) {
         float2 baseUv = selectUv(m.uvSets, 0u, i.uv0, i.uv1);
-        float4 s = sampleMaterial(m.baseTex, m.baseSmp, baseUv, true);
+        float4 s = sampleMaterial(m.baseTex, m.baseSmp, baseUv, true, ((m.uvSets >> 0u) & 3u) == 1u, s0);
         base *= s.rgb;
         alpha *= s.a;
     }
     // VT reuses the diagnostic depth prepass in ordinary color views. A
     // coplanar opaque surface could otherwise admit a masked hole via EQUAL.
-    #if !defined(VECTIS_DIAG_EARLY_Z) || defined(VECTIS_VT)
+    #if !defined(VECTIS_VIS_RESOLVE) && (!defined(VECTIS_DIAG_EARLY_Z) || defined(VECTIS_VT))
     if ((m.flags & MAT_FLAG_ALPHA_MASK) != 0u && alpha < m.emissiveAndCutoff.w) {
         discard;
     }
@@ -805,7 +866,7 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
     float3 n = geomN;
     if (m.normalTex != 0xffffffff) {
         float2 normUv = selectUv(m.uvSets, 2u, i.uv0, i.uv1);
-        float3 nTs = sampleMaterial(m.normalTex, m.normalSmp, normUv, true).xyz * 2.0 - 1.0;
+        float3 nTs = sampleMaterial(m.normalTex, m.normalSmp, normUv, true, ((m.uvSets >> 4u) & 3u) == 1u, s0).xyz * 2.0 - 1.0;
         nTs.xy *= m.pbrParams.z;
         float3 worldN = nTs.x * T + nTs.y * B + nTs.z * geomN;
         float wLen2 = dot(worldN, worldN);
@@ -892,12 +953,17 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
     // Geometric specular AA: zero effect on flat cards where ddx(n)==0 && ddy(n)==0.
     float3 dndu = ddx(n);
     float3 dndv = ddy(n);
+#ifdef VECTIS_VIS_RESOLVE
+    // Neighbouring samples may belong to completely unrelated surfaces.
+    if (any(QuadReadAcrossX(hitID) != hitID)) dndu = 0;
+    if (any(QuadReadAcrossY(hitID) != hitID)) dndv = 0;
+#endif
     float specAaVar = min(0.5 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.18);
 
     float ao = 1.0;
     if (m.occTex != 0xffffffff) {
         float2 occUv = selectUv(m.uvSets, 3u, i.uv0, i.uv1);
-        float occSample = sampleMaterial(m.occTex, m.occSmp, occUv, true).r;
+        float occSample = sampleMaterial(m.occTex, m.occSmp, occUv, true, ((m.uvSets >> 6u) & 3u) == 1u, s0).r;
         ao = lerp(1.0, occSample, saturate(m.pbrParams.w));
     }
 
@@ -923,7 +989,7 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
         float roughness = m.pbrParams.y;
         if (m.mrTex != 0xffffffff) {
             float2 mrUv = selectUv(m.uvSets, 1u, i.uv0, i.uv1);
-            float4 mrSample = sampleMaterial(m.mrTex, m.mrSmp, mrUv, true);
+            float4 mrSample = sampleMaterial(m.mrTex, m.mrSmp, mrUv, true, ((m.uvSets >> 2u) & 3u) == 1u, s0);
             roughness *= mrSample.g;
             metallic *= mrSample.b;
         }
@@ -933,7 +999,7 @@ void PS(Interpolants i, bool isFrontFace : SV_IsFrontFace) {
         float3 emissive = m.emissiveAndCutoff.rgb;
         if (m.emissiveTex != 0xffffffff) {
             float2 emUv = selectUv(m.uvSets, 4u, i.uv0, i.uv1);
-            emissive *= sampleMaterial(m.emissiveTex, m.emissiveSmp, emUv, true).rgb;
+            emissive *= sampleMaterial(m.emissiveTex, m.emissiveSmp, emUv, true, ((m.uvSets >> 8u) & 3u) == 1u, s0).rgb;
         }
 
         float3 v = lodConfig.w == 1 ? normalize(-i.world) : -planes[4].xyz;

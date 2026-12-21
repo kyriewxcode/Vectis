@@ -127,14 +127,11 @@ impl Occlusion {
             "hiz_depth",
             [
                 Read("early_count", Indirect),
-                Read(
-                    if hierarchy {
-                        "mesh_early"
-                    } else {
-                        "early_draws"
-                    },
-                    Indirect,
-                ),
+                if hierarchy {
+                    Read("mesh_early", Shader)
+                } else {
+                    Read("early_draws", Indirect)
+                },
                 Write("occluder_depth", Depth),
             ],
         );
@@ -194,6 +191,7 @@ impl Targets {
         name: Name,
         list: &ID3D12GraphicsCommandList,
         p: &Pipelines,
+        vb: Option<&visibility::Buffer>,
     ) -> Result<()> {
         let ps = p.hiz.as_ref().context("Hi-Z pipeline")?;
         let groups = self.max_commands.div_ceil(64);
@@ -236,7 +234,16 @@ impl Targets {
                     list.OMSetRenderTargets(0, None, false, None);
                 }
                 "hiz_reduce" => {
-                    list.SetPipelineState(&ps.reduce);
+                    let micro = vb.and_then(|b| b.micro.as_ref());
+                    let reduce = if micro.is_some() {
+                        p.visibility
+                            .as_ref()
+                            .and_then(|s| s.reduce.as_ref())
+                            .context("missing hybrid Hi-Z pipeline")?
+                    } else {
+                        &ps.reduce
+                    };
+                    list.SetPipelineState(reduce);
                     list.SetComputeRootUnorderedAccessView(14, addr(&self.resources["hiz_new"]));
                     for level in 0..LEVELS {
                         if level != 0 {
@@ -245,6 +252,9 @@ impl Targets {
                         let [w, h] = dimensions(self.width, self.height, level);
                         list.SetComputeRoot32BitConstant(0, level, 0);
                         list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                    }
+                    if let Some(buf) = micro {
+                        order_uav(list, buf);
                     }
                 }
                 "hiz_retest" => {

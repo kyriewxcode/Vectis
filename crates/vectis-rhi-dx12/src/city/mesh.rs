@@ -3,7 +3,9 @@
 use super::*;
 pub(super) mod boot;
 pub(super) mod packed;
+mod queues;
 mod stream;
+pub(super) use queues::{compute_signature, Capacity, Queues};
 use std::cell::{Cell, RefCell};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -283,7 +285,7 @@ impl Renderer {
 
     pub(super) fn collect_mesh(&mut self) {
         let completed = self.completed();
-        if self.storage.records.is_empty() {
+        if !self.storage.is_streaming_world() && self.storage.records.is_empty() {
             if let Some(cache) = self.targets.as_mut().and_then(|t| t.mesh.as_mut()) {
                 cache.resident.get_mut().take();
                 cache.stable.get_mut().take();
@@ -755,7 +757,7 @@ impl Cache {
             }
             ensure!(
                 clusters <= 65535 * 32,
-                "LOD exceeds 65535 amplification groups of 32 meshlets"
+                "LOD exceeds 65535 batches of 32 meshlets"
             );
             // One word immediately before the descriptor list points at the
             // optional parallel array of seven-word cluster nodes.
@@ -889,7 +891,6 @@ impl Targets {
     ) -> Result<()> {
         let mesh = p.mesh_cull.as_ref().context("missing mesh pipelines")?;
         unsafe {
-            list.SetPipelineState(&mesh.args);
             for &(draws, count, args) in streams(self.hiz.is_some()) {
                 if early != (self.hierarchy && args == "mesh_early") {
                     continue;
@@ -897,14 +898,14 @@ impl Targets {
                 list.SetComputeRootShaderResourceView(20, addr(&self.resources[draws]));
                 list.SetComputeRootShaderResourceView(21, addr(&self.resources[count]));
                 list.SetComputeRootUnorderedAccessView(10, addr(&self.resources[args]));
+                list.SetPipelineState(&mesh.reset_jobs);
+                list.Dispatch(1, 1, 1);
+                order_uav(list, &self.resources[args]);
+                list.SetPipelineState(&mesh.args);
                 list.Dispatch(self.max_commands.div_ceil(64), 1, 1);
             }
         }
         Ok(())
-    }
-
-    pub fn dispatch_mesh(&self, list: &ID3D12GraphicsCommandList, p: &Pipelines) -> Result<()> {
-        self.dispatch_streams(list, p, None)
     }
 
     pub fn mesh_depth(
@@ -913,42 +914,52 @@ impl Targets {
         p: &Pipelines,
         early_only: bool,
     ) -> Result<()> {
-        unsafe {
-            list.SetPipelineState(
-                p.mesh_depth
-                    .as_ref()
-                    .context("missing mesh depth pipeline")?,
-            );
-        }
-        // With Hi-Z the depth prepass is split across hiz_depth and
-        // diag_depth. Color always dispatches both streams.
-        self.dispatch_streams(list, p, self.hiz.is_some().then_some(early_only))
+        let draw = p
+            .mesh_depth
+            .as_ref()
+            .context("missing mesh depth pipeline")?;
+        self.dispatch_streams(
+            list,
+            p,
+            self.hiz.is_some().then_some(early_only),
+            draw,
+            None,
+        )
     }
 
-    fn dispatch_streams(
+    pub(super) fn dispatch_streams(
         &self,
         list: &ID3D12GraphicsCommandList,
         p: &Pipelines,
         early: Option<bool>,
+        draw: &ID3D12PipelineState,
+        vb: Option<&visibility::Shaders>,
     ) -> Result<()> {
         let mesh = p.mesh_cull.as_ref().context("missing mesh pipelines")?;
-        unsafe {
-            if self.hiz.is_some() && early.is_none() {
-                list.SetGraphicsRootUnorderedAccessView(14, addr(&self.resources["hiz_new"]));
+        let queues = self.queues.as_ref().context("missing cluster queues")?;
+        let hybrid = vb.and_then(|s| s.tiles.as_ref());
+        let classify = if let Some(h) = hybrid {
+            &h.classify
+        } else if vb.is_some() {
+            &mesh.classify
+        } else if p.mesh_depth.as_ref() == Some(draw) {
+            &mesh.classify_depth
+        } else if self.hiz.is_some() {
+            unsafe {
+                list.SetComputeRootUnorderedAccessView(14, addr(&self.resources["hiz_new"]));
             }
-            for &(_, count, args) in streams(self.hiz.is_some()) {
-                if early.is_some_and(|want| want != (args == "mesh_early")) {
-                    continue;
-                }
-                list.ExecuteIndirect(
-                    &mesh.dispatch,
-                    self.max_commands,
-                    &self.resources[args],
-                    0,
-                    &self.resources[count],
-                    0,
-                );
+            &mesh.classify_hiz
+        } else {
+            &mesh.classify
+        };
+        for &(_, _, args) in streams(self.hiz.is_some()) {
+            if early.is_some_and(|want| want != (args == "mesh_early")) {
+                continue;
             }
+            unsafe {
+                list.SetComputeRootShaderResourceView(27, addr(&self.resources[args]));
+            }
+            queues.run(list, mesh, classify, draw, hybrid, self)?;
         }
         Ok(())
     }

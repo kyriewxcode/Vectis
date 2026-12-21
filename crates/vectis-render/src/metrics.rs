@@ -29,7 +29,40 @@ pub struct MeshStats {
     /// Subset of culled whose entire bounds miss the pixel-center grid.
     #[serde(default)]
     pub subpixel_meshlets: u32,
-    /// Mesh shader output triangles before per-primitive culling.
+    /// Packed hierarchy nodes in the resident prefix, traversal starts and visited nodes.
+    #[serde(default)]
+    pub traversal_candidates: u32,
+    #[serde(default)]
+    pub traversal_lanes: u32,
+    #[serde(default)]
+    pub traversal_visited: u32,
+    #[serde(default)]
+    pub cone_culled: u32,
+    #[serde(default)]
+    pub blend_meshlets: u32,
+    /// Sorted transparent work after per-range frustum culling.
+    #[serde(default)]
+    pub blend_draws: u32,
+    #[serde(default)]
+    pub blend_triangles: u64,
+    #[serde(default)]
+    pub visibility_buffer: bool,
+    #[serde(default)]
+    pub micro_raster: bool,
+    /// Opaque triangles routed to software and winning samples.
+    #[serde(default)]
+    pub micro_triangles: u32,
+    #[serde(default)]
+    pub micro_pixels: u32,
+    /// Small clusters rerouted to hardware when the shared tile pool fills up.
+    #[serde(default)]
+    pub micro_overflow: u32,
+    /// Software clusters and nonempty tile bins, summed over both phases.
+    #[serde(default)]
+    pub micro_clusters: u32,
+    #[serde(default)]
+    pub micro_tiles: u32,
+    /// Hardware and software triangles before per-primitive culling.
     pub triangles: u32,
     pub uploads: u32,
     pub evictions: u32,

@@ -29,6 +29,14 @@ mod app {
     };
     use vectis_rhi_dx12::city::{FrameResult, Renderer, View};
 
+    struct ProfileSample {
+        total: f64,
+        shadow_updates: u32,
+        visibility: f64,
+        resolve: f64,
+        blend: f64,
+    }
+
     #[derive(Parser)]
     struct Args {
         /// Directory containing geometry.json and the packed buffers.
@@ -446,7 +454,7 @@ mod app {
         virtual_geometry: bool,
         selected: Option<usize>,
         profile_frames: Option<u32>,
-        samples: Option<Vec<(f64, u32)>>,
+        samples: Option<Vec<ProfileSample>>,
         smoke: bool,
         error: Option<anyhow::Error>,
     }
@@ -650,14 +658,24 @@ mod app {
             let last = self.read_frame()?.clone();
             let elapsed = start.elapsed().as_secs_f64();
             let samples = self.samples.take().unwrap();
-            let updated: u64 = samples.iter().map(|s| u64::from(s.1)).sum();
-            let mut times: Vec<_> = samples.into_iter().map(|s| s.0).collect();
-            ensure!(times.len() == count as usize, "incomplete GPU profile");
-            times.sort_unstable_by(f64::total_cmp);
+            ensure!(samples.len() == count as usize, "incomplete GPU profile");
+            let updated: u64 = samples.iter().map(|s| u64::from(s.shadow_updates)).sum();
+            let sorted = |get: fn(&ProfileSample) -> f64| {
+                let mut values: Vec<_> = samples.iter().map(get).collect();
+                values.sort_unstable_by(f64::total_cmp);
+                values
+            };
+            let times = sorted(|s| s.total);
+            let mid = times.len() / 2;
             let report = serde_json::json!({
                 "preset": name, "frames": count, "fps": f64::from(count) / elapsed,
                 "gpu_median_ms": times[times.len()/2],
                 "gpu_p95_ms": times[(times.len()*95).div_ceil(100)-1],
+                "phase_median_ms": {
+                    "hiz_depth_plus_diag_depth": sorted(|s| s.visibility)[mid],
+                    "opaque": sorted(|s| s.resolve)[mid],
+                    "blend": sorted(|s| s.blend)[mid],
+                },
                 "entry": entry, "warm_vsm_updates": updated,
                 "last": last,
             });
@@ -691,7 +709,14 @@ mod app {
         fn sample(&mut self, result: FrameResult) {
             let t = result.telemetry;
             if let Some(times) = &mut self.samples {
-                times.push((t.gpu_ms, t.vsm.map_or(0, |v| v.updated)));
+                let pass = |name: &str| t.passes.get(name).copied().unwrap_or_default();
+                times.push(ProfileSample {
+                    total: t.gpu_ms,
+                    shadow_updates: t.vsm.map_or(0, |v| v.updated),
+                    visibility: pass("hiz_depth") + pass("diag_depth"),
+                    resolve: pass("opaque"),
+                    blend: pass("blend"),
+                });
             }
             if let Some(mut frame) = self.pending.remove(&t.frame) {
                 frame.gpu_ms = t.gpu_ms;
@@ -779,7 +804,7 @@ mod app {
                 &self.renderer,
                 None,
                 &mut self.hud.mesh,
-                !self.smoke,
+                false,
             )?;
             if self.frames == 1 {
                 eprintln!(
@@ -803,7 +828,7 @@ mod app {
             }
             if !self.smoke
                 && (!self.keys.is_empty()
-                    || (self.controls.hud && self.window.as_ref().unwrap().has_focus())
+                    || self.window.as_ref().unwrap().has_focus()
                     || self.vt_idle < 6)
             {
                 self.window.as_ref().unwrap().request_redraw();
@@ -830,6 +855,7 @@ mod app {
                     self.cursor = None;
                     self.keys.clear();
                 }
+                WindowEvent::Focused(true) => self.last = Instant::now(),
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(k) = event.physical_key {
                         if event.state == ElementState::Released {

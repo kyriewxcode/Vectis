@@ -49,13 +49,23 @@ def selectors(materials, profile):
     uv = (materials[:, 22] & 3).copy()
     if np.any(uv > 1):
         raise ValueError("Unsupported base color UV set")
+    q = materials[:, 22] >> 16
+    scales = np.where(q != 0, q.astype(np.float64) / 16.0, 1.0)
     for binding in profile:
         i = binding["material"]
         if not 0 <= i < len(materials) or (materials[i, 12], materials[i, 16]) != (
-                binding["base"], binding["normal"]) or NONE in (binding["base"], binding["normal"]):
+                binding["base"], binding["normal"]) or binding["base"] == NONE:
             raise ValueError(f"Detail profile does not match material {i}")
-        uv[i] = 1
-    return uv
+        if "uv0_scale" in binding and binding["uv0_scale"] is not None:
+            s = float(binding["uv0_scale"])
+            if not (0.0625 <= s <= 4095.9375):
+                raise ValueError(f"Invalid uv0_scale {s} for material {i}")
+            scales[i] = round(s * 16.0) / 16.0
+        else:
+            if binding["normal"] == NONE:
+                raise ValueError(f"Detail profile missing normal for material {i}")
+            uv[i] = 1
+    return uv, scales
 
 
 def measure(pos, uv, size, selected):
@@ -85,8 +95,16 @@ def world_point(instance, point):
     return instance[:3] + point + 2*np.cross(xyz, np.cross(xyz, point) + w*point)
 
 
-def scan(pack, counts, base, sizes, selectors):
+def scan(pack, counts, base, sizes, selectors, uv0_scales, excluded=None):
     instances = mapped(pack, "instances", counts["instances"], 32)
+    if excluded:
+        if excluded["instances"] != counts["instances"]:
+            raise ValueError("Exclude instance count mismatch")
+        skip = set(excluded["excluded"])
+        keep = np.array([int(x) not in skip for x in instances[:, 7]], dtype=bool)
+        if len(skip) != int((~keep).sum()):
+            raise ValueError("Exclude list contains unknown instance IDs")
+        instances = instances[keep]
     bindings = mapped(pack, "bindings", counts["bindings"], 1).ravel()
     verts = mapped(pack, "vertices", counts["vertices"], 8)
     indices = mapped(pack, "indices", counts["triangles"], 3)
@@ -117,6 +135,7 @@ def scan(pack, counts, base, sizes, selectors):
             mid = bindings[inst[11] + slots[:, 0]]
             pos = positions[tri] * transform[4:7]
             uv = coords[tri].astype(float)
+            uv[:, :, 0, :] *= uv0_scales[mid][:, None, None]
             if not (np.isfinite(pos).all() and np.isfinite(uv).all()):
                 raise ValueError(f"Invalid positions or UVs in instance {i}")
             tex = base[mid]
@@ -151,20 +170,20 @@ def scan(pack, counts, base, sizes, selectors):
                                      camera=np.r_[eye, point].round(5).tolist(),
                                      density=round(float(density[j]), 2) if valid[j] else None,
                                      alternate=round(float(other[j]), 2) if valid[j] else None)
-    if triangles != counts["drawn"]:
+    if not excluded and triangles != counts["drawn"]:
         raise ValueError("Instanced triangle count mismatch")
     return totals, examples
 
-def report(pack, index, profile):
+def report(pack, index, profile, excluded=None):
     counts = json.loads((pack / "geometry.json").read_bytes())
     materials = mapped(pack, "materials", counts["materials"], 24)
-    uv = selectors(materials, profile)
+    uv, uv0_scales = selectors(materials, profile)
     sizes, errors = textures(index, counts["textures"])
     ids = materials[:, 12:22:2]
     if np.any((ids != NONE) & (ids >= len(sizes))):
         raise ValueError("Out-of-range material texture reference")
     rows = []
-    totals, examples = scan(pack, counts, ids[:, 0], sizes, uv)
+    totals, examples = scan(pack, counts, ids[:, 0], sizes, uv, uv0_scales, excluded)
     for i, (base, mr, normal, occ, emissive) in enumerate(ids):
         area, zero, red, amber, stretch, candidate = totals[i]
         bad = [int(t) for t in ids[i] if t in errors]
@@ -224,9 +243,11 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--index", type=Path)
     cli.add_argument("--profile", type=Path)
+    cli.add_argument("--exclude", type=Path)
     args = cli.parse_args()
     data = report(args.pack, args.index or args.pack / "textures.json",
-                  json.loads(args.profile.read_bytes()) if args.profile else [])
+                  json.loads(args.profile.read_bytes()) if args.profile else [],
+                  json.loads(args.exclude.read_bytes()) if args.exclude else None)
     write_report(data, args.output)
 
 

@@ -83,6 +83,15 @@ impl Index {
         rows: &[[u32; 2]],
         instances: &[Instance],
     ) -> Result<()> {
+        self.validate_with_mode(rows, instances, true)
+    }
+
+    pub(in crate::city) fn validate_with_mode(
+        &mut self,
+        rows: &[[u32; 2]],
+        instances: &[Instance],
+        retain_instances: bool,
+    ) -> Result<()> {
         let mut next = 0;
         self.keys = vec![usize::MAX; rows.len()];
         for (i, m) in self.meshes.iter().enumerate() {
@@ -115,13 +124,14 @@ impl Index {
             next += m.pages.len();
         }
         ensure!(next == self.total, "packed page count mismatch");
+        self.instances.clear();
         for i in instances {
             let key = i.draws[0].reserved as usize;
             ensure!(
                 key < self.keys.len() && self.keys[key] != usize::MAX,
                 "missing packed mesh"
             );
-            if !self.meshes[self.keys[key]].pages.is_empty() {
+            if retain_instances && !self.meshes[self.keys[key]].pages.is_empty() {
                 self.instances.push(*i);
             }
         }
@@ -129,39 +139,155 @@ impl Index {
             "[core VG] {} meshes, {} refinement pages, {} adaptive instances",
             self.meshes.len(),
             self.total,
-            self.instances.len()
+            if retain_instances {
+                self.instances.len()
+            } else {
+                instances.len()
+            }
         );
         Ok(())
     }
 
     // The CPU only computes a conservative upper bound for the shared mesh.
     // Per-instance parent/child and Hi-Z decisions are still made by the GPU.
-    fn plan(&self, v: &View, origins: &[[f32; 4]], capacity: usize) -> Result<Plan> {
+    fn plan(
+        &self,
+        v: &View,
+        origins: &[[f32; 4]],
+        streaming: Option<&streaming_world::StreamingWorldState>,
+        capacity: usize,
+    ) -> Result<Plan> {
         let f = v.validate()?;
         let mut scales = vec![0f32; self.meshes.len()];
-        for inst in &self.instances {
-            let origin = origins[inst.chunk as usize];
-            let center = std::array::from_fn(|i| origin[i] + inst.center[i]);
-            if f.classify(center, inst.extent, false).is_none() {
+        if let Some(sw) = streaming {
+            self.accumulate_streaming_scales(v, &f, origins, sw, &mut scales);
+        } else {
+            for inst in &self.instances {
+                let origin = origins[inst.chunk as usize];
+                let center = std::array::from_fn(|i| origin[i] + inst.center[i]);
+                if f.classify(center, inst.extent, false).is_none() {
+                    continue;
+                }
+                let i = self.keys[inst.draws[0].reserved as usize];
+                let scale = inst.scale.into_iter().map(f32::abs).fold(0., f32::max);
+                let depth = if f.lod[3] == 1. {
+                    let pos = std::array::from_fn(|k| origin[k] + inst.position[k]);
+                    vectis_math::camera::dot3(f.planes[4], pos) - self.meshes[i].sphere_radius * scale
+                } else {
+                    1.
+                };
+                let pixels = if depth <= f.lod[2] || v.cluster_lod_error == 0. {
+                    f32::INFINITY
+                } else {
+                    0.5001 * f.lod[0] * scale / depth
+                };
+                scales[i] = scales[i].max(pixels);
+            }
+        }
+        self.plan_from_scales(v, &scales, capacity)
+    }
+
+    /// Fast O(resident_cells * unique_meshes) VG demand planner for open-world streaming.
+    /// Frustum-culls each cell AABB first, then updates `scales[mesh_idx]` from closest AABB depth.
+    fn accumulate_streaming_scales(
+        &self,
+        v: &View,
+        f: &vectis_math::Frustum,
+        origins: &[[f32; 4]],
+        sw: &streaming_world::StreamingWorldState,
+        scales: &mut [f32],
+    ) {
+        let cam = v.camera.position;
+        let fwd = [f.planes[4][0], f.planes[4][1], f.planes[4][2]];
+        let fwd_abs = fwd.map(f32::abs);
+        for cell in sw.cells.values() {
+            let rel_min = [
+                (cell.bounds_min.x - cam.x) as f32,
+                (cell.bounds_min.y - cam.y) as f32,
+                (cell.bounds_min.z - cam.z) as f32,
+            ];
+            let rel_max = [
+                (cell.bounds_max.x - cam.x) as f32,
+                (cell.bounds_max.y - cam.y) as f32,
+                (cell.bounds_max.z - cam.z) as f32,
+            ];
+            let center = std::array::from_fn(|k| 0.5 * (rel_min[k] + rel_max[k]));
+            let extent = std::array::from_fn(|k| (0.5 * (rel_max[k] - rel_min[k])).max(0.0));
+            if f.classify(center, extent, false).is_none() {
                 continue;
             }
-            let i = self.keys[inst.draws[0].reserved as usize];
-            let scale = inst.scale.into_iter().map(f32::abs).fold(0., f32::max);
-            let depth = if f.lod[3] == 1. {
-                let pos = std::array::from_fn(|k| origin[k] + inst.position[k]);
-                vectis_math::camera::dot3(f.planes[4], pos) - self.meshes[i].sphere_radius * scale
+            let cell_min_depth = if f.lod[3] == 1. {
+                vectis_math::camera::dot3(f.planes[4], center)
+                    - (fwd_abs[0] * extent[0] + fwd_abs[1] * extent[1] + fwd_abs[2] * extent[2])
             } else {
                 1.
             };
-            let pixels = if depth <= f.lod[2] || v.cluster_lod_error == 0. {
-                f32::INFINITY
-            } else {
-                0.5001 * f.lod[0] * scale / depth
-            };
-            scales[i] = scales[i].max(pixels);
+            // For a giant 1024 m Tier 0 macro cell containing the camera, scan its
+            // (small) instance list directly so distant skyscrapers inside the same
+            // macro cell do not falsely saturate priority at infinity.
+            if cell.tier == 0 && cell_min_depth <= f.lod[2] && cell.instances.len() <= 4096 {
+                let origin = origins[cell.chunk_slot as usize];
+                for inst in &cell.instances {
+                    let key = inst.draws[0].reserved as usize;
+                    let Some(&mesh_idx) = self.keys.get(key) else {
+                        continue;
+                    };
+                    if mesh_idx == usize::MAX || self.meshes[mesh_idx].pages.is_empty() {
+                        continue;
+                    }
+                    let c = std::array::from_fn(|k| origin[k] + inst.center[k]);
+                    if f.classify(c, inst.extent, false).is_none() {
+                        continue;
+                    }
+                    let scale = inst.scale.into_iter().map(f32::abs).fold(0., f32::max);
+                    let depth = if f.lod[3] == 1. {
+                        let pos = std::array::from_fn(|k| origin[k] + inst.position[k]);
+                        vectis_math::camera::dot3(f.planes[4], pos)
+                            - self.meshes[mesh_idx].sphere_radius * scale
+                    } else {
+                        1.
+                    };
+                    let pixels = if depth <= f.lod[2] || v.cluster_lod_error == 0. {
+                        f32::INFINITY
+                    } else {
+                        0.5001 * f.lod[0] * scale / depth
+                    };
+                    scales[mesh_idx] = scales[mesh_idx].max(pixels);
+                }
+                continue;
+            }
+            for mref in &cell.mesh_refs {
+                let Some(key) = sw.mesh_binding_key(mref.mesh_id) else {
+                    continue;
+                };
+                let Some(&mesh_idx) = self.keys.get(key) else {
+                    continue;
+                };
+                if mesh_idx == usize::MAX || self.meshes[mesh_idx].pages.is_empty() {
+                    continue;
+                }
+                let scale = mref.max_scale.abs();
+                if scale <= 0.0 || !scale.is_finite() {
+                    continue;
+                }
+                let depth = if f.lod[3] == 1. {
+                    cell_min_depth - self.meshes[mesh_idx].sphere_radius * scale
+                } else {
+                    1.
+                };
+                let pixels = if depth <= f.lod[2] || v.cluster_lod_error == 0. {
+                    f32::INFINITY
+                } else {
+                    0.5001 * f.lod[0] * scale / depth
+                };
+                scales[mesh_idx] = scales[mesh_idx].max(pixels);
+            }
         }
+    }
+
+    fn plan_from_scales(&self, v: &View, scales: &[f32], capacity: usize) -> Result<Plan> {
         let mut ranks = Vec::with_capacity(self.total);
-        for (m, scale) in self.meshes.iter().zip(scales) {
+        for (m, &scale) in self.meshes.iter().zip(scales) {
             if scale == 0. {
                 continue;
             }
@@ -220,6 +346,7 @@ struct Stamp {
     size: [u32; 2],
     budget: u64,
     error: f32,
+    revision: u64,
 }
 
 // A single bounded batch runs ahead of presentation. Stale results from a
@@ -370,11 +497,15 @@ impl Cache {
             size: [v.width, v.height],
             budget: v.mesh_budget,
             error: v.cluster_lod_error,
+            revision: s.active_revision,
         };
         let mut state = self.packed_state.borrow_mut();
         if state.plan.as_ref().is_none_or(|(old, _)| *old != stamp) {
             state.ready = None;
-            state.plan = Some((stamp, index.plan(v, origins, capacity)?));
+            state.plan = Some((
+                stamp,
+                index.plan(v, origins, s.streaming_world.as_ref(), capacity)?,
+            ));
         }
         if let Some(ready) = &state.ready {
             let mut flight = ready.clone();
@@ -532,5 +663,100 @@ mod tests {
         assert_eq!(mesh.limit(1), [80, 4f32.to_bits()]);
         assert_eq!(mesh.limit(2), [120, 1f32.to_bits()]);
         assert_eq!(mesh.limit(3), [190, 0]);
+    }
+
+    #[test]
+    fn streaming_cell_vg_demand_culls_behind_and_ranks_near_before_far() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pages_path = dir.path().join("test.vg-pages");
+        std::fs::write(&pages_path, vec![0u8; PAGE_BYTES as usize * 3])?;
+        let index = Index {
+            base: 0,
+            file: File::open(&pages_path)?,
+            total: 3,
+            meshes: vec![
+                Mesh {
+                    key: 0,
+                    roots: 1,
+                    first_page: 0,
+                    sphere_radius: 2.0,
+                    pages: vec![Detail { error: 1.0, end: 4 }],
+                },
+                Mesh {
+                    key: 1,
+                    roots: 1,
+                    first_page: 1,
+                    sphere_radius: 2.0,
+                    pages: vec![Detail { error: 1.0, end: 4 }],
+                },
+                Mesh {
+                    key: 2,
+                    roots: 1,
+                    first_page: 2,
+                    sphere_radius: 2.0,
+                    pages: vec![Detail { error: 1.0, end: 4 }],
+                },
+            ],
+            keys: vec![0, 1, 2],
+            instances: Vec::new(),
+        };
+        let cam = Camera::look_at(
+            vectis_math::DVec3::new(16_000.0, 5.0, -12_000.0),
+            vectis_math::DVec3::new(16_000.0, 5.0, -11_990.0),
+            60.0,
+            16.0 / 9.0,
+        );
+        let mut view = View::new(1920, 1080, cam);
+        view.cluster_lod_error = 1.0;
+        let frustum = view.validate()?;
+        let fwd = [frustum.planes[4][0], frustum.planes[4][1], frustum.planes[4][2]];
+        let fwd_abs = fwd.map(f32::abs);
+
+        // Cell 0: 50 m in front (mesh 0), Cell 1: 400 m in front (mesh 1), Cell 2: 50 m BEHIND (mesh 2).
+        let cell_specs = [
+            (
+                0usize,
+                vectis_math::DVec3::new(15_990.0, 0.0, -11_960.0),
+                vectis_math::DVec3::new(16_010.0, 20.0, -11_940.0),
+            ),
+            (
+                1usize,
+                vectis_math::DVec3::new(15_990.0, 0.0, -11_610.0),
+                vectis_math::DVec3::new(16_010.0, 20.0, -11_590.0),
+            ),
+            (
+                2usize,
+                vectis_math::DVec3::new(15_990.0, 0.0, -12_060.0),
+                vectis_math::DVec3::new(16_010.0, 20.0, -12_040.0),
+            ),
+        ];
+        let mut scales = vec![0f32; 3];
+        for (mesh_idx, bmin, bmax) in cell_specs {
+            let rel_min = [
+                (bmin.x - cam.position.x) as f32,
+                (bmin.y - cam.position.y) as f32,
+                (bmin.z - cam.position.z) as f32,
+            ];
+            let rel_max = [
+                (bmax.x - cam.position.x) as f32,
+                (bmax.y - cam.position.y) as f32,
+                (bmax.z - cam.position.z) as f32,
+            ];
+            let center = std::array::from_fn(|k| 0.5 * (rel_min[k] + rel_max[k]));
+            let extent = std::array::from_fn(|k| 0.5 * (rel_max[k] - rel_min[k]));
+            if frustum.classify(center, extent, false).is_none() {
+                continue;
+            }
+            let min_depth = vectis_math::camera::dot3(frustum.planes[4], center)
+                - (fwd_abs[0] * extent[0] + fwd_abs[1] * extent[1] + fwd_abs[2] * extent[2]);
+            let depth = min_depth - index.meshes[mesh_idx].sphere_radius;
+            scales[mesh_idx] = 0.5001 * frustum.lod[0] / depth;
+        }
+        assert!(scales[0] > scales[1]);
+        assert_eq!(scales[2], 0.0, "cell behind camera must be frustum-culled");
+        let plan = index.plan_from_scales(&view, &scales, 2)?;
+        assert_eq!(plan.order, vec![0, 1]);
+        assert!(plan.wanted[0] && plan.wanted[1] && !plan.wanted[2]);
+        Ok(())
     }
 }

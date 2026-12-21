@@ -2,7 +2,7 @@
 //!
 //! Runs Jolt physics strictly at 60 Hz via `FixedClock` while interpolating
 //! chassis, 4 independent wheels, character, 7 ragdoll limbs, dynamic props,
-//! and `FollowCamera` smoothly at display refresh rate (120+ FPS) via `RenderPose::interpolate`.
+//! and `FollowCamera` at the uncapped render rate via `RenderPose::interpolate`.
 
 #[cfg(feature = "jolt")]
 use super::gpu;
@@ -677,7 +677,7 @@ mod inner {
                 &self.renderer,
                 None,
                 &mut self.hud.mesh,
-                !smoke,
+                false,
             )?;
 
             if self.args.smoke_frames.is_some_and(|n| self.frame >= n) {

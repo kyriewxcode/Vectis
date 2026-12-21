@@ -75,6 +75,216 @@ fn fixture(dir: &Path, lod: &Path) -> Result<()> {
 }
 
 #[test]
+fn packed_visibility_matches_indexed_color_and_clears_between_frames() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let lod = tmp.path().join("lod.bin");
+    fixture(tmp.path(), &lod)?;
+    let mut r = Renderer::open_packed_scene_with_lod(tmp.path(), 256 << 20, true, Some(&lod))?;
+    let mut v = View::new(
+        193,
+        193,
+        Camera::look_at(DVec3::new(0., 0., -4.), DVec3::ZERO, 60., 1.),
+    );
+    v.hi_z = true;
+    v.mesh_shaders = true;
+    if !r.render_path(&v).mesh_shaders {
+        return Ok(());
+    }
+    let vb = !matches!(
+        std::env::var("VECTIS_VISIBILITY").as_deref(),
+        Ok("0" | "off" | "false")
+    );
+    let mut expected = Vec::new();
+    // The middle sample of the second view lies strictly within one small
+    // triangle. Follow it with empty sky to exercise both attachment clears.
+    for (x, y, z) in [
+        (0., 0., -4.),
+        (0.55, 0.1, -330.),
+        (100., 0., -4.),
+        (0., 0., -4.),
+    ] {
+        v.camera = Camera::look_at(DVec3::new(x, y, z), DVec3::new(x, y, 0.), 60., 1.);
+        v.mesh_shaders = false;
+        expected.push(r.capture(&v)?.data.remove(&Ch::Rgb).unwrap());
+    }
+    assert_ne!(expected[0], expected[2]);
+    assert_ne!(expected[1], expected[2]);
+    v.mesh_shaders = true;
+    for ((x, y, z), rgb) in [
+        (0., 0., -4.),
+        (0.55, 0.1, -330.),
+        (100., 0., -4.),
+        (0., 0., -4.),
+    ]
+    .into_iter()
+    .zip(expected)
+    {
+        v.camera = Camera::look_at(DVec3::new(x, y, z), DVec3::new(x, y, 0.), 60., 1.);
+        let frame = r.capture(&v).map_err(|err| {
+            anyhow::anyhow!(
+                "visibility {x}/{y}/{z}: {err}, messages={:?}, DRED={:?}",
+                r.messages(),
+                r.dred()
+            )
+        })?;
+        frame.verify()?;
+        assert!(
+            frame.data[&Ch::Rgb]
+                .iter()
+                .zip(&rgb)
+                .all(|(a, b)| a.abs_diff(*b) <= 1),
+            "mismatch at {x},{y},{z}"
+        );
+        let m = frame.telemetry.mesh.unwrap();
+        assert_eq!(m.visibility_buffer, vb);
+        assert_eq!(m.micro_overflow, 0);
+        if x == 0.
+            && !matches!(
+                std::env::var("VECTIS_GPU_TRAVERSAL").as_deref(),
+                Ok("0" | "off" | "false")
+            )
+        {
+            assert_eq!(
+                (
+                    m.traversal_candidates,
+                    m.traversal_lanes,
+                    m.traversal_visited
+                ),
+                (2, 1, 2)
+            );
+        }
+        assert!(m.traversal_visited <= m.traversal_candidates);
+        assert!(m.traversal_lanes <= m.traversal_candidates);
+        assert_eq!(m.micro_pixels, u32::from(m.micro_raster && z == -330.));
+    }
+    assert_eq!(r.messages(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn overlapping_micro_hits_resolve_the_nearest_instance() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let lod = dir.join("lod.bin");
+    fixture(dir, &lod)?;
+    // Both instances of the same mesh cover exactly the center sample. The
+    // nearer winner is slot one, so the lookup must retain instance tint.
+    let mut near: Instance =
+        bytemuck::pod_read_unaligned(&std::fs::read(dir.join("instances.bin"))?);
+    let mut far = near;
+    far.short_id = 42;
+    far.position[2] = 32.;
+    far.center[2] = 32.;
+    far.tint = [0.1, 1., 0.1];
+    near.tint = [1., 0.1, 0.1];
+    write(
+        dir.join("instances.bin"),
+        bytemuck::cast_slice(&[far, near]),
+    )?;
+    write(
+        dir.join("geometry.json"),
+        br#"{"vertices":6,"triangles":4,"instances":2,"materials":1,"bindings":2,"textures":1}"#,
+    )?;
+    let mut r = Renderer::open_packed_scene_with_lod(dir, 256 << 20, true, Some(&lod))?;
+    let mut v = View::new(
+        193,
+        193,
+        Camera::look_at(
+            DVec3::new(0.55, 0.1, -330.),
+            DVec3::new(0.55, 0.1, 0.),
+            60.,
+            1.,
+        ),
+    );
+    v.hi_z = true;
+    let indexed = r.capture(&v)?;
+    v.mesh_shaders = true;
+    if !r.render_path(&v).mesh_shaders {
+        return Ok(());
+    }
+    for _ in 0..3 {
+        let frame = r.capture(&v)?;
+        frame.verify()?;
+        let mesh = frame.telemetry.mesh.unwrap();
+        if mesh.micro_raster {
+            assert_eq!((mesh.micro_triangles, mesh.micro_pixels), (2, 1));
+        }
+        assert!(frame.data[&Ch::Rgb]
+            .iter()
+            .zip(&indexed.data[&Ch::Rgb])
+            .all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
+    assert!(r.messages().is_empty());
+    Ok(())
+}
+
+#[test]
+fn tile_pool_shares_capacity_and_spills_to_hardware() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let lod = dir.join("lod.bin");
+    fixture(dir, &lod)?;
+    let template: Instance =
+        bytemuck::pod_read_unaligned(&std::fs::read(dir.join("instances.bin"))?);
+    let instances: Vec<_> = (1..=129)
+        .map(|short_id| Instance {
+            short_id,
+            ..template
+        })
+        .collect();
+    write(dir.join("instances.bin"), bytemuck::cast_slice(&instances))?;
+    write(
+        dir.join("geometry.json"),
+        br#"{"vertices":6,"triangles":4,"instances":129,"materials":1,"bindings":2,"textures":1}"#,
+    )?;
+    let mut r = Renderer::open_packed_scene_with_lod(dir, 256 << 20, true, Some(&lod))?;
+    // A 15x15 view has one tile and 128 total slots. Every other case has
+    // room for all instances, even when all of them hit the same tile.
+    // The last view straddles four tiles and must stay on hardware.
+    for (w, z, software, pixels, spill) in [
+        (15, 25., 128, 1, 1),
+        (193, 330., 129, 1, 0),
+        (205, 100., 129, 9, 0),
+        (192, 125., 0, 0, 0),
+    ] {
+        let mut v = View::new(
+            w,
+            w,
+            Camera::look_at(DVec3::new(0., 0., -z), DVec3::ZERO, 60., 1.),
+        );
+        v.hi_z = true;
+        let indexed = r.capture(&v)?;
+        v.mesh_shaders = true;
+        if !r.render_path(&v).mesh_shaders {
+            return Ok(());
+        }
+        let frame = r.capture(&v)?;
+        frame.verify()?;
+        let m = frame.telemetry.mesh.unwrap();
+        if m.micro_raster {
+            assert_eq!(
+                (m.micro_clusters, m.micro_tiles, m.micro_overflow),
+                (software, u32::from(software > 0), spill),
+                "width {w}"
+            );
+            // Hardware can win an equal-depth tie when the pool is full.
+            if spill == 0 {
+                assert_eq!(m.micro_pixels, pixels, "width {w}");
+            }
+        }
+        assert!(
+            frame.data[&Ch::Rgb]
+                .iter()
+                .zip(&indexed.data[&Ch::Rgb])
+                .all(|(a, b)| a.abs_diff(*b) <= 1),
+            "width {w}"
+        );
+    }
+    assert!(r.messages().is_empty());
+    Ok(())
+}
+
+#[test]
 fn virtual_sun_caches_only_submitted_pages_and_resets_on_light_change() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     fixture(tmp.path(), &tmp.path().join("lod.bin"))?;

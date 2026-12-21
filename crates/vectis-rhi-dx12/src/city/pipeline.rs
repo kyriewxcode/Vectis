@@ -18,6 +18,7 @@ pub(super) const MASK_LOCAL_DIRECT: u64 = 1 << 13;
 pub(super) const MASK_SHADOW_MASK: u64 = 1 << 14;
 const MASK_CLUSTER_HIZ: u64 = 1 << 15;
 const MASK_DISPLAY: u64 = 1 << 16;
+pub(super) const MASK_VISIBILITY: u64 = 1 << 17;
 
 fn signature(d: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12CommandSignature)> {
     let mut params = vec![D3D12_ROOT_PARAMETER1 {
@@ -50,17 +51,22 @@ fn signature(d: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12CommandSign
             });
         }
     }
-    // t6/7 DXR, t8 meshlet page table, t9/10 visible stream, u9 mesh counters.
-    for i in 6..=11 {
+    // t6/7 DXR, t8 meshlet page table, t9/10 visible stream, u9 mesh counters, u10 software visibility.
+    // u11 compact hardware list, u12 indirect arguments, u13 tile bins, t11 jobs.
+    for i in 6..=16 {
         params.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: if i == 11 {
+            ParameterType: if (11..=15).contains(&i) {
                 D3D12_ROOT_PARAMETER_TYPE_UAV
             } else {
                 D3D12_ROOT_PARAMETER_TYPE_SRV
             },
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                    ShaderRegister: if i == 11 { 9 } else { i },
+                    ShaderRegister: match i {
+                        16 => 11,
+                        11..=15 => i - 2,
+                        _ => i,
+                    },
                     RegisterSpace: 0,
                     Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                 },
@@ -131,7 +137,7 @@ pub(super) fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
     }
 }
 
-fn compute(
+pub(super) fn compute(
     d: &ID3D12Device,
     root: &ID3D12RootSignature,
     code: &[u8],
@@ -223,6 +229,19 @@ fn graphics_with_depth_state(
             FillMode: D3D12_FILL_MODE_SOLID,
             CullMode: D3D12_CULL_MODE_NONE,
             FrontCounterClockwise: true.into(),
+            // Small positive Reversed-Z depth bias pulls coplanar BLEND decals slightly closer
+            // to the camera (eliminating road/wall Z-fighting) without poking through solid geometry.
+            DepthBias: if mode == IndexedMode::Blend { 16 } else { 0 },
+            DepthBiasClamp: if mode == IndexedMode::Blend {
+                0.0005
+            } else {
+                0.0
+            },
+            SlopeScaledDepthBias: if mode == IndexedMode::Blend {
+                1.0
+            } else {
+                0.0
+            },
             DepthClipEnable: true.into(),
             ..Default::default()
         },
@@ -271,12 +290,20 @@ pub(super) struct OcclusionPipelines {
 pub(super) struct MeshPipelines {
     pub reset: ID3D12PipelineState,
     pub cull: ID3D12PipelineState,
+    pub reset_jobs: ID3D12PipelineState,
     pub args: ID3D12PipelineState,
+    pub begin: ID3D12PipelineState,
+    pub classify: ID3D12PipelineState,
+    pub classify_depth: ID3D12PipelineState,
+    pub classify_hiz: ID3D12PipelineState,
+    pub prepare_mesh: ID3D12PipelineState,
+    pub compute_dispatch: ID3D12CommandSignature,
     pub dispatch: ID3D12CommandSignature,
 }
 
 pub(super) struct Pipelines {
     pub mesh_cull: Option<MeshPipelines>,
+    pub visibility: Option<visibility::Shaders>,
     pub mesh_depth: Option<ID3D12PipelineState>,
     pub hiz: Option<OcclusionPipelines>,
     pub root: ID3D12RootSignature,
@@ -312,7 +339,7 @@ pub(super) struct Pipelines {
     mask_depth_ps: Vec<u8>,
 }
 
-fn compile(
+pub(super) fn compile(
     dxc: &DxcToolInfo,
     path: &Path,
     entry: &str,
@@ -374,6 +401,7 @@ impl Pipelines {
         )?;
         Ok(Self {
             mesh_cull: None,
+            visibility: None,
             mesh_depth: None,
             root,
             signature,
@@ -441,7 +469,6 @@ impl Pipelines {
             self.mesh_depth = Some(mesh_pipeline(
                 d,
                 &self.root,
-                &shader("Amplify", "as_6_6")?,
                 &shader("DrawClusters", "ms_6_6")?,
                 &self.mask_depth_ps,
                 &[],
@@ -555,7 +582,7 @@ impl Pipelines {
         }
         let wants_diag_uav = v.extra_channels.contains(&ExtraChannel::LocalDirect)
             || v.extra_channels.contains(&ExtraChannel::ShadowMask);
-        if wants_diag_uav || vt::enabled() {
+        if wants_diag_uav || vt::enabled() || self.visibility.is_some() {
             if self.clear_diag.is_none() {
                 self.clear_diag = Some(compute(
                     d,
@@ -605,10 +632,16 @@ impl Pipelines {
         Ok(())
     }
 
-    pub fn prepare(&mut self, d: &ID3D12Device, dxc: &DxcToolInfo, v: &View) -> Result<u64> {
+    pub fn prepare(
+        &mut self,
+        d: &ID3D12Device,
+        dxc: &DxcToolInfo,
+        v: &View,
+        visibility: bool,
+    ) -> Result<u64> {
         let channels = &v.channels;
         let extra = &v.extra_channels;
-        let mut mask = 0u64;
+        let mut mask = if visibility { MASK_VISIBILITY } else { 0 };
         let mut defines = Vec::new();
         let mut formats = Vec::new();
         if v.display.is_some() {
@@ -660,7 +693,24 @@ impl Pipelines {
                     )?;
                     compute(d, &self.root, &code, entry)
                 };
+                let variant = |flag: &str| {
+                    let code = compile(
+                        dxc,
+                        &self.shaders,
+                        "ClassifyClusters",
+                        "cs_6_6",
+                        &["-DVECTIS_MESH=1".into(), flag.into()],
+                    )?;
+                    compute(d, &self.root, &code, "ClassifyClusters")
+                };
                 self.mesh_cull = Some(MeshPipelines {
+                    reset_jobs: make("ResetJobs")?,
+                    begin: make("BeginClusters")?,
+                    classify: make("ClassifyClusters")?,
+                    classify_depth: variant("-DVECTIS_LOD_DEPTH=1")?,
+                    classify_hiz: variant("-DVECTIS_CLUSTER_HIZ=1")?,
+                    prepare_mesh: make("PrepareMesh")?,
+                    compute_dispatch: mesh::compute_signature(d)?,
                     reset: make("Reset")?,
                     cull: make("Cull")?,
                     args: make("BuildClusterArgs")?,
@@ -813,8 +863,10 @@ impl Pipelines {
         }
         let want_local_direct = extra.contains(&ExtraChannel::LocalDirect);
         let want_shadow_mask = extra.contains(&ExtraChannel::ShadowMask);
-        let wants_diag_uav =
-            want_local_direct || want_shadow_mask || (vt::enabled() && !formats.is_empty());
+        let wants_diag_uav = visibility
+            || want_local_direct
+            || want_shadow_mask
+            || (vt::enabled() && !formats.is_empty());
         if want_local_direct {
             mask |= MASK_LOCAL_DIRECT;
             defines.push("-DVECTIS_LOCAL_DIRECT_UAV=1".to_owned());
@@ -839,15 +891,10 @@ impl Pipelines {
                 compile(dxc, &self.shaders, "PS", "ps_6_6", &defines)?
             };
             let state = if v.mesh_shaders {
-                let mut mesh_defines = vec!["-DVECTIS_MESH=1".into()];
-                if mask & MASK_CLUSTER_HIZ != 0 {
-                    mesh_defines.push("-DVECTIS_CLUSTER_HIZ=1".into());
-                }
+                let mesh_defines = ["-DVECTIS_MESH=1".into()];
                 let ms = |name, profile| compile(dxc, &self.shaders, name, profile, &mesh_defines);
-                let amplification = ms("Amplify", "as_6_6")?;
                 let clusters = ms("DrawClusters", "ms_6_6")?;
-                // The live counter replaces the color draw. Reuse its exact AS/MS
-                // bytecode, including the current-frame cluster Hi-Z permutation.
+                // Live overdraw consumes exactly the same classified queue as colour.
                 if v.display.is_some() {
                     let hiz = mask & MASK_CLUSTER_HIZ != 0;
                     if let std::collections::btree_map::Entry::Vacant(count) =
@@ -857,7 +904,6 @@ impl Pipelines {
                         count.insert(mesh_pipeline(
                             d,
                             &self.root,
-                            &amplification,
                             &clusters,
                             &count_ps,
                             &[],
@@ -868,7 +914,6 @@ impl Pipelines {
                 mesh_pipeline(
                     d,
                     &self.root,
-                    &amplification,
                     &clusters,
                     &ps,
                     &formats,
@@ -917,14 +962,13 @@ impl Pipelines {
 }
 
 // D3D12 parses a stream of pointer-aligned (tag, natural-alignment payload)
-// records. A conventional graphics PSO descriptor has no AS/MS slots.
+// records. A conventional graphics PSO descriptor has no mesh shader slot.
 #[repr(C, align(8))]
 struct Item<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 #[repr(C)]
 struct MeshPipeline {
     root: Item<*mut std::ffi::c_void>,
-    amplification: Item<D3D12_SHADER_BYTECODE>,
     mesh: Item<D3D12_SHADER_BYTECODE>,
     pixel: Item<D3D12_SHADER_BYTECODE>,
     topology: Item<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
@@ -935,16 +979,15 @@ struct MeshPipeline {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MeshDepth {
+pub(super) enum MeshDepth {
     Disabled,
     Write,
     ReadEqual,
 }
 
-fn mesh_pipeline(
+pub(super) fn mesh_pipeline(
     d: &ID3D12Device,
     root: &ID3D12RootSignature,
-    amplification: &[u8],
     mesh: &[u8],
     pixel: &[u8],
     formats: &[DXGI_FORMAT],
@@ -959,10 +1002,6 @@ fn mesh_pipeline(
         root: Item(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
             root.as_raw(),
-        ),
-        amplification: Item(
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
-            bytecode(amplification),
         ),
         mesh: Item(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(mesh)),
         pixel: Item(
@@ -1024,7 +1063,7 @@ fn mesh_pipeline(
             pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
         })
     }
-    .context("create AS/MS pipeline")?;
+    .context("create mesh pipeline")?;
     set_d3d_name(
         &pso,
         if depth == MeshDepth::Disabled {
